@@ -16,9 +16,14 @@ QThreadPool *computePool();
 QThreadPool *replayIoPool();
 
 /**
- * @brief 慢速或可阻塞的后台 I/O 与长计算线程池（容量轮询、下载、导出、全记录解码）。
+ * @brief 慢速或可阻塞的后台 I/O 与长计算线程池（容量轮询、下载、导出、轮次预取）。
  */
 QThreadPool *backgroundIoPool();
+
+/**
+ * @brief 专用长记录后台协议解码线程池（与轮次预取/下载/前台交互隔离）。
+ */
+QThreadPool *protocolDecodePool();
 
 /**
  * @brief 专用 Windows SMB 共享枚举隔离线程池（防止无超时的 NetShareEnum 阻塞公共后台池或退出）。

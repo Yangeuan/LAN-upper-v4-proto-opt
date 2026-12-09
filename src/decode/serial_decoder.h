@@ -1,6 +1,7 @@
 #ifndef SERIAL_DECODER_H
 #define SERIAL_DECODER_H
 
+#include "protocol_decode_store.h"
 #include "scope_dsp.h"
 #include "smb_record_reader.h"
 
@@ -99,29 +100,55 @@ struct SerialDecodedPacket {
 struct SerialDecodeResult {
     bool valid = false;
     bool overviewTooCoarse = false;
+    bool partial = false;
+    bool fromDiskCache = false;
     double sampleRate = 0.0;
     double samplesPerBit = 0.0;
     QString summaryNote;
     QVector<SerialDecodedFrame> frames;
     QVector<SerialDecodedPacket> packets;
+    std::shared_ptr<const SerialDecodeStore> store;
 
     int totalErrorFrames() const;
+    bool isPaged() const { return store != nullptr; }
+    quint64 frameCount() const { return store ? store->frameCount() : quint64(frames.size()); }
+    quint64 packetCount() const { return store ? store->packetCount() : quint64(packets.size()); }
+    quint64 totalErrorFrameCount() const { return store ? store->errorFrameCount() : quint64(totalErrorFrames()); }
+    bool hasAnyFrames() const { return frameCount() > 0; }
+    SerialDecodedFrame frameAt(quint64 idx) const;
+    SerialDecodedPacket packetHeaderAt(quint64 idx) const;
+    QString formatPacketHex(quint64 idx, int dataBits, int maxFrames = 64) const;
+    QString formatPacketAscii(quint64 idx, int maxFrames = 64) const;
 };
 Q_DECLARE_METATYPE(SerialDecodeResult)
 
-// 流式单总线状态机解码器：支持分块/跨分段无缝解码与 485 高阻迟滞消抖
+// 流式单总线状态机解码器：支持分块/跨分段无缝解码、485 高阻迟滞消抖、单端/差分原生 int16 SIMD 快路径与外存流式回调
 class SerialBusStreamDecoder
 {
 public:
+    using CompactFrameSink = std::function<void(const CompactSerialFrame *frames, size_t count)>;
+
     void begin(int busId, const SerialDecoderConfig &cfg, double sampleRate, double baseTimeMs = 0.0);
+    // 可选：启用紧凑流式回调（每批 4096 帧推送，零大内存 QVector 累积）
+    void setCompactSink(CompactFrameSink sink);
     // 喂入单端 (pos) 或差分 (pos - neg) 物理电压块
-    void feed(const double *pos, const double *neg, int count, quint64 firstGlobalSample);
-    // 零分配 int16 直通快路径（支持 AVX2 空闲跳扫与位中点快速判决，跨块 100% 精确）
-    void feedRawI16(const qint16 *src, int count, quint64 firstGlobalSample, double scale, double offset);
+    void feed(const double *pos, const double *neg, int count, quint64 firstGlobalSample,
+              const std::atomic_bool *cancel = nullptr);
+    // 零分配单端 int16 直通快路径（支持 32-wide AVX2 / 8-wide SSE2 空闲跳扫与位中点快速判决，跨块 100% 精确）
+    void feedRawI16(const qint16 *src, int count, quint64 firstGlobalSample, double scale, double offset,
+                    const std::atomic_bool *cancel = nullptr);
+    // 零分配双通道差分 (A - B) int16 直通快路径（消除 4× double 膨胀与标量转换）
+    void feedDiffRawI16(const qint16 *srcA, double scaleA, double offsetA,
+                        const qint16 *srcB, double scaleB, double offsetB,
+                        int count, quint64 firstGlobalSample,
+                        const std::atomic_bool *cancel = nullptr);
+    // .ovw 稀疏剪枝安全跳过严格空闲 Mark 区间
+    void skipStrictMarkGap(quint64 nextGlobalSample);
     void finish();
 
     const QVector<SerialDecodedFrame> &frames() const { return m_frames; }
     QVector<SerialDecodedFrame> takeFrames() { return std::move(m_frames); }
+    quint64 emittedFrameCount() const { return m_emittedFrames; }
 
 private:
     enum class State { Idle, InFrame, ResyncHigh };
@@ -130,6 +157,10 @@ private:
     int sampleLogicBit(quint64 targetIdx) const;
     double sampleAtHistory(quint64 globalIdx) const;
     void trimHistory(quint64 keepFromGlobal);
+    void emitFrame(quint64 startSample, quint64 endSample,
+                   double startTimeMs, double endTimeMs,
+                   quint16 value, bool parityErr, bool framingErr, bool isBreak);
+    void flushCompactBatch();
     void processLoop();
 
     int m_busId = 0;
@@ -160,6 +191,9 @@ private:
     bool m_eof = false;
 
     QVector<SerialDecodedFrame> m_frames;
+    CompactFrameSink m_compactSink;
+    std::vector<CompactSerialFrame> m_compactBatch;
+    quint64 m_emittedFrames = 0;
 };
 
 namespace SerialDecoder
@@ -208,6 +242,20 @@ struct ChannelScaling {
     double offset = 0.0;
 };
 
+struct FullDecodeProgressInfo {
+    int percent = 0;
+    quint64 scannedSamples = 0;
+    quint64 totalSamples = 0;
+    quint64 skippedIdleSamples = 0;
+    quint64 bytesRead = 0;
+    quint64 decodedItems = 0;
+    quint64 decodedGroups = 0;
+    double throughputMBs = 0.0;
+    double etaSeconds = -1.0;
+    bool cacheHit = false;
+    QString stageText;
+};
+
 SerialDecodeResult decodeSmbRecording(
     const SmbReplayRecording &record,
     const SerialDecoderConfig &cfg,
@@ -215,6 +263,16 @@ SerialDecodeResult decodeSmbRecording(
     double triggerTimeMs,
     const std::atomic_bool *cancel = nullptr,
     const std::function<void(int percent)> &onProgress = nullptr);
+
+SerialDecodeResult decodeSmbRecordingEx(
+    const SmbReplayRecording &record,
+    const SerialDecoderConfig &cfg,
+    const std::array<ChannelScaling, 32> &scaling,
+    double triggerTimeMs,
+    const std::atomic_bool *cancel = nullptr,
+    const std::function<void(const FullDecodeProgressInfo &info)> &onProgress = nullptr,
+    const std::function<void(const std::shared_ptr<const SerialDecodeStore> &store)> &onStoreReady = nullptr,
+    bool usePersistentCache = true);
 
 // 测试/验证辅助：合成协议物理波形（支持 UART/232/485 差分+高阻噪声+毛刺/422 双工）
 void synthesizeTestWaveform(SerialProtocol protocol,

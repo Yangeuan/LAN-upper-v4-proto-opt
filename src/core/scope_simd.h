@@ -512,7 +512,8 @@ inline void minMaxSumSumSqF64(const double *src, int n,
 }
 
 // ---------------------------------------------------------------------------
-// 7. Find first int16 index where v < loThresh or v > hiThresh (for fast idle-run skipping)
+// 7. Find first int16 index violating idle threshold (32-wide AVX2 + 8-wide SSE2)
+//    + Dual-channel SPI active-CS edge skip + Differential int16 skip
 // ---------------------------------------------------------------------------
 #if SCOPE_SIMD_X86_GCC
 __attribute__((target("avx2")))
@@ -520,10 +521,37 @@ inline int findFirstBelowI16_avx2(const qint16 *src, int start, int n, qint16 th
 {
     const __m256i vThr = _mm256_set1_epi16(thresh);
     int i = start;
+    for (; i + 32 <= n; i += 32) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i + 16));
+        const __m256i c0 = _mm256_cmpgt_epi16(vThr, v0);
+        const __m256i c1 = _mm256_cmpgt_epi16(vThr, v1);
+        const __m256i any = _mm256_or_si256(c0, c1);
+        if (!_mm256_testz_si256(any, any)) {
+            const unsigned m0 = static_cast<unsigned>(_mm256_movemask_epi8(c0));
+            if (m0) return i + (__builtin_ctz(m0) >> 1);
+            const unsigned m1 = static_cast<unsigned>(_mm256_movemask_epi8(c1));
+            return i + 16 + (__builtin_ctz(m1) >> 1);
+        }
+    }
     for (; i + 16 <= n; i += 16) {
         const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
-        // v < thresh  <=>  thresh > v
         const unsigned m = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpgt_epi16(vThr, v)));
+        if (m) return i + (__builtin_ctz(m) >> 1);
+    }
+    for (; i < n; ++i)
+        if (src[i] < thresh) return i;
+    return n;
+}
+
+__attribute__((target("sse2")))
+inline int findFirstBelowI16_sse2(const qint16 *src, int start, int n, qint16 thresh)
+{
+    const __m128i vThr = _mm_set1_epi16(thresh);
+    int i = start;
+    for (; i + 8 <= n; i += 8) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i));
+        const unsigned m = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpgt_epi16(vThr, v)));
         if (m) return i + (__builtin_ctz(m) >> 1);
     }
     for (; i < n; ++i)
@@ -536,6 +564,19 @@ inline int findFirstAboveI16_avx2(const qint16 *src, int start, int n, qint16 th
 {
     const __m256i vThr = _mm256_set1_epi16(thresh);
     int i = start;
+    for (; i + 32 <= n; i += 32) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i + 16));
+        const __m256i c0 = _mm256_cmpgt_epi16(v0, vThr);
+        const __m256i c1 = _mm256_cmpgt_epi16(v1, vThr);
+        const __m256i any = _mm256_or_si256(c0, c1);
+        if (!_mm256_testz_si256(any, any)) {
+            const unsigned m0 = static_cast<unsigned>(_mm256_movemask_epi8(c0));
+            if (m0) return i + (__builtin_ctz(m0) >> 1);
+            const unsigned m1 = static_cast<unsigned>(_mm256_movemask_epi8(c1));
+            return i + 16 + (__builtin_ctz(m1) >> 1);
+        }
+    }
     for (; i + 16 <= n; i += 16) {
         const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
         const unsigned m = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpgt_epi16(v, vThr)));
@@ -545,6 +586,180 @@ inline int findFirstAboveI16_avx2(const qint16 *src, int start, int n, qint16 th
         if (src[i] > thresh) return i;
     return n;
 }
+
+__attribute__((target("sse2")))
+inline int findFirstAboveI16_sse2(const qint16 *src, int start, int n, qint16 thresh)
+{
+    const __m128i vThr = _mm_set1_epi16(thresh);
+    int i = start;
+    for (; i + 8 <= n; i += 8) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i));
+        const unsigned m = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpgt_epi16(v, vThr)));
+        if (m) return i + (__builtin_ctz(m) >> 1);
+    }
+    for (; i < n; ++i)
+        if (src[i] > thresh) return i;
+    return n;
+}
+
+// Dual-channel SPI active-transaction skip: finds first index where EITHER
+// sclk violates (wantGe ? s >= thr : s <= thr) OR cs violates (wantGe ? c >= thr : c <= thr)
+__attribute__((target("avx2")))
+inline int findFirstSpiChangeI16_avx2(const qint16 *sclk, const qint16 *cs,
+                                      int start, int n,
+                                      bool sclkWantGe, qint16 sclkThr,
+                                      bool csWantGe, qint16 csThr)
+{
+    const __m256i vSclkThr = _mm256_set1_epi16(sclkThr);
+    const __m256i vCsThr   = _mm256_set1_epi16(csThr);
+    int i = start;
+    for (; i + 16 <= n; i += 16) {
+        const __m256i vs = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(sclk + i));
+        const __m256i vc = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(cs + i));
+        const __m256i ms = sclkWantGe ? _mm256_cmpgt_epi16(vSclkThr, vs)
+                                      : _mm256_cmpgt_epi16(vs, vSclkThr);
+        const __m256i mc = csWantGe ? _mm256_cmpgt_epi16(vCsThr, vc)
+                                    : _mm256_cmpgt_epi16(vc, vCsThr);
+        const __m256i both = _mm256_or_si256(ms, mc);
+        const unsigned mask = static_cast<unsigned>(_mm256_movemask_epi8(both));
+        if (mask) return i + (__builtin_ctz(mask) >> 1);
+    }
+    for (; i < n; ++i) {
+        const bool sViol = sclkWantGe ? (sclk[i] < sclkThr) : (sclk[i] > sclkThr);
+        const bool cViol = csWantGe   ? (cs[i] < csThr)     : (cs[i] > csThr);
+        if (sViol || cViol) return i;
+    }
+    return n;
+}
+
+__attribute__((target("sse2")))
+inline int findFirstSpiChangeI16_sse2(const qint16 *sclk, const qint16 *cs,
+                                      int start, int n,
+                                      bool sclkWantGe, qint16 sclkThr,
+                                      bool csWantGe, qint16 csThr)
+{
+    const __m128i vSclkThr = _mm_set1_epi16(sclkThr);
+    const __m128i vCsThr   = _mm_set1_epi16(csThr);
+    int i = start;
+    for (; i + 8 <= n; i += 8) {
+        const __m128i vs = _mm_loadu_si128(reinterpret_cast<const __m128i *>(sclk + i));
+        const __m128i vc = _mm_loadu_si128(reinterpret_cast<const __m128i *>(cs + i));
+        const __m128i ms = sclkWantGe ? _mm_cmpgt_epi16(vSclkThr, vs)
+                                      : _mm_cmpgt_epi16(vs, vSclkThr);
+        const __m128i mc = csWantGe ? _mm_cmpgt_epi16(vCsThr, vc)
+                                    : _mm_cmpgt_epi16(vc, vCsThr);
+        const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(ms, mc)));
+        if (mask) return i + (__builtin_ctz(mask) >> 1);
+    }
+    for (; i < n; ++i) {
+        const bool sViol = sclkWantGe ? (sclk[i] < sclkThr) : (sclk[i] > sclkThr);
+        const bool cViol = csWantGe   ? (cs[i] < csThr)     : (cs[i] > csThr);
+        if (sViol || cViol) return i;
+    }
+    return n;
+}
+
+// Differential int16 skip (equal scale): checks int32(a[i]) - int32(b[i]) < thresh (or > thresh)
+__attribute__((target("avx2")))
+inline int findFirstDiffViolI16_avx2(const qint16 *a, const qint16 *b,
+                                     int start, int n, bool wantGe, qint32 diffThr)
+{
+    const __m256i vThr = _mm256_set1_epi32(diffThr);
+    int i = start;
+    for (; i + 16 <= n; i += 16) {
+        const __m128i aLo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(a + i));
+        const __m128i bLo = _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + i));
+        const __m256i dLo = _mm256_sub_epi32(_mm256_cvtepi16_epi32(aLo), _mm256_cvtepi16_epi32(bLo));
+        const __m256i cLo = wantGe ? _mm256_cmpgt_epi32(vThr, dLo) : _mm256_cmpgt_epi32(dLo, vThr);
+        const __m128i aHi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(a + i + 8));
+        const __m128i bHi = _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + i + 8));
+        const __m256i dHi = _mm256_sub_epi32(_mm256_cvtepi16_epi32(aHi), _mm256_cvtepi16_epi32(bHi));
+        const __m256i cHi = wantGe ? _mm256_cmpgt_epi32(vThr, dHi) : _mm256_cmpgt_epi32(dHi, vThr);
+        const __m256i any = _mm256_or_si256(cLo, cHi);
+        if (!_mm256_testz_si256(any, any)) {
+            const unsigned m0 = static_cast<unsigned>(_mm256_movemask_ps(_mm256_castsi256_ps(cLo)));
+            if (m0) return i + __builtin_ctz(m0);
+            const unsigned m1 = static_cast<unsigned>(_mm256_movemask_ps(_mm256_castsi256_ps(cHi)));
+            return i + 8 + __builtin_ctz(m1);
+        }
+    }
+    for (; i < n; ++i) {
+        const qint32 d = qint32(a[i]) - qint32(b[i]);
+        if (wantGe ? (d < diffThr) : (d > diffThr)) return i;
+    }
+    return n;
+}
+
+__attribute__((target("sse2")))
+inline int findFirstDiffViolI16_sse2(const qint16 *a, const qint16 *b,
+                                     int start, int n, bool wantGe, qint32 diffThr)
+{
+    const __m128i vThr = _mm_set1_epi32(diffThr);
+    int i = start;
+    for (; i + 8 <= n; i += 8) {
+        const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i *>(a + i));
+        const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + i));
+        // Sign-extend int16 -> int32 using arithmetic shift right by 16
+        const __m128i aLo = _mm_srai_epi32(_mm_unpacklo_epi16(va, va), 16);
+        const __m128i bLo = _mm_srai_epi32(_mm_unpacklo_epi16(vb, vb), 16);
+        const __m128i dLo = _mm_sub_epi32(aLo, bLo);
+        const __m128i cLo = wantGe ? _mm_cmpgt_epi32(vThr, dLo) : _mm_cmpgt_epi32(dLo, vThr);
+        const unsigned m0 = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(cLo)));
+        if (m0) return i + __builtin_ctz(m0);
+        const __m128i aHi = _mm_srai_epi32(_mm_unpackhi_epi16(va, va), 16);
+        const __m128i bHi = _mm_srai_epi32(_mm_unpackhi_epi16(vb, vb), 16);
+        const __m128i dHi = _mm_sub_epi32(aHi, bHi);
+        const __m128i cHi = wantGe ? _mm_cmpgt_epi32(vThr, dHi) : _mm_cmpgt_epi32(dHi, vThr);
+        const unsigned m1 = static_cast<unsigned>(_mm_movemask_ps(_mm_castsi128_ps(cHi)));
+        if (m1) return i + 4 + __builtin_ctz(m1);
+    }
+    for (; i < n; ++i) {
+        const qint32 d = qint32(a[i]) - qint32(b[i]);
+        if (wantGe ? (d < diffThr) : (d > diffThr)) return i;
+    }
+    return n;
+}
+
+// General unequal-scale differential skip in AVX2 double (8 samples/iter, 100% exact!)
+__attribute__((target("avx2,fma")))
+inline int findFirstScaledDiffViolI16_avx2(const qint16 *a, const qint16 *b,
+                                           int start, int n,
+                                           double scaleA, double scaleB, double netOffset,
+                                           bool wantGe, double vThr)
+{
+    const __m256d vSA = _mm256_set1_pd(scaleA);
+    const __m256d vSB = _mm256_set1_pd(scaleB);
+    const __m256d vOff = _mm256_set1_pd(netOffset);
+    const __m256d vT = _mm256_set1_pd(vThr);
+    int i = start;
+    for (; i + 8 <= n; i += 8) {
+        const __m128i ra = _mm_loadu_si128(reinterpret_cast<const __m128i *>(a + i));
+        const __m128i rb = _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + i));
+        const __m256i ia = _mm256_cvtepi16_epi32(ra);
+        const __m256i ib = _mm256_cvtepi16_epi32(rb);
+
+        const __m256d da0 = _mm256_cvtepi32_pd(_mm256_castsi256_si128(ia));
+        const __m256d db0 = _mm256_cvtepi32_pd(_mm256_castsi256_si128(ib));
+        const __m256d v0 = _mm256_fnmadd_pd(db0, vSB, _mm256_fmadd_pd(da0, vSA, vOff));
+        const __m256d c0 = wantGe ? _mm256_cmp_pd(v0, vT, _CMP_LT_OQ)
+                                  : _mm256_cmp_pd(v0, vT, _CMP_GT_OQ);
+        const unsigned m0 = static_cast<unsigned>(_mm256_movemask_pd(c0));
+        if (m0) return i + __builtin_ctz(m0);
+
+        const __m256d da1 = _mm256_cvtepi32_pd(_mm256_extracti128_si256(ia, 1));
+        const __m256d db1 = _mm256_cvtepi32_pd(_mm256_extracti128_si256(ib, 1));
+        const __m256d v1 = _mm256_fnmadd_pd(db1, vSB, _mm256_fmadd_pd(da1, vSA, vOff));
+        const __m256d c1 = wantGe ? _mm256_cmp_pd(v1, vT, _CMP_LT_OQ)
+                                  : _mm256_cmp_pd(v1, vT, _CMP_GT_OQ);
+        const unsigned m1 = static_cast<unsigned>(_mm256_movemask_pd(c1));
+        if (m1) return i + 4 + __builtin_ctz(m1);
+    }
+    for (; i < n; ++i) {
+        const double v = double(a[i]) * scaleA - double(b[i]) * scaleB + netOffset;
+        if (wantGe ? (v < vThr) : (v > vThr)) return i;
+    }
+    return n;
+}
 #endif
 
 inline int findFirstBelowI16(const qint16 *src, int start, int n, qint16 thresh)
@@ -552,6 +767,10 @@ inline int findFirstBelowI16(const qint16 *src, int start, int n, qint16 thresh)
 #if SCOPE_SIMD_X86_GCC
     if (n - start >= 32 && hasAvx2())
         return findFirstBelowI16_avx2(src, start, n, thresh);
+#if defined(__x86_64__)
+    if (n - start >= 16)
+        return findFirstBelowI16_sse2(src, start, n, thresh);
+#endif
 #endif
     for (int i = start; i < n; ++i)
         if (src[i] < thresh) return i;
@@ -563,9 +782,68 @@ inline int findFirstAboveI16(const qint16 *src, int start, int n, qint16 thresh)
 #if SCOPE_SIMD_X86_GCC
     if (n - start >= 32 && hasAvx2())
         return findFirstAboveI16_avx2(src, start, n, thresh);
+#if defined(__x86_64__)
+    if (n - start >= 16)
+        return findFirstAboveI16_sse2(src, start, n, thresh);
+#endif
 #endif
     for (int i = start; i < n; ++i)
         if (src[i] > thresh) return i;
+    return n;
+}
+
+inline int findFirstSpiChangeI16(const qint16 *sclk, const qint16 *cs,
+                                 int start, int n,
+                                 bool sclkWantGe, qint16 sclkThr,
+                                 bool csWantGe, qint16 csThr)
+{
+#if SCOPE_SIMD_X86_GCC
+    if (n - start >= 32 && hasAvx2())
+        return findFirstSpiChangeI16_avx2(sclk, cs, start, n, sclkWantGe, sclkThr, csWantGe, csThr);
+#if defined(__x86_64__)
+    if (n - start >= 16)
+        return findFirstSpiChangeI16_sse2(sclk, cs, start, n, sclkWantGe, sclkThr, csWantGe, csThr);
+#endif
+#endif
+    for (int i = start; i < n; ++i) {
+        const bool sViol = sclkWantGe ? (sclk[i] < sclkThr) : (sclk[i] > sclkThr);
+        const bool cViol = csWantGe   ? (cs[i] < csThr)     : (cs[i] > csThr);
+        if (sViol || cViol) return i;
+    }
+    return n;
+}
+
+inline int findFirstDiffViolI16(const qint16 *a, const qint16 *b,
+                                int start, int n, bool wantGe, qint32 diffThr)
+{
+#if SCOPE_SIMD_X86_GCC
+    if (n - start >= 32 && hasAvx2())
+        return findFirstDiffViolI16_avx2(a, b, start, n, wantGe, diffThr);
+#if defined(__x86_64__)
+    if (n - start >= 16)
+        return findFirstDiffViolI16_sse2(a, b, start, n, wantGe, diffThr);
+#endif
+#endif
+    for (int i = start; i < n; ++i) {
+        const qint32 d = qint32(a[i]) - qint32(b[i]);
+        if (wantGe ? (d < diffThr) : (d > diffThr)) return i;
+    }
+    return n;
+}
+
+inline int findFirstScaledDiffViolI16(const qint16 *a, const qint16 *b,
+                                      int start, int n,
+                                      double scaleA, double scaleB, double netOffset,
+                                      bool wantGe, double vThr)
+{
+#if SCOPE_SIMD_X86_GCC
+    if (n - start >= 16 && hasAvx2())
+        return findFirstScaledDiffViolI16_avx2(a, b, start, n, scaleA, scaleB, netOffset, wantGe, vThr);
+#endif
+    for (int i = start; i < n; ++i) {
+        const double v = double(a[i]) * scaleA - double(b[i]) * scaleB + netOffset;
+        if (wantGe ? (v < vThr) : (v > vThr)) return i;
+    }
     return n;
 }
 

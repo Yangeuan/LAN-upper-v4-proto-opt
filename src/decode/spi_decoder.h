@@ -1,6 +1,7 @@
 #ifndef SPI_DECODER_H
 #define SPI_DECODER_H
 
+#include "protocol_decode_store.h"
 #include "scope_dsp.h"
 #include "serial_decoder.h"
 #include "smb_record_reader.h"
@@ -123,6 +124,8 @@ struct SpiDecodedTransaction {
 struct SpiDecodeResult {
     bool valid = false;
     bool overviewTooCoarse = false;
+    bool partial = false;
+    bool fromDiskCache = false;
     double sampleRate = 0.0;
     double measuredSclkHz = 0.0;
     double samplesPerSclk = 0.0;
@@ -130,8 +133,18 @@ struct SpiDecodeResult {
     QString summaryNote;
     QVector<SpiDecodedWord> words;
     QVector<SpiDecodedTransaction> transactions;
+    std::shared_ptr<const SpiDecodeStore> store;
 
     int totalErrorWords() const;
+    bool isPaged() const { return store != nullptr; }
+    quint64 wordCount() const { return store ? store->wordCount() : quint64(words.size()); }
+    quint64 transactionCount() const { return store ? store->transactionCount() : quint64(transactions.size()); }
+    quint64 totalErrorWordCount() const { return store ? store->errorWordCount() : quint64(totalErrorWords()); }
+    bool hasAnyWords() const { return wordCount() > 0; }
+    SpiDecodedWord wordAt(quint64 idx) const;
+    SpiDecodedTransaction transactionHeaderAt(quint64 idx) const;
+    QString formatTxData(quint64 idx, bool isMosi, SerialDisplayRadix radix, int wordBits, int maxWords = 64) const;
+    QString formatTxAscii(quint64 idx, bool hasMosi, bool hasMiso, int wordBits, int maxWords = 64) const;
 };
 Q_DECLARE_METATYPE(SpiDecodeResult)
 
@@ -145,27 +158,43 @@ public:
         bool grounded = false;
     };
 
+    using CompactWordSink = std::function<void(const CompactSpiWord *words, size_t count)>;
+    using CompactTxSink   = std::function<void(const CompactSpiTransaction *txs, size_t count)>;
+
     void begin(const SpiDecoderConfig &cfg, double sampleRate, double baseTimeMs = 0.0);
+    // 可选：启用紧凑外存流式回调（零 QString 预拼接、零百 GB OOM）
+    void setCompactSinks(CompactWordSink wordSink, CompactTxSink txSink,
+                         quint64 initialGlobalWordIdx = 0, quint32 initialTxId = 0);
     // mosi / miso / cs 传 nullptr 表示该信号未启用
     void feed(const double *sclk,
               const double *mosi,
               const double *miso,
               const double *cs,
               int count,
-              quint64 firstGlobalSample);
-    // 零分配 int16 直通快路径（AVX2 空闲 CS/SCLK 跳扫 + 仅在采样沿懒求值 MOSI/MISO）
+              quint64 firstGlobalSample,
+              const std::atomic_bool *cancel = nullptr);
+    // 零分配 int16 直通快路径（32-wide AVX2/SSE2 空闲 + 激活态双通道边沿跳扫 + O(N) 单调懒求值 MOSI/MISO）
     void feedRawI16(const qint16 *sclk, const RawChannelSpec &sclkSpec,
                     const qint16 *mosi, const RawChannelSpec &mosiSpec,
                     const qint16 *miso, const RawChannelSpec &misoSpec,
                     const qint16 *cs, const RawChannelSpec &csSpec,
-                    int count, quint64 firstGlobalSample);
+                    int count, quint64 firstGlobalSample,
+                    const std::atomic_bool *cancel = nullptr);
+    // .ovw 稀疏剪枝安全跳过严格 CS 空闲区间（或无 CS 严格静止 SCLK 区间）
+    void skipStrictIdleGap(quint64 nextGlobalSample, int steadySclkLogic, int steadyCsLogic);
     void finish();
 
     const QVector<SpiDecodedWord> &words() const { return m_words; }
     const QVector<SpiDecodedTransaction> &transactions() const { return m_transactions; }
     QVector<SpiDecodedWord> takeWords() { return std::move(m_words); }
     QVector<SpiDecodedTransaction> takeTransactions() { return std::move(m_transactions); }
+    quint64 emittedWordCount() const { return m_emittedWords; }
+    quint64 emittedTxCount() const { return m_emittedTxs; }
+    const QVector<double> &halfPeriodSamples() const { return m_halfPeriodSamples; }
+    double maxWordDurationMs() const { return m_maxWordDurationMs; }
     void fillResultMeta(SpiDecodeResult &out) const;
+    static void computeSignalMeta(double sampleRate, const QVector<double> &halfPeriods,
+                                  double maxWordDurMs, SpiDecodeResult &out);
 
 private:
     struct MatchedChannelFilter {
@@ -189,6 +218,7 @@ private:
     void startNewTransaction(quint64 startSample);
     void flushIncompleteWord(quint64 endSample);
     void closeActiveTransaction(quint64 endSample);
+    void flushCompactBatches();
     double sampleToMs(quint64 sampleIdx) const;
 
     SpiDecoderConfig m_cfg;
@@ -228,6 +258,19 @@ private:
 
     QVector<SpiDecodedWord> m_words;
     QVector<SpiDecodedTransaction> m_transactions;
+
+    // 流式紧凑模式（m_compactMode == true 时零 QString 预拼接、零大内存累积）
+    bool m_compactMode = false;
+    CompactWordSink m_compactWordSink;
+    CompactTxSink m_compactTxSink;
+    std::vector<CompactSpiWord> m_compactWordBatch;
+    std::vector<CompactSpiTransaction> m_compactTxBatch;
+    CompactSpiTransaction m_activeCompactTx{};
+    bool m_hasActiveCompactLastWord = false;
+    CompactSpiWord m_activeCompactLastWord{};
+    quint64 m_emittedWords = 0;
+    quint64 m_emittedTxs = 0;
+    quint64 m_globalWordCursor = 0;
 };
 
 namespace SpiDecoder
@@ -264,6 +307,16 @@ SpiDecodeResult decodeSmbRecording(const SmbReplayRecording &record,
                                    double triggerTimeMs,
                                    const std::atomic_bool *cancel = nullptr,
                                    const std::function<void(int percent)> &onProgress = nullptr);
+
+SpiDecodeResult decodeSmbRecordingEx(
+    const SmbReplayRecording &record,
+    const SpiDecoderConfig &cfg,
+    const std::array<ChannelScaling, 32> &scaling,
+    double triggerTimeMs,
+    const std::atomic_bool *cancel = nullptr,
+    const std::function<void(const SerialDecoder::FullDecodeProgressInfo &info)> &onProgress = nullptr,
+    const std::function<void(const std::shared_ptr<const SpiDecodeStore> &store)> &onStoreReady = nullptr,
+    bool usePersistentCache = true);
 
 struct SpiSynthTransaction {
     QVector<quint32> mosiWords;

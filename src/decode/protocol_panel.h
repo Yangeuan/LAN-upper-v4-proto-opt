@@ -10,13 +10,20 @@
 #include <QLineEdit>
 #include <QPushButton>
 #include <QTableView>
+#include <QTimer>
 #include <QVector>
 #include <QWidget>
+#include <atomic>
+#include <functional>
+#include <memory>
 
 class ProtocolTableModel : public QAbstractTableModel
 {
     Q_OBJECT
 public:
+    static constexpr int kMaxDisplayRows  = 50000000; // 安全低于 Qt5 QTableView 32 位像素高度上限
+    static constexpr int kMaxFilteredRows = 2000000;
+
     explicit ProtocolTableModel(QObject *parent = nullptr);
 
     void setDataAndFilter(const SerialDecoderConfig &cfg,
@@ -30,6 +37,22 @@ public:
                              bool packetView,
                              bool errorsOnly,
                              const QString &filterText);
+
+    // 异步筛选准备（绑定数据与配置，清空/保留映射等待异步结果到达）
+    void setDataIdentity(const SerialDecoderConfig &cfg,
+                         const SerialDecodeResult &result,
+                         bool packetView,
+                         int busFilter,
+                         bool errorsOnly);
+    void setSpiDataIdentity(const SpiDecoderConfig &cfg,
+                            const SpiDecodeResult &result,
+                            bool packetView,
+                            bool errorsOnly);
+    void applyFilteredIndices(QVector<quint64> &&indices, bool truncated);
+
+    // 后台流式解码期间增量追加行（beginInsertRows，零模型重置、零滚动跳动）
+    void refreshStreamingCounts();
+
     void setBaseEpochNs(qint64 epochNs = -1);
     void refreshDisplayTimeZone();
 
@@ -39,6 +62,12 @@ public:
     QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
 
     int sourceIndexAtRow(int row) const;
+    quint64 sourceIndex64AtRow(int row) const;
+    quint64 totalSourceCount() const;
+    bool isIdentityMode() const { return m_useIdentityMap; }
+    bool isDisplayCapped() const;
+    bool isFilterTruncated() const { return m_filterTruncated; }
+
     int findRowForFrame(int frameIndex) const;
     int findRowForSpiWord(int wordIndex) const;
     bool packetView() const { return m_packetView; }
@@ -52,8 +81,8 @@ public:
 private:
     QString cellText(int row, int col) const;
     QString spiCellText(int row, int col) const;
-    QString formatSpiTxData(const SpiDecodedTransaction &tx, bool isMosi) const;
-    QString formatSpiTxAscii(const SpiDecodedTransaction &tx) const;
+    QString formatSpiTxDataAt(quint64 txIdx, bool isMosi) const;
+    QString formatSpiTxAsciiAt(quint64 txIdx) const;
 
     ProtocolBusKind m_busKind = ProtocolBusKind::Serial;
     SerialDecoderConfig m_cfg;
@@ -64,7 +93,11 @@ private:
     int m_busFilter = 0;
     bool m_errorsOnly = false;
     qint64 m_baseEpochNs = -1;
-    QVector<int> m_visibleIndices;
+
+    bool m_useIdentityMap = true;
+    int m_identityRowCount = 0;
+    bool m_filterTruncated = false;
+    QVector<quint64> m_visibleIndices;
 };
 
 class ProtocolPanel : public QWidget
@@ -72,6 +105,7 @@ class ProtocolPanel : public QWidget
     Q_OBJECT
 public:
     explicit ProtocolPanel(QWidget *parent = nullptr);
+    ~ProtocolPanel() override;
 
     void setDecodeResult(const SerialDecoderConfig &cfg, const SerialDecodeResult &result);
     void selectFrame(int frameIndex);
@@ -87,15 +121,23 @@ public:
     void setBaseEpochNs(qint64 epochNs = -1);
     void refreshDisplayTimeZone();
 
+    // 供控制器在后台流式解码期间低频（~5 Hz）增量刷新行数与摘要条
+    void refreshStreamingProgress(const QString &statusNote = QString());
+
     void setPacketView(bool packetView);
     bool isPacketView() const { return m_packetView; }
-    bool exportCsvToFile(const QString &filePath, QString *errOut = nullptr) const;
+    bool exportCsvToFile(const QString &filePath,
+                         QString *errOut = nullptr,
+                         const std::atomic_bool *cancel = nullptr,
+                         const std::function<void(int percent)> &onProgress = nullptr) const;
 
 signals:
     void jumpToTimeRangeRequested(double startTimeMs, double endTimeMs, int frameIndex);
 
 private:
     void rebuildTable();
+    void startAsyncFilter(quint64 jobId, const QString &filterText);
+    void updateSummaryText(const QString &overrideStatus = QString());
     void applyColumnSizing();
     void updateToolbarForBus();
     void updateColumnVisibility();
@@ -124,6 +166,11 @@ private:
     bool m_syncing = false;
     bool m_lastSizedPacketView = true;
     ProtocolBusKind m_lastSizedBus = ProtocolBusKind::Serial;
+
+    QTimer m_searchDebounceTimer;
+    quint64 m_filterJobId = 0;
+    std::shared_ptr<std::atomic_bool> m_filterCancel;
+    bool m_filteringInFlight = false;
 };
 
 #endif // PROTOCOL_PANEL_H

@@ -1062,6 +1062,14 @@ void MainWindow::setupUi()
     });
     connect(m_recordPanel, &RecordReplayPanel::activePlotConfigured, this, [this]() {
         syncReplayChannelAliasesFromActiveRecord();
+        if (m_protocolController) {
+            auto *plot = m_replayPlotArea ? m_replayPlotArea->activeWidget() : nullptr;
+            auto *rec = (plot && plot->isRecordReplay()) ? plot->replayRecord() : nullptr;
+            if (rec)
+                m_protocolController->onReplayRecordChanged(rec->info.directory, rec->info.recordId, rec->round);
+            else
+                m_protocolController->onReplayRecordChanged(QString(), 0ULL, 0u);
+        }
         if (m_replayPlotArea->activeWidget()) {
             m_replayParamPanel->refreshCursorSources();
             m_replayParamPanel->syncCursorUiFromWidget();
@@ -1081,6 +1089,8 @@ void MainWindow::setupUi()
             scheduleSerialDecode();
     });
     connect(m_replayBrowser, &QStackedWidget::currentChanged, this, [this](int) {
+        if (m_protocolController && m_replayBrowser->currentWidget() != m_recordPanel)
+            m_protocolController->onReplayRecordChanged(QString(), 0ULL, 0u);
         updateAcquisitionControls();
         updateMeasurements();
         scheduleSerialDecode();

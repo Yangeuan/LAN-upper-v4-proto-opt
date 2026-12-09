@@ -1,0 +1,6 @@
+build_rel/
+release/
+debug/
+*.user
+*.stash
+.qmake.stash

@@ -435,9 +435,9 @@ ProtocolDecodeController::ProtocolDecodeController(QObject *parent)
             && srcModel->capturePreview().received < srcModel->capturePreview().points;
         // 分段传输前段为空闲电平时先保留上一次非空解码表，避免画面闪烁清空
         const bool keepPrevDuringPartial = partialPreview
-            && res.frames.isEmpty()
+            && !res.hasAnyFrames()
             && pp
-            && !pp->result().frames.isEmpty();
+            && pp->result().hasAnyFrames();
 
         if (cacheEntry.valid && !keepPrevDuringPartial)
             m_windowCache[side] = cacheEntry;
@@ -454,46 +454,6 @@ ProtocolDecodeController::ProtocolDecodeController(QObject *parent)
             if (m_activeBus == ProtocolBusKind::Serial)
                 runWindowDecode();
         }
-    });
-
-    connect(&m_fullWatcher, &QFutureWatcher<SerialDecodeResult>::finished, this, [this]() {
-        const SerialDecodeResult res = m_fullWatcher.result();
-        const SerialDecoderConfig cfg = m_fullWatcher.property("cfg").value<SerialDecoderConfig>();
-        const bool cancelled = m_fullCancel && m_fullCancel->load();
-        ProtocolDockWidget *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr;
-        if (cancelled) {
-            if (dock)
-                dock->setFullDecodeProgress(false, 0, QStringLiteral("全记录解码已取消"));
-            return;
-        }
-
-        const auto *recPtr = reinterpret_cast<const SmbReplayRecording *>(m_fullWatcher.property("recPtr").toULongLong());
-        const QString dir = m_fullWatcher.property("recDir").toString();
-        const quint32 round = m_fullWatcher.property("recRound").toUInt();
-        const double trigMs = m_fullWatcher.property("trigMs").toDouble();
-        WaveformModel *rpModel = m_host.replayModel ? m_host.replayModel() : nullptr;
-
-        ++m_windowRev;
-        m_pinnedRecord.valid = res.valid;
-        m_pinnedRecord.recPtr = recPtr;
-        m_pinnedRecord.directory = dir;
-        m_pinnedRecord.round = round;
-        m_pinnedRecord.triggerMs = trigMs;
-        m_pinnedRecord.paramKey = DecodeParamKey::fromConfig(cfg);
-        m_pinnedRecord.chScaleFingerprints = recordChannelFingerprints(rpModel, recPtr, cfg);
-        m_pinnedRecord.result = res;
-        m_pinnedRecord.generationId = ++m_nextResultGenId;
-
-        if (dock) {
-            dock->setFullDecodeProgress(
-                false, 100,
-                QStringLiteral("全记录解码完成：%1 帧 / %2 包")
-                    .arg(res.frames.size()).arg(res.packets.size()));
-            if (m_activeBus == ProtocolBusKind::Serial)
-                dock->setSerialOversampleInfo(res.sampleRate, cfg.baudRate);
-        }
-        if (m_activeBus == ProtocolBusKind::Serial)
-            pushResultToSide(1, m_config.enabled ? m_config : cfg, res, m_pinnedRecord.generationId, true);
     });
 
     connect(&m_spiWindowWatcher, &QFutureWatcher<SpiDecodeResult>::finished, this, [this]() {
@@ -531,9 +491,9 @@ ProtocolDecodeController::ProtocolDecodeController(QObject *parent)
             && srcModel->capturePreview().received > 0
             && srcModel->capturePreview().received < srcModel->capturePreview().points;
         const bool keepPrevDuringPartial = partialPreview
-            && res.words.isEmpty()
+            && !res.hasAnyWords()
             && pp
-            && !pp->spiResult().words.isEmpty();
+            && pp->spiResult().hasAnyWords();
 
         if (cacheEntry.valid && !keepPrevDuringPartial)
             m_spiWindowCache[side] = cacheEntry;
@@ -550,46 +510,6 @@ ProtocolDecodeController::ProtocolDecodeController(QObject *parent)
             if (m_activeBus == ProtocolBusKind::Spi)
                 runWindowDecode();
         }
-    });
-
-    connect(&m_spiFullWatcher, &QFutureWatcher<SpiDecodeResult>::finished, this, [this]() {
-        const SpiDecodeResult res = m_spiFullWatcher.result();
-        const SpiDecoderConfig cfg = m_spiFullWatcher.property("cfg").value<SpiDecoderConfig>();
-        const bool cancelled = m_spiFullCancel && m_spiFullCancel->load();
-        ProtocolDockWidget *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr;
-        if (cancelled) {
-            if (dock)
-                dock->setFullDecodeProgress(false, 0, QStringLiteral("全记录解码已取消"));
-            return;
-        }
-
-        const auto *recPtr = reinterpret_cast<const SmbReplayRecording *>(m_spiFullWatcher.property("recPtr").toULongLong());
-        const QString dir = m_spiFullWatcher.property("recDir").toString();
-        const quint32 round = m_spiFullWatcher.property("recRound").toUInt();
-        const double trigMs = m_spiFullWatcher.property("trigMs").toDouble();
-        WaveformModel *rpModel = m_host.replayModel ? m_host.replayModel() : nullptr;
-
-        ++m_windowRev;
-        m_spiPinnedRecord.valid = res.valid;
-        m_spiPinnedRecord.recPtr = recPtr;
-        m_spiPinnedRecord.directory = dir;
-        m_spiPinnedRecord.round = round;
-        m_spiPinnedRecord.triggerMs = trigMs;
-        m_spiPinnedRecord.paramKey = SpiDecodeParamKey::fromConfig(cfg);
-        m_spiPinnedRecord.chScaleFingerprints = recordSpiChannelFingerprints(rpModel, recPtr, cfg);
-        m_spiPinnedRecord.result = res;
-        m_spiPinnedRecord.generationId = ++m_nextResultGenId;
-
-        if (dock) {
-            dock->setFullDecodeProgress(
-                false, 100,
-                QStringLiteral("全记录解码完成：%1 字 / %2 笔事务")
-                    .arg(res.words.size()).arg(res.transactions.size()));
-            if (m_activeBus == ProtocolBusKind::Spi)
-                dock->setSpiSignalInfo(res.sampleRate, res.measuredSclkHz, res.samplesPerSclk);
-        }
-        if (m_activeBus == ProtocolBusKind::Spi)
-            pushSpiResultToSide(1, m_spiConfig.enabled ? m_spiConfig : cfg, res, m_spiPinnedRecord.generationId, true);
     });
 }
 
@@ -608,12 +528,15 @@ void ProtocolDecodeController::shutdown()
     m_debounceTimer.stop();
     m_windowPending = false;
     m_spiWindowPending = false;
-    if (m_fullCancel) m_fullCancel->store(true, std::memory_order_relaxed);
-    if (m_spiFullCancel) m_spiFullCancel->store(true, std::memory_order_relaxed);
+    ++m_fullJobId;
+    if (m_activeFullJob.cancel)
+        m_activeFullJob.cancel->store(true, std::memory_order_relaxed);
+    m_activeFullJob.running = false;
+    m_activeFullJob.record.reset();
     if (m_windowWatcher.isRunning()) m_windowWatcher.waitForFinished();
     if (m_spiWindowWatcher.isRunning()) m_spiWindowWatcher.waitForFinished();
-    if (m_fullWatcher.isRunning()) m_fullWatcher.waitForFinished();
-    if (m_spiFullWatcher.isRunning()) m_spiFullWatcher.waitForFinished();
+    if (auto *pool = ScopeThreadPools::protocolDecodePool())
+        pool->waitForDone();
 }
 
 void ProtocolDecodeController::invalidateCache()
@@ -752,8 +675,10 @@ void ProtocolDecodeController::setActiveBus(ProtocolBusKind bus, bool syncPanels
     m_debounceTimer.stop();
     m_windowPending = false;
     m_spiWindowPending = false;
-    if (busChanged && (m_fullWatcher.isRunning() || m_spiFullWatcher.isRunning()))
+    if (busChanged && m_activeFullJob.running) {
+        ++m_fullJobId;
         cancelFullRecordDecode();
+    }
     m_activeBus = bus;
 
     m_lastUiPush[0] = {};
@@ -884,24 +809,34 @@ void ProtocolDecodeController::runSerialWindowDecode()
     if (!plot->isRecordReplay() &&
         model->capturePreview().received > 0 &&
         model->capturePreview().received < model->capturePreview().points &&
-        !pp->result().frames.isEmpty()) {
+        pp->result().hasAnyFrames()) {
         return;
     }
 
-    // 级联缓存 1：SMB 长记录已钉住全记录解码结果 -> 平移缩放或切显示进制均 O(1) 命中
+    // 级联缓存 1：SMB 长记录正在后台流式全记录解码或已钉住全记录结果 -> 零闪烁 O(1) 命中
     if (plot->isRecordReplay()) {
         if (const auto rec = plot->replayRecordShared()) {
             const auto fp = recordChannelFingerprints(model, rec.get(), cfg);
+            if (m_activeFullJob.running &&
+                m_activeFullJob.bus == ProtocolBusKind::Serial &&
+                m_activeFullJob.directory == rec->info.directory &&
+                m_activeFullJob.recordId == rec->info.recordId &&
+                m_activeFullJob.round == rec->round &&
+                m_activeFullJob.serParamKey == paramKey &&
+                m_activeFullJob.chScaleFingerprints == fp) {
+                return;
+            }
             if (m_pinnedRecord.valid &&
-                m_pinnedRecord.recPtr == rec.get() &&
                 m_pinnedRecord.directory == rec->info.directory &&
+                m_pinnedRecord.recordId == rec->info.recordId &&
                 m_pinnedRecord.round == rec->round &&
+                m_pinnedRecord.totalPoints == rec->totalPoints &&
                 fuzzyEq(m_pinnedRecord.triggerMs, plot->recordTriggerMs()) &&
                 m_pinnedRecord.paramKey == paramKey &&
                 m_pinnedRecord.chScaleFingerprints == fp) {
                 ++m_cacheHits;
                 ++m_windowRev;
-                if (dock) dock->setSerialOversampleInfo(double(rec->info.sampleRate), cfg.baudRate);
+                if (dock) dock->setSerialOversampleInfo(rec->info.effectiveSampleRateHz(), cfg.baudRate);
                 pushResultToSide(side, cfg, m_pinnedRecord.result, m_pinnedRecord.generationId, false);
                 return;
             }
@@ -1155,18 +1090,28 @@ void ProtocolDecodeController::runSpiWindowDecode()
     if (!plot->isRecordReplay() &&
         model->capturePreview().received > 0 &&
         model->capturePreview().received < model->capturePreview().points &&
-        !pp->spiResult().words.isEmpty()) {
+        pp->spiResult().hasAnyWords()) {
         return;
     }
 
-    // 级联缓存 1：SMB 长记录已钉住全记录解码结果
+    // 级联缓存 1：SMB 长记录正在后台流式全记录解码或已钉住全记录结果
     if (plot->isRecordReplay()) {
         if (const auto rec = plot->replayRecordShared()) {
             const auto fp = recordSpiChannelFingerprints(model, rec.get(), cfg);
+            if (m_activeFullJob.running &&
+                m_activeFullJob.bus == ProtocolBusKind::Spi &&
+                m_activeFullJob.directory == rec->info.directory &&
+                m_activeFullJob.recordId == rec->info.recordId &&
+                m_activeFullJob.round == rec->round &&
+                m_activeFullJob.spiParamKey == paramKey &&
+                m_activeFullJob.chScaleFingerprints == fp) {
+                return;
+            }
             if (m_spiPinnedRecord.valid &&
-                m_spiPinnedRecord.recPtr == rec.get() &&
                 m_spiPinnedRecord.directory == rec->info.directory &&
+                m_spiPinnedRecord.recordId == rec->info.recordId &&
                 m_spiPinnedRecord.round == rec->round &&
+                m_spiPinnedRecord.totalPoints == rec->totalPoints &&
                 fuzzyEq(m_spiPinnedRecord.triggerMs, plot->recordTriggerMs()) &&
                 m_spiPinnedRecord.paramKey == paramKey &&
                 m_spiPinnedRecord.chScaleFingerprints == fp) {
@@ -1607,11 +1552,10 @@ void ProtocolDecodeController::startFullRecordDecode()
         return;
     }
 
-    cancelFullRecordDecode();
-    if (m_fullWatcher.isRunning())
-        m_fullWatcher.waitForFinished();
-    if (m_spiFullWatcher.isRunning())
-        m_spiFullWatcher.waitForFinished();
+    // 绝不在 GUI 线程 waitForFinished()：通过原子取消令牌 + 单调 jobId 毫秒级无缝切换新任务
+    if (m_activeFullJob.cancel)
+        m_activeFullJob.cancel->store(true, std::memory_order_relaxed);
+    const quint64 jobId = ++m_fullJobId;
     m_debounceTimer.stop();
     m_windowPending = false;
     m_spiWindowPending = false;
@@ -1619,10 +1563,25 @@ void ProtocolDecodeController::startFullRecordDecode()
 
     const double trigMs = plot->recordTriggerMs();
     auto cancelFlag = std::make_shared<std::atomic_bool>(false);
-    QPointer<ProtocolDockWidget> safeDock(dock);
+    QPointer<ProtocolDecodeController> self(this);
+
+    auto formatEtaText = [](const SerialDecoder::FullDecodeProgressInfo &info) -> QString {
+        QString txt = info.stageText;
+        if (info.etaSeconds >= 0.5) {
+            if (info.etaSeconds >= 60.0) {
+                const int mins = int(info.etaSeconds) / 60;
+                const int secs = int(info.etaSeconds) % 60;
+                txt += QStringLiteral(" · 剩余约 %1m%2s").arg(mins).arg(secs, 2, 10, QLatin1Char('0'));
+            } else {
+                txt += QStringLiteral(" · 剩余约 %1s").arg(info.etaSeconds, 0, 'f', 0);
+            }
+        }
+        return txt;
+    };
 
     if (m_activeBus == ProtocolBusKind::Spi) {
-        const SpiDecoderConfig cfg = m_spiConfig;
+        SpiDecoderConfig cfg = m_spiConfig;
+        cfg.enabled = true;
         std::array<SpiDecoder::ChannelScaling, 32> scaling{};
         for (int ch = 0; ch < 32; ++ch) {
             const auto &cd = rpModel->channel(ch);
@@ -1632,34 +1591,118 @@ void ProtocolDecodeController::startFullRecordDecode()
             scaling[ch].inverted = cd.inverted;
             scaling[ch].grounded = (cd.coupling == CouplingMode::GND);
         }
-        m_spiFullCancel = cancelFlag;
+
+        m_activeFullJob = ActiveFullJob{};
+        m_activeFullJob.running = true;
+        m_activeFullJob.bus = ProtocolBusKind::Spi;
+        m_activeFullJob.jobId = jobId;
+        m_activeFullJob.directory = rec->info.directory;
+        m_activeFullJob.recordId = rec->info.recordId;
+        m_activeFullJob.round = rec->round;
+        m_activeFullJob.totalPoints = rec->totalPoints;
+        m_activeFullJob.triggerMs = trigMs;
+        m_activeFullJob.record = rec;
+        m_activeFullJob.cancel = cancelFlag;
+        m_activeFullJob.spiCfg = cfg;
+        m_activeFullJob.spiParamKey = SpiDecodeParamKey::fromConfig(cfg);
+        m_activeFullJob.chScaleFingerprints = recordSpiChannelFingerprints(rpModel, rec.get(), cfg);
+        m_activeFullJob.streamingGenId = ++m_nextResultGenId;
 
         if (dock)
-            dock->setFullDecodeProgress(true, 0, QStringLiteral("正在后台全记录解码..."));
+            dock->setFullDecodeProgress(true, 0, QStringLiteral("正在准备全记录 SPI 解码..."));
 
-        m_spiFullWatcher.setProperty("cfg", QVariant::fromValue(cfg));
-        m_spiFullWatcher.setProperty("recPtr", QVariant::fromValue(quint64(reinterpret_cast<quintptr>(rec.get()))));
-        m_spiFullWatcher.setProperty("recDir", rec->info.directory);
-        m_spiFullWatcher.setProperty("recRound", rec->round);
-        m_spiFullWatcher.setProperty("trigMs", trigMs);
-
-        m_spiFullWatcher.setFuture(QtConcurrent::run(ScopeThreadPools::backgroundIoPool(),
-                                                     [this, safeDock, rec, cfg, scaling, trigMs, cancelFlag]() {
-            return SpiDecoder::decodeSmbRecording(
+        QtConcurrent::run(ScopeThreadPools::protocolDecodePool(),
+                          [self, jobId, rec, cfg, scaling, trigMs, cancelFlag, formatEtaText]() {
+            const SpiDecodeResult res = SpiDecoder::decodeSmbRecordingEx(
                 *rec, cfg, scaling, trigMs, cancelFlag.get(),
-                [this, safeDock](int pct) {
-                    QMetaObject::invokeMethod(this, [safeDock, pct]() {
-                        if (safeDock) {
-                            safeDock->setFullDecodeProgress(
-                                true, pct, QStringLiteral("正在全记录解码：%1%").arg(pct));
+                [self, jobId, formatEtaText](const SerialDecoder::FullDecodeProgressInfo &info) {
+                    if (!self) return;
+                    const QString rich = formatEtaText(info);
+                    QMetaObject::invokeMethod(self, [self, jobId, info, rich]() {
+                        if (!self || !self->m_activeFullJob.running || self->m_activeFullJob.jobId != jobId)
+                            return;
+                        if (auto *d = self->m_host.protocolDockWidget ? self->m_host.protocolDockWidget() : nullptr)
+                            d->setFullDecodeProgress(true, info.percent, rich);
+                        if (self->m_activeBus == ProtocolBusKind::Spi) {
+                            if (auto *pp = self->m_host.replayProtocolPanel ? self->m_host.replayProtocolPanel() : nullptr)
+                                pp->refreshStreamingProgress(QStringLiteral("后台解码中 %1%").arg(info.percent));
+                            if (auto *area = self->m_host.replayPlotArea ? self->m_host.replayPlotArea() : nullptr) {
+                                for (auto *w : area->widgets())
+                                    if (w) w->update();
+                            }
                         }
                     }, Qt::QueuedConnection);
-                });
-        }));
+                },
+                [self, jobId, cfg](const std::shared_ptr<const SpiDecodeStore> &store) {
+                    if (!self || !store) return;
+                    QMetaObject::invokeMethod(self, [self, jobId, cfg, store]() {
+                        if (!self || !self->m_activeFullJob.running || self->m_activeFullJob.jobId != jobId)
+                            return;
+                        SpiDecodeResult liveRes;
+                        liveRes.valid = true;
+                        liveRes.partial = true;
+                        liveRes.sampleRate = store->sampleRate();
+                        liveRes.summaryNote = QStringLiteral("后台流式解码中...");
+                        liveRes.store = store;
+                        if (self->m_activeBus == ProtocolBusKind::Spi) {
+                            self->pushSpiResultToSide(
+                                1, self->m_spiConfig.enabled ? self->m_spiConfig : cfg,
+                                liveRes, self->m_activeFullJob.streamingGenId, true);
+                        }
+                    }, Qt::QueuedConnection);
+                },
+                true);
+
+            if (!self) return;
+            QMetaObject::invokeMethod(self, [self, jobId, res, cfg, cancelFlag]() {
+                if (!self || self->m_activeFullJob.jobId != jobId) return;
+                const ActiveFullJob doneJob = self->m_activeFullJob;
+                self->m_activeFullJob.running = false;
+                self->m_activeFullJob.record.reset();
+
+                const bool cancelled = cancelFlag && cancelFlag->load(std::memory_order_relaxed);
+                ProtocolDockWidget *d = self->m_host.protocolDockWidget ? self->m_host.protocolDockWidget() : nullptr;
+
+                if (cancelled && !res.hasAnyWords()) {
+                    if (d) d->setFullDecodeProgress(false, 0, QStringLiteral("全记录解码已取消"));
+                    return;
+                }
+
+                ++self->m_windowRev;
+                self->m_spiPinnedRecord.valid = res.valid;
+                self->m_spiPinnedRecord.directory = doneJob.directory;
+                self->m_spiPinnedRecord.recordId = doneJob.recordId;
+                self->m_spiPinnedRecord.round = doneJob.round;
+                self->m_spiPinnedRecord.totalPoints = doneJob.totalPoints;
+                self->m_spiPinnedRecord.triggerMs = doneJob.triggerMs;
+                self->m_spiPinnedRecord.paramKey = doneJob.spiParamKey;
+                self->m_spiPinnedRecord.chScaleFingerprints = doneJob.chScaleFingerprints;
+                self->m_spiPinnedRecord.result = res;
+                self->m_spiPinnedRecord.generationId = ++self->m_nextResultGenId;
+
+                if (d) {
+                    const QString statusTxt = cancelled
+                        ? QStringLiteral("全记录解码已中止（保留 %1 笔事务 / %2 字）")
+                              .arg(res.transactionCount()).arg(res.wordCount())
+                        : QStringLiteral("全记录解码完成：%1 笔事务 / %2 字%3")
+                              .arg(res.transactionCount()).arg(res.wordCount())
+                              .arg(res.summaryNote.isEmpty() ? QString() : QStringLiteral(" · %1").arg(res.summaryNote));
+                    d->setFullDecodeProgress(false, cancelled ? 0 : 100, statusTxt);
+                    if (self->m_activeBus == ProtocolBusKind::Spi)
+                        d->setSpiSignalInfo(res.sampleRate, res.measuredSclkHz, res.samplesPerSclk);
+                }
+                if (self->m_activeBus == ProtocolBusKind::Spi) {
+                    self->pushSpiResultToSide(
+                        1, self->m_spiConfig.enabled ? self->m_spiConfig : cfg,
+                        res, self->m_spiPinnedRecord.generationId, true);
+                }
+            }, Qt::QueuedConnection);
+        });
         return;
     }
 
-    const SerialDecoderConfig cfg = m_config;
+    SerialDecoderConfig cfg = m_config;
+    cfg.enabled = true;
     std::array<SerialDecoder::ChannelScaling, 32> scaling{};
     for (int ch = 0; ch < 32; ++ch) {
         const auto &cd = rpModel->channel(ch);
@@ -1669,38 +1712,139 @@ void ProtocolDecodeController::startFullRecordDecode()
         scaling[ch].inverted = cd.inverted;
         scaling[ch].grounded = (cd.coupling == CouplingMode::GND);
     }
-    m_fullCancel = cancelFlag;
+
+    m_activeFullJob = ActiveFullJob{};
+    m_activeFullJob.running = true;
+    m_activeFullJob.bus = ProtocolBusKind::Serial;
+    m_activeFullJob.jobId = jobId;
+    m_activeFullJob.directory = rec->info.directory;
+    m_activeFullJob.recordId = rec->info.recordId;
+    m_activeFullJob.round = rec->round;
+    m_activeFullJob.totalPoints = rec->totalPoints;
+    m_activeFullJob.triggerMs = trigMs;
+    m_activeFullJob.record = rec;
+    m_activeFullJob.cancel = cancelFlag;
+    m_activeFullJob.serCfg = cfg;
+    m_activeFullJob.serParamKey = DecodeParamKey::fromConfig(cfg);
+    m_activeFullJob.chScaleFingerprints = recordChannelFingerprints(rpModel, rec.get(), cfg);
+    m_activeFullJob.streamingGenId = ++m_nextResultGenId;
 
     if (dock)
-        dock->setFullDecodeProgress(true, 0, QStringLiteral("正在后台全记录解码..."));
+        dock->setFullDecodeProgress(true, 0, QStringLiteral("正在准备全记录串口解码..."));
 
-    m_fullWatcher.setProperty("cfg", QVariant::fromValue(cfg));
-    m_fullWatcher.setProperty("recPtr", QVariant::fromValue(quint64(reinterpret_cast<quintptr>(rec.get()))));
-    m_fullWatcher.setProperty("recDir", rec->info.directory);
-    m_fullWatcher.setProperty("recRound", rec->round);
-    m_fullWatcher.setProperty("trigMs", trigMs);
-
-    m_fullWatcher.setFuture(QtConcurrent::run(ScopeThreadPools::backgroundIoPool(),
-                                              [this, safeDock, rec, cfg, scaling, trigMs, cancelFlag]() {
-        return SerialDecoder::decodeSmbRecording(
+    QtConcurrent::run(ScopeThreadPools::protocolDecodePool(),
+                      [self, jobId, rec, cfg, scaling, trigMs, cancelFlag, formatEtaText]() {
+        const SerialDecodeResult res = SerialDecoder::decodeSmbRecordingEx(
             *rec, cfg, scaling, trigMs, cancelFlag.get(),
-            [this, safeDock](int pct) {
-                QMetaObject::invokeMethod(this, [safeDock, pct]() {
-                    if (safeDock) {
-                        safeDock->setFullDecodeProgress(
-                            true, pct, QStringLiteral("正在全记录解码：%1%").arg(pct));
+            [self, jobId, formatEtaText](const SerialDecoder::FullDecodeProgressInfo &info) {
+                if (!self) return;
+                const QString rich = formatEtaText(info);
+                QMetaObject::invokeMethod(self, [self, jobId, info, rich]() {
+                    if (!self || !self->m_activeFullJob.running || self->m_activeFullJob.jobId != jobId)
+                        return;
+                    if (auto *d = self->m_host.protocolDockWidget ? self->m_host.protocolDockWidget() : nullptr)
+                        d->setFullDecodeProgress(true, info.percent, rich);
+                    if (self->m_activeBus == ProtocolBusKind::Serial) {
+                        if (auto *pp = self->m_host.replayProtocolPanel ? self->m_host.replayProtocolPanel() : nullptr)
+                            pp->refreshStreamingProgress(QStringLiteral("后台解码中 %1%").arg(info.percent));
+                        if (auto *area = self->m_host.replayPlotArea ? self->m_host.replayPlotArea() : nullptr) {
+                            for (auto *w : area->widgets())
+                                if (w) w->update();
+                        }
                     }
                 }, Qt::QueuedConnection);
-            });
-    }));
+            },
+            [self, jobId, cfg](const std::shared_ptr<const SerialDecodeStore> &store) {
+                if (!self || !store) return;
+                QMetaObject::invokeMethod(self, [self, jobId, cfg, store]() {
+                    if (!self || !self->m_activeFullJob.running || self->m_activeFullJob.jobId != jobId)
+                        return;
+                    SerialDecodeResult liveRes;
+                    liveRes.valid = true;
+                    liveRes.partial = true;
+                    liveRes.sampleRate = store->sampleRate();
+                    liveRes.samplesPerBit = store->samplesPerBit();
+                    liveRes.summaryNote = QStringLiteral("后台流式解码中...");
+                    liveRes.store = store;
+                    if (self->m_activeBus == ProtocolBusKind::Serial) {
+                        self->pushResultToSide(
+                            1, self->m_config.enabled ? self->m_config : cfg,
+                            liveRes, self->m_activeFullJob.streamingGenId, true);
+                    }
+                }, Qt::QueuedConnection);
+            },
+            true);
+
+        if (!self) return;
+        QMetaObject::invokeMethod(self, [self, jobId, res, cfg, cancelFlag]() {
+            if (!self || self->m_activeFullJob.jobId != jobId) return;
+            const ActiveFullJob doneJob = self->m_activeFullJob;
+            self->m_activeFullJob.running = false;
+            self->m_activeFullJob.record.reset();
+
+            const bool cancelled = cancelFlag && cancelFlag->load(std::memory_order_relaxed);
+            ProtocolDockWidget *d = self->m_host.protocolDockWidget ? self->m_host.protocolDockWidget() : nullptr;
+
+            if (cancelled && !res.hasAnyFrames()) {
+                if (d) d->setFullDecodeProgress(false, 0, QStringLiteral("全记录解码已取消"));
+                return;
+            }
+
+            ++self->m_windowRev;
+            self->m_pinnedRecord.valid = res.valid;
+            self->m_pinnedRecord.directory = doneJob.directory;
+            self->m_pinnedRecord.recordId = doneJob.recordId;
+            self->m_pinnedRecord.round = doneJob.round;
+            self->m_pinnedRecord.totalPoints = doneJob.totalPoints;
+            self->m_pinnedRecord.triggerMs = doneJob.triggerMs;
+            self->m_pinnedRecord.paramKey = doneJob.serParamKey;
+            self->m_pinnedRecord.chScaleFingerprints = doneJob.chScaleFingerprints;
+            self->m_pinnedRecord.result = res;
+            self->m_pinnedRecord.generationId = ++self->m_nextResultGenId;
+
+            if (d) {
+                const QString statusTxt = cancelled
+                    ? QStringLiteral("全记录解码已中止（保留 %1 帧 / %2 包）")
+                          .arg(res.frameCount()).arg(res.packetCount())
+                    : QStringLiteral("全记录解码完成：%1 帧 / %2 包%3")
+                          .arg(res.frameCount()).arg(res.packetCount())
+                          .arg(res.summaryNote.isEmpty() ? QString() : QStringLiteral(" · %1").arg(res.summaryNote));
+                d->setFullDecodeProgress(false, cancelled ? 0 : 100, statusTxt);
+                if (self->m_activeBus == ProtocolBusKind::Serial)
+                    d->setSerialOversampleInfo(res.sampleRate, cfg.baudRate);
+            }
+            if (self->m_activeBus == ProtocolBusKind::Serial) {
+                self->pushResultToSide(
+                    1, self->m_config.enabled ? self->m_config : cfg,
+                    res, self->m_pinnedRecord.generationId, true);
+            }
+        }, Qt::QueuedConnection);
+    });
 }
 
 void ProtocolDecodeController::cancelFullRecordDecode()
 {
-    if (m_fullCancel)
-        m_fullCancel->store(true, std::memory_order_relaxed);
-    if (m_spiFullCancel)
-        m_spiFullCancel->store(true, std::memory_order_relaxed);
+    if (m_activeFullJob.cancel)
+        m_activeFullJob.cancel->store(true, std::memory_order_relaxed);
+    if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr) {
+        if (m_activeFullJob.running)
+            dock->setFullDecodeProgress(false, 0, QStringLiteral("正在中止全记录解码..."));
+    }
+}
+
+void ProtocolDecodeController::onReplayRecordChanged(const QString &directory, quint64 recordId, quint32 round)
+{
+    if (!m_activeFullJob.running) return;
+    if (m_activeFullJob.directory == directory &&
+        m_activeFullJob.recordId == recordId &&
+        m_activeFullJob.round == round) {
+        return;
+    }
+    ++m_fullJobId;
+    if (m_activeFullJob.cancel)
+        m_activeFullJob.cancel->store(true, std::memory_order_relaxed);
+    m_activeFullJob.running = false;
+    m_activeFullJob.record.reset();
     if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr)
-        dock->setFullDecodeProgress(false, 0, QStringLiteral("已取消全记录解码"));
+        dock->setFullDecodeProgress(false, 0, QStringLiteral("已切换回放记录，原全记录解码已自动中止"));
 }

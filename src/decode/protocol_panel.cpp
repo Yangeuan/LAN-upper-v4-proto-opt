@@ -1,6 +1,8 @@
 #include "smb_record_reader.h"
 #include "protocol_panel.h"
+#include "scope_thread_pools.h"
 
+#include <QApplication>
 #include <QBrush>
 #include <QButtonGroup>
 #include <QFileDialog>
@@ -9,14 +11,24 @@
 #include <QHeaderView>
 #include <QItemSelectionModel>
 #include <QMessageBox>
+#include <QPointer>
+#include <QProgressDialog>
 #include <QSaveFile>
 #include <QSignalBlocker>
 #include <QStringList>
-#include <QTextStream>
 #include <QVBoxLayout>
+#include <QtConcurrentRun>
 #include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <vector>
 
 namespace {
+
+constexpr quint64 kSyncFilterThreshold = 20000ULL;
+constexpr quint64 kAsyncExportThreshold = 50000ULL;
+
 QString segBtnStyle(size_t idx, size_t cnt)
 {
     QString radius;
@@ -51,16 +63,575 @@ QString formatTimestampMs(double ms, qint64 baseEpochNs = -1)
     return QStringLiteral("%1 ms").arg(ms, 0, 'f', 4);
 }
 
-QString csvEscape(const QString &text)
+QByteArray csvEscapeUtf8(const QString &text)
 {
-    QString out = text;
-    out.replace(QLatin1Char('"'), QStringLiteral("\"\""));
-    return out;
+    QByteArray b = text.toUtf8();
+    if (b.indexOf('"') >= 0)
+        b.replace("\"", "\"\"");
+    return b;
 }
+
+// 栈上零分配快速单字节/单字匹配（供后台数百万行筛选使用）
+bool matchSerialCompactFrame(const CompactSerialFrame &cf, int dataBits, const QByteArray &needleUpper)
+{
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    char hexBuf[6];
+    int hexLen = 0;
+    if (dataBits > 8) {
+        hexBuf[hexLen++] = kHex[(cf.value >> 8) & 0xFu];
+        hexBuf[hexLen++] = kHex[(cf.value >> 4) & 0xFu];
+        hexBuf[hexLen++] = kHex[cf.value & 0xFu];
+    } else {
+        hexBuf[hexLen++] = kHex[(cf.value >> 4) & 0xFu];
+        hexBuf[hexLen++] = kHex[cf.value & 0xFu];
+    }
+    hexBuf[hexLen] = '\0';
+    if (QByteArray::fromRawData(hexBuf, hexLen).contains(needleUpper))
+        return true;
+
+    const quint8 ch = static_cast<quint8>(cf.value & 0xFFu);
+    char ascBuf[4];
+    int ascLen = 0;
+    if (ch >= 0x20 && ch <= 0x7E) {
+        char c = char(ch);
+        if (c >= 'a' && c <= 'z') c = char(c - ('a' - 'A'));
+        ascBuf[ascLen++] = c;
+    } else if (ch == '\r') { ascBuf[0] = '\\'; ascBuf[1] = 'R'; ascLen = 2; }
+    else if (ch == '\n')   { ascBuf[0] = '\\'; ascBuf[1] = 'N'; ascLen = 2; }
+    else if (ch == '\t')   { ascBuf[0] = '\\'; ascBuf[1] = 'T'; ascLen = 2; }
+    else                   { ascBuf[0] = '.'; ascLen = 1; }
+    return QByteArray::fromRawData(ascBuf, ascLen).contains(needleUpper);
+}
+
+bool matchSpiCompactWord(const CompactSpiWord &cw, const SpiDecoderConfig &cfg,
+                         const QString &needle, const QByteArray &needleUpper, bool pureAsciiNeedle)
+{
+    const int bits = (cw.bitCount > 0) ? int(cw.bitCount) : cfg.wordBits;
+    const int digits = qBound(1, (bits + 3) / 4, 8);
+    static constexpr char kHex[] = "0123456789ABCDEF";
+
+    auto hexContains = [&](quint32 val) -> bool {
+        char buf[12];
+        for (int i = digits - 1; i >= 0; --i) {
+            buf[i] = kHex[val & 0xFu];
+            val >>= 4;
+        }
+        return QByteArray::fromRawData(buf, digits).contains(needleUpper);
+    };
+
+    if (pureAsciiNeedle) {
+        if (cw.hasMosi() && hexContains(cw.mosiValue)) return true;
+        if (cw.hasMiso() && hexContains(cw.misoValue)) return true;
+        if (cfg.radix == SerialDisplayRadix::Hex && needleUpper.size() <= 4) {
+            // 检查 ASCII 字符
+            auto asciiMatch = [&](quint32 val) -> bool {
+                const quint8 b = static_cast<quint8>(val & 0xFFu);
+                if (b >= 0x20 && b <= 0x7E) {
+                    char c = char(b);
+                    if (c >= 'a' && c <= 'z') c = char(c - ('a' - 'A'));
+                    return needleUpper.size() == 1 && needleUpper.at(0) == c;
+                }
+                return false;
+            };
+            if (cw.hasMosi() && asciiMatch(cw.mosiValue)) return true;
+            if (cw.hasMiso() && asciiMatch(cw.misoValue)) return true;
+        }
+    }
+
+    // 兜底：非 Hex 进制或含中文状态（如"错误"/"残缺"/"毛刺"）
+    if (cfg.radix != SerialDisplayRadix::Hex) {
+        if (cw.hasMosi() && SpiDecoder::formatValue(cw.mosiValue, cfg.radix, bits).contains(needle, Qt::CaseInsensitive))
+            return true;
+        if (cw.hasMiso() && SpiDecoder::formatValue(cw.misoValue, cfg.radix, bits).contains(needle, Qt::CaseInsensitive))
+            return true;
+    }
+    if (!pureAsciiNeedle) {
+        SpiDecodedWord tmp;
+        tmp.hasMosi = cw.hasMosi();
+        tmp.mosiValue = cw.mosiValue;
+        tmp.hasMiso = cw.hasMiso();
+        tmp.misoValue = cw.misoValue;
+        tmp.bitCount = bits;
+        tmp.incompleteWord = cw.incompleteWord();
+        tmp.clkGlitchWarning = cw.clkGlitchWarning();
+        if (tmp.statusText().contains(needle, Qt::CaseInsensitive))
+            return true;
+    }
+    return false;
+}
+
+bool runFilterSyncOrAsyncSerial(
+    const SerialDecoderConfig &cfg,
+    const SerialDecodeResult &res,
+    bool packetView,
+    int busFilter,
+    bool errorsOnly,
+    const QString &filter,
+    QVector<quint64> &outMatched,
+    bool &outTruncated,
+    const std::atomic_bool *cancel = nullptr)
+{
+    outMatched.clear();
+    outTruncated = false;
+
+    auto matchBus = [busFilter](int busId) -> bool {
+        if (busFilter == 1) return busId == 0;
+        if (busFilter == 2) return busId == 1;
+        return true;
+    };
+
+    const bool hasFilter = !filter.isEmpty();
+    const QByteArray needleUpper = filter.toUpper().toUtf8();
+    const quint64 total = packetView ? res.packetCount() : res.frameCount();
+    outMatched.reserve(int(qMin<quint64>(total, 65536ULL)));
+
+    if (packetView) {
+        for (quint64 i = 0; i < total; ++i) {
+            if ((i & 0x3FFULL) == 0 && cancel && cancel->load(std::memory_order_relaxed))
+                return false;
+            const SerialDecodedPacket p = res.packetHeaderAt(i);
+            if (!matchBus(p.busId)) continue;
+            if (errorsOnly && p.errorCount == 0) continue;
+            if (hasFilter) {
+                const QString hexStr = res.formatPacketHex(i, cfg.dataBits, 4096);
+                const QString ascStr = res.formatPacketAscii(i, 4096);
+                if (!hexStr.contains(filter, Qt::CaseInsensitive) &&
+                    !ascStr.contains(filter, Qt::CaseInsensitive) &&
+                    !p.statusText.contains(filter, Qt::CaseInsensitive))
+                    continue;
+            }
+            if (outMatched.size() >= ProtocolTableModel::kMaxFilteredRows) {
+                outTruncated = true;
+                break;
+            }
+            outMatched.append(i);
+        }
+        return true;
+    }
+
+    if (res.store) {
+        std::vector<CompactSerialFrame> chunk(4096);
+        quint64 off = 0;
+        while (off < total) {
+            if (cancel && cancel->load(std::memory_order_relaxed)) return false;
+            const quint64 want = std::min<quint64>(chunk.size(), total - off);
+            const quint64 got = res.store->readFrames(off, want, chunk.data());
+            if (got == 0) break;
+            for (quint64 k = 0; k < got; ++k) {
+                const auto &cf = chunk[size_t(k)];
+                if (!matchBus(int(cf.busId))) continue;
+                if (errorsOnly && !cf.hasError()) continue;
+                if (hasFilter && !matchSerialCompactFrame(cf, cfg.dataBits, needleUpper))
+                    continue;
+                if (outMatched.size() >= ProtocolTableModel::kMaxFilteredRows) {
+                    outTruncated = true;
+                    return true;
+                }
+                outMatched.append(off + k);
+            }
+            off += got;
+        }
+        return true;
+    }
+
+    for (quint64 i = 0; i < total; ++i) {
+        if ((i & 0xFFFULL) == 0 && cancel && cancel->load(std::memory_order_relaxed))
+            return false;
+        const auto &f = res.frames.at(int(i));
+        if (!matchBus(f.busId)) continue;
+        if (errorsOnly && !f.hasError()) continue;
+        if (hasFilter) {
+            const QString hexStr = f.formatValue(SerialDisplayRadix::Hex, cfg.dataBits);
+            const QString ascStr = f.asciiChar();
+            if (!hexStr.contains(filter, Qt::CaseInsensitive) &&
+                !ascStr.contains(filter, Qt::CaseInsensitive))
+                continue;
+        }
+        if (outMatched.size() >= ProtocolTableModel::kMaxFilteredRows) {
+            outTruncated = true;
+            break;
+        }
+        outMatched.append(i);
+    }
+    return true;
+}
+
+bool runFilterSyncOrAsyncSpi(
+    const SpiDecoderConfig &cfg,
+    const SpiDecodeResult &res,
+    bool packetView,
+    bool errorsOnly,
+    const QString &filter,
+    QVector<quint64> &outMatched,
+    bool &outTruncated,
+    const std::atomic_bool *cancel = nullptr)
+{
+    outMatched.clear();
+    outTruncated = false;
+
+    const bool hasFilter = !filter.isEmpty();
+    const bool checkRadix = (cfg.radix != SerialDisplayRadix::Hex);
+    const QByteArray needleUpper = filter.toUpper().toUtf8();
+    bool pureAsciiNeedle = true;
+    for (int i = 0; i < filter.size(); ++i) {
+        if (filter.at(i).unicode() >= 0x80) {
+            pureAsciiNeedle = false;
+            break;
+        }
+    }
+
+    const quint64 total = packetView ? res.transactionCount() : res.wordCount();
+    outMatched.reserve(int(qMin<quint64>(total, 65536ULL)));
+
+    if (packetView) {
+        for (quint64 i = 0; i < total; ++i) {
+            if ((i & 0x3FFULL) == 0 && cancel && cancel->load(std::memory_order_relaxed))
+                return false;
+            const SpiDecodedTransaction tx = res.transactionHeaderAt(i);
+            if (errorsOnly && !tx.hasError()) continue;
+            if (hasFilter) {
+                const QString mosiHex = cfg.hasMosi() ? res.formatTxData(i, true, SerialDisplayRadix::Hex, cfg.wordBits, 4096) : QString();
+                const QString misoHex = cfg.hasMiso() ? res.formatTxData(i, false, SerialDisplayRadix::Hex, cfg.wordBits, 4096) : QString();
+                const QString asc = res.formatTxAscii(i, cfg.hasMosi(), cfg.hasMiso(), cfg.wordBits, 4096);
+                bool hit = (cfg.hasMosi() && mosiHex.contains(filter, Qt::CaseInsensitive)) ||
+                           (cfg.hasMiso() && misoHex.contains(filter, Qt::CaseInsensitive)) ||
+                           asc.contains(filter, Qt::CaseInsensitive) ||
+                           tx.statusText.contains(filter, Qt::CaseInsensitive);
+                if (!hit && checkRadix) {
+                    if (cfg.hasMosi() && res.formatTxData(i, true, cfg.radix, cfg.wordBits, 4096).contains(filter, Qt::CaseInsensitive))
+                        hit = true;
+                    else if (cfg.hasMiso() && res.formatTxData(i, false, cfg.radix, cfg.wordBits, 4096).contains(filter, Qt::CaseInsensitive))
+                        hit = true;
+                }
+                if (!hit) continue;
+            }
+            if (outMatched.size() >= ProtocolTableModel::kMaxFilteredRows) {
+                outTruncated = true;
+                break;
+            }
+            outMatched.append(i);
+        }
+        return true;
+    }
+
+    if (res.store) {
+        std::vector<CompactSpiWord> chunk(4096);
+        quint64 off = 0;
+        while (off < total) {
+            if (cancel && cancel->load(std::memory_order_relaxed)) return false;
+            const quint64 want = std::min<quint64>(chunk.size(), total - off);
+            const quint64 got = res.store->readWords(off, want, chunk.data());
+            if (got == 0) break;
+            for (quint64 k = 0; k < got; ++k) {
+                const auto &cw = chunk[size_t(k)];
+                if (errorsOnly && !cw.hasError()) continue;
+                if (hasFilter && !matchSpiCompactWord(cw, cfg, filter, needleUpper, pureAsciiNeedle))
+                    continue;
+                if (outMatched.size() >= ProtocolTableModel::kMaxFilteredRows) {
+                    outTruncated = true;
+                    return true;
+                }
+                outMatched.append(off + k);
+            }
+            off += got;
+        }
+        return true;
+    }
+
+    for (quint64 i = 0; i < total; ++i) {
+        if ((i & 0xFFFULL) == 0 && cancel && cancel->load(std::memory_order_relaxed))
+            return false;
+        const auto &w = res.words.at(int(i));
+        if (errorsOnly && !w.hasError()) continue;
+        if (hasFilter) {
+            const bool hit =
+                (w.hasMosi && w.formatMosi(SerialDisplayRadix::Hex, cfg.wordBits).contains(filter, Qt::CaseInsensitive)) ||
+                (w.hasMiso && w.formatMiso(SerialDisplayRadix::Hex, cfg.wordBits).contains(filter, Qt::CaseInsensitive)) ||
+                (checkRadix && w.hasMosi && w.formatMosi(cfg.radix, cfg.wordBits).contains(filter, Qt::CaseInsensitive)) ||
+                (checkRadix && w.hasMiso && w.formatMiso(cfg.radix, cfg.wordBits).contains(filter, Qt::CaseInsensitive)) ||
+                w.asciiPairText(cfg.wordBits).contains(filter, Qt::CaseInsensitive) ||
+                w.statusText().contains(filter, Qt::CaseInsensitive);
+            if (!hit) continue;
+        }
+        if (outMatched.size() >= ProtocolTableModel::kMaxFilteredRows) {
+            outTruncated = true;
+            break;
+        }
+        outMatched.append(i);
+    }
+    return true;
+}
+
+bool exportCsvSnapshotToFile(
+    ProtocolBusKind activeBus,
+    bool packetView,
+    qint64 baseEpochNs,
+    const SerialDecoderConfig &serCfg,
+    const SerialDecodeResult &serRes,
+    const SpiDecoderConfig &spiCfg,
+    const SpiDecodeResult &spiRes,
+    const QString &path,
+    QString *errOut,
+    const std::atomic_bool *cancel,
+    const std::function<void(int percent)> &onProgress)
+{
+    if (path.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("输出路径为空");
+        return false;
+    }
+
+    const QByteArray utcHeader = (baseEpochNs < 0)
+        ? QByteArray() : QByteArray(",StartTime_ms,Start_UTC_ISO");
+    auto appendUtc = [&](QByteArray &out, double ms) {
+        if (baseEpochNs < 0) return;
+        out.append(',');
+        out.append(QByteArray::number(ms, 'f', 9));
+        out.append(',');
+        out.append(formatUtcEpochNsIso(baseEpochNs + std::llround(ms * 1e6)).toUtf8());
+    };
+
+    QByteArray writeBuf;
+    writeBuf.reserve(262144);
+    auto flushBuf = [&](QSaveFile &f) -> bool {
+        if (writeBuf.isEmpty()) return true;
+        const bool ok = (f.write(writeBuf) == writeBuf.size());
+        writeBuf.clear();
+        return ok;
+    };
+
+    if (activeBus == ProtocolBusKind::Spi) {
+        if (!spiRes.hasAnyWords()) {
+            if (errOut) *errOut = QStringLiteral("无 SPI 解码数据可导出");
+            return false;
+        }
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly)) {
+            if (errOut) *errOut = file.errorString();
+            return false;
+        }
+        writeBuf.append("\xEF\xBB\xBF");
+        const quint64 nTxs = spiRes.transactionCount();
+        const quint64 nWords = spiRes.wordCount();
+        int lastPct = -1;
+
+        if (packetView && nTxs > 0) {
+            writeBuf.append(QStringLiteral("序号,起始样本,结束样本,起始时间(ms),结束时间(ms),字数,MOSI,MISO,ASCII,状态").toUtf8());
+            writeBuf.append(utcHeader);
+            writeBuf.append('\n');
+            for (quint64 i = 0; i < nTxs; ++i) {
+                if ((i & 0x3FFULL) == 0) {
+                    if (cancel && cancel->load(std::memory_order_relaxed)) {
+                        file.cancelWriting();
+                        if (errOut) *errOut = QStringLiteral("已取消导出");
+                        return false;
+                    }
+                    if (onProgress) {
+                        const int pct = int((i * 100ULL) / qMax<quint64>(1ULL, nTxs));
+                        if (pct != lastPct) { lastPct = pct; onProgress(pct); }
+                    }
+                }
+                const SpiDecodedTransaction tx = spiRes.transactionHeaderAt(i);
+                const QString mosiStr = spiCfg.hasMosi()
+                    ? spiRes.formatTxData(i, true, SerialDisplayRadix::Hex, spiCfg.wordBits, 0)
+                    : QStringLiteral("-");
+                const QString misoStr = spiCfg.hasMiso()
+                    ? spiRes.formatTxData(i, false, SerialDisplayRadix::Hex, spiCfg.wordBits, 0)
+                    : QStringLiteral("-");
+                const QString ascStr = spiRes.formatTxAscii(i, spiCfg.hasMosi(), spiCfg.hasMiso(), spiCfg.wordBits, 0);
+                writeBuf.append(QByteArray::number(i + 1ULL));
+                writeBuf.append(',');
+                writeBuf.append(QByteArray::number(tx.startSample));
+                writeBuf.append(',');
+                writeBuf.append(QByteArray::number(tx.endSample));
+                writeBuf.append(',');
+                writeBuf.append(QByteArray::number(tx.startTimeMs, 'f', 9));
+                writeBuf.append(',');
+                writeBuf.append(QByteArray::number(tx.endTimeMs, 'f', 9));
+                writeBuf.append(',');
+                writeBuf.append(QByteArray::number(tx.wordCount));
+                writeBuf.append(",\"");
+                writeBuf.append(csvEscapeUtf8(mosiStr));
+                writeBuf.append("\",\"");
+                writeBuf.append(csvEscapeUtf8(misoStr));
+                writeBuf.append("\",\"");
+                writeBuf.append(csvEscapeUtf8(ascStr));
+                writeBuf.append("\",\"");
+                writeBuf.append(csvEscapeUtf8(tx.statusText));
+                writeBuf.append('"');
+                appendUtc(writeBuf, tx.startTimeMs);
+                writeBuf.append('\n');
+                if (writeBuf.size() >= 245760 && !flushBuf(file)) {
+                    if (errOut) *errOut = file.errorString();
+                    return false;
+                }
+            }
+        } else {
+            writeBuf.append(QStringLiteral("序号,事务#,起始样本,结束样本,起始时间(ms),结束时间(ms),位宽,MOSI,MISO,ASCII,状态").toUtf8());
+            writeBuf.append(utcHeader);
+            writeBuf.append('\n');
+            for (quint64 i = 0; i < nWords; ++i) {
+                if ((i & 0x7FFULL) == 0) {
+                    if (cancel && cancel->load(std::memory_order_relaxed)) {
+                        file.cancelWriting();
+                        if (errOut) *errOut = QStringLiteral("已取消导出");
+                        return false;
+                    }
+                    if (onProgress) {
+                        const int pct = int((i * 100ULL) / qMax<quint64>(1ULL, nWords));
+                        if (pct != lastPct) { lastPct = pct; onProgress(pct); }
+                    }
+                }
+                const SpiDecodedWord w = spiRes.wordAt(i);
+                const QString mosiStr = w.hasMosi
+                    ? w.formatMosi(spiCfg.radix, spiCfg.wordBits) : QStringLiteral("-");
+                const QString misoStr = w.hasMiso
+                    ? w.formatMiso(spiCfg.radix, spiCfg.wordBits) : QStringLiteral("-");
+                writeBuf.append(QByteArray::number(i + 1ULL));
+                writeBuf.append(',');
+                writeBuf.append(QByteArray::number(w.transactionId + 1));
+                writeBuf.append(',');
+                writeBuf.append(QByteArray::number(w.startSample));
+                writeBuf.append(',');
+                writeBuf.append(QByteArray::number(w.endSample));
+                writeBuf.append(',');
+                writeBuf.append(QByteArray::number(w.startTimeMs, 'f', 9));
+                writeBuf.append(',');
+                writeBuf.append(QByteArray::number(w.endTimeMs, 'f', 9));
+                writeBuf.append(',');
+                writeBuf.append(QByteArray::number(w.bitCount));
+                writeBuf.append(",\"");
+                writeBuf.append(csvEscapeUtf8(mosiStr));
+                writeBuf.append("\",\"");
+                writeBuf.append(csvEscapeUtf8(misoStr));
+                writeBuf.append("\",\"");
+                writeBuf.append(csvEscapeUtf8(w.asciiPairText(spiCfg.wordBits)));
+                writeBuf.append("\",\"");
+                writeBuf.append(csvEscapeUtf8(w.statusText()));
+                writeBuf.append('"');
+                appendUtc(writeBuf, w.startTimeMs);
+                writeBuf.append('\n');
+                if (writeBuf.size() >= 245760 && !flushBuf(file)) {
+                    if (errOut) *errOut = file.errorString();
+                    return false;
+                }
+            }
+        }
+        if (!flushBuf(file) || !file.commit()) {
+            if (errOut) *errOut = file.errorString();
+            return false;
+        }
+        if (onProgress) onProgress(100);
+        return true;
+    }
+
+    if (!serRes.hasAnyFrames()) {
+        if (errOut) *errOut = QStringLiteral("无串口解码数据可导出");
+        return false;
+    }
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        if (errOut) *errOut = file.errorString();
+        return false;
+    }
+    writeBuf.append("\xEF\xBB\xBF");
+    const quint64 nPkts = serRes.packetCount();
+    const quint64 nFrames = serRes.frameCount();
+    int lastPct = -1;
+
+    if (packetView && nPkts > 0) {
+        writeBuf.append(QStringLiteral("序号,起始时间(ms),结束时间(ms),总线,字节数,HEX报文,ASCII,状态").toUtf8());
+        writeBuf.append(utcHeader);
+        writeBuf.append('\n');
+        for (quint64 i = 0; i < nPkts; ++i) {
+            if ((i & 0x3FFULL) == 0) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) {
+                    file.cancelWriting();
+                    if (errOut) *errOut = QStringLiteral("已取消导出");
+                    return false;
+                }
+                if (onProgress) {
+                    const int pct = int((i * 100ULL) / qMax<quint64>(1ULL, nPkts));
+                    if (pct != lastPct) { lastPct = pct; onProgress(pct); }
+                }
+            }
+            const SerialDecodedPacket p = serRes.packetHeaderAt(i);
+            const QByteArray busStr = (serCfg.protocol == SerialProtocol::Rs422)
+                ? (p.busId == 1 ? QByteArray("RX") : QByteArray("TX"))
+                : (serCfg.protocol == SerialProtocol::Rs485 ? QByteArray("485") : QByteArray("BUS"));
+            writeBuf.append(QByteArray::number(i + 1ULL));
+            writeBuf.append(',');
+            writeBuf.append(QByteArray::number(p.startTimeMs, 'f', 6));
+            writeBuf.append(',');
+            writeBuf.append(QByteArray::number(p.endTimeMs, 'f', 6));
+            writeBuf.append(',');
+            writeBuf.append(busStr);
+            writeBuf.append(',');
+            writeBuf.append(QByteArray::number(p.frameCount));
+            writeBuf.append(",\"");
+            writeBuf.append(serRes.formatPacketHex(i, serCfg.dataBits, 0).toUtf8());
+            writeBuf.append("\",\"");
+            writeBuf.append(csvEscapeUtf8(serRes.formatPacketAscii(i, 0)));
+            writeBuf.append("\",");
+            writeBuf.append(p.statusText.toUtf8());
+            appendUtc(writeBuf, p.startTimeMs);
+            writeBuf.append('\n');
+            if (writeBuf.size() >= 245760 && !flushBuf(file)) {
+                if (errOut) *errOut = file.errorString();
+                return false;
+            }
+        }
+    } else {
+        writeBuf.append(QStringLiteral("序号,起始时间(ms),结束时间(ms),总线,HEX,DEC,ASCII,状态").toUtf8());
+        writeBuf.append(utcHeader);
+        writeBuf.append('\n');
+        for (quint64 i = 0; i < nFrames; ++i) {
+            if ((i & 0x7FFULL) == 0) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) {
+                    file.cancelWriting();
+                    if (errOut) *errOut = QStringLiteral("已取消导出");
+                    return false;
+                }
+                if (onProgress) {
+                    const int pct = int((i * 100ULL) / qMax<quint64>(1ULL, nFrames));
+                    if (pct != lastPct) { lastPct = pct; onProgress(pct); }
+                }
+            }
+            const SerialDecodedFrame f = serRes.frameAt(i);
+            writeBuf.append(QByteArray::number(i + 1ULL));
+            writeBuf.append(',');
+            writeBuf.append(QByteArray::number(f.startTimeMs, 'f', 6));
+            writeBuf.append(',');
+            writeBuf.append(QByteArray::number(f.endTimeMs, 'f', 6));
+            writeBuf.append(',');
+            writeBuf.append(f.busLabel(serCfg.protocol).toUtf8());
+            writeBuf.append(",0x");
+            writeBuf.append(f.formatValue(SerialDisplayRadix::Hex, serCfg.dataBits).toUtf8());
+            writeBuf.append(',');
+            writeBuf.append(QByteArray::number(f.value));
+            writeBuf.append(",\"");
+            writeBuf.append(csvEscapeUtf8(f.asciiChar()));
+            writeBuf.append("\",");
+            writeBuf.append(f.statusText().toUtf8());
+            appendUtc(writeBuf, f.startTimeMs);
+            writeBuf.append('\n');
+            if (writeBuf.size() >= 245760 && !flushBuf(file)) {
+                if (errOut) *errOut = file.errorString();
+                return false;
+            }
+        }
+    }
+    if (!flushBuf(file) || !file.commit()) {
+        if (errOut) *errOut = file.errorString();
+        return false;
+    }
+    if (onProgress) onProgress(100);
+    return true;
+}
+
 } // namespace
 
 // ============================================================================
-// ProtocolTableModel（虚拟化模型：百万行零预分配 QTableWidgetItem）
+// ProtocolTableModel（虚拟化分页模型：零拷贝恒等映射 + 流式增量插入 + 亿级防溢出）
 // ============================================================================
 
 ProtocolTableModel::ProtocolTableModel(QObject *parent)
@@ -68,12 +639,23 @@ ProtocolTableModel::ProtocolTableModel(QObject *parent)
 {
 }
 
-void ProtocolTableModel::setDataAndFilter(const SerialDecoderConfig &cfg,
-                                          const SerialDecodeResult &result,
-                                          bool packetView,
-                                          int busFilter,
-                                          bool errorsOnly,
-                                          const QString &filterText)
+quint64 ProtocolTableModel::totalSourceCount() const
+{
+    if (m_busKind == ProtocolBusKind::Spi)
+        return m_packetView ? m_spiResult.transactionCount() : m_spiResult.wordCount();
+    return m_packetView ? m_result.packetCount() : m_result.frameCount();
+}
+
+bool ProtocolTableModel::isDisplayCapped() const
+{
+    return m_useIdentityMap && (totalSourceCount() > quint64(kMaxDisplayRows));
+}
+
+void ProtocolTableModel::setDataIdentity(const SerialDecoderConfig &cfg,
+                                         const SerialDecodeResult &result,
+                                         bool packetView,
+                                         int busFilter,
+                                         bool errorsOnly)
 {
     beginResetModel();
     m_busKind = ProtocolBusKind::Serial;
@@ -83,42 +665,82 @@ void ProtocolTableModel::setDataAndFilter(const SerialDecoderConfig &cfg,
     m_busFilter = busFilter;
     m_errorsOnly = errorsOnly;
     m_visibleIndices.clear();
+    m_filterTruncated = false;
+    m_useIdentityMap = true;
+    m_identityRowCount = int(qMin<quint64>(totalSourceCount(), quint64(kMaxDisplayRows)));
+    endResetModel();
+}
 
-    const QString filter = filterText.trimmed();
-    auto matchBus = [busFilter](int busId) -> bool {
-        if (busFilter == 1) return busId == 0;
-        if (busFilter == 2) return busId == 1;
-        return true;
-    };
+void ProtocolTableModel::setSpiDataIdentity(const SpiDecoderConfig &cfg,
+                                            const SpiDecodeResult &result,
+                                            bool packetView,
+                                            bool errorsOnly)
+{
+    beginResetModel();
+    m_busKind = ProtocolBusKind::Spi;
+    m_spiCfg = cfg;
+    m_spiResult = result;
+    m_packetView = packetView;
+    m_errorsOnly = errorsOnly;
+    m_visibleIndices.clear();
+    m_filterTruncated = false;
+    m_useIdentityMap = true;
+    m_identityRowCount = int(qMin<quint64>(totalSourceCount(), quint64(kMaxDisplayRows)));
+    endResetModel();
+}
 
-    if (m_packetView) {
-        m_visibleIndices.reserve(m_result.packets.size());
-        for (int i = 0; i < m_result.packets.size(); ++i) {
-            const auto &p = m_result.packets.at(i);
-            if (!matchBus(p.busId)) continue;
-            if (errorsOnly && p.errorCount == 0) continue;
-            if (!filter.isEmpty() &&
-                !p.hexText.contains(filter, Qt::CaseInsensitive) &&
-                !p.asciiText.contains(filter, Qt::CaseInsensitive))
-                continue;
-            m_visibleIndices.append(i);
-        }
-    } else {
-        m_visibleIndices.reserve(m_result.frames.size());
-        for (int i = 0; i < m_result.frames.size(); ++i) {
-            const auto &f = m_result.frames.at(i);
-            if (!matchBus(f.busId)) continue;
-            if (errorsOnly && !f.hasError()) continue;
-            if (!filter.isEmpty()) {
-                const QString hexStr = f.formatValue(SerialDisplayRadix::Hex, m_cfg.dataBits);
-                const QString ascStr = f.asciiChar();
-                if (!hexStr.contains(filter, Qt::CaseInsensitive) &&
-                    !ascStr.contains(filter, Qt::CaseInsensitive))
-                    continue;
-            }
-            m_visibleIndices.append(i);
-        }
+void ProtocolTableModel::applyFilteredIndices(QVector<quint64> &&indices, bool truncated)
+{
+    beginResetModel();
+    m_useIdentityMap = false;
+    m_identityRowCount = 0;
+    m_visibleIndices = std::move(indices);
+    m_filterTruncated = truncated;
+    endResetModel();
+}
+
+void ProtocolTableModel::refreshStreamingCounts()
+{
+    if (!m_useIdentityMap) return;
+    const int target = int(qMin<quint64>(totalSourceCount(), quint64(kMaxDisplayRows)));
+    if (target > m_identityRowCount) {
+        beginInsertRows(QModelIndex(), m_identityRowCount, target - 1);
+        m_identityRowCount = target;
+        endInsertRows();
+    } else if (target < m_identityRowCount) {
+        beginResetModel();
+        m_identityRowCount = target;
+        endResetModel();
     }
+}
+
+void ProtocolTableModel::setDataAndFilter(const SerialDecoderConfig &cfg,
+                                          const SerialDecodeResult &result,
+                                          bool packetView,
+                                          int busFilter,
+                                          bool errorsOnly,
+                                          const QString &filterText)
+{
+    const QString filter = filterText.trimmed();
+    const bool unfiltered = filter.isEmpty() && !errorsOnly && (busFilter == 0);
+    if (unfiltered) {
+        setDataIdentity(cfg, result, packetView, busFilter, errorsOnly);
+        return;
+    }
+
+    beginResetModel();
+    m_busKind = ProtocolBusKind::Serial;
+    m_cfg = cfg;
+    m_result = result;
+    m_packetView = packetView;
+    m_busFilter = busFilter;
+    m_errorsOnly = errorsOnly;
+    m_useIdentityMap = false;
+    m_identityRowCount = 0;
+    m_visibleIndices.clear();
+    m_filterTruncated = false;
+    runFilterSyncOrAsyncSerial(m_cfg, m_result, m_packetView, m_busFilter, m_errorsOnly,
+                               filter, m_visibleIndices, m_filterTruncated);
     endResetModel();
 }
 
@@ -128,62 +750,25 @@ void ProtocolTableModel::setSpiDataAndFilter(const SpiDecoderConfig &cfg,
                                              bool errorsOnly,
                                              const QString &filterText)
 {
+    const QString filter = filterText.trimmed();
+    const bool unfiltered = filter.isEmpty() && !errorsOnly;
+    if (unfiltered) {
+        setSpiDataIdentity(cfg, result, packetView, errorsOnly);
+        return;
+    }
+
     beginResetModel();
     m_busKind = ProtocolBusKind::Spi;
     m_spiCfg = cfg;
     m_spiResult = result;
     m_packetView = packetView;
     m_errorsOnly = errorsOnly;
+    m_useIdentityMap = false;
+    m_identityRowCount = 0;
     m_visibleIndices.clear();
-
-    const QString filter = filterText.trimmed();
-    const bool checkRadix = (m_spiCfg.radix != SerialDisplayRadix::Hex);
-
-    if (m_packetView) {
-        m_visibleIndices.reserve(m_spiResult.transactions.size());
-        for (int i = 0; i < m_spiResult.transactions.size(); ++i) {
-            const auto &tx = m_spiResult.transactions.at(i);
-            if (errorsOnly && !tx.hasError()) continue;
-            if (!filter.isEmpty()) {
-                bool hit = (m_spiCfg.hasMosi() && tx.mosiHexText.contains(filter, Qt::CaseInsensitive)) ||
-                           (m_spiCfg.hasMiso() && tx.misoHexText.contains(filter, Qt::CaseInsensitive)) ||
-                           (m_spiCfg.hasMosi() && tx.mosiAsciiText.contains(filter, Qt::CaseInsensitive)) ||
-                           (m_spiCfg.hasMiso() && tx.misoAsciiText.contains(filter, Qt::CaseInsensitive)) ||
-                           tx.statusText.contains(filter, Qt::CaseInsensitive);
-                if (!hit && checkRadix) {
-                    const int first = qMax(0, tx.firstWordIdx);
-                    const int end = qMin(m_spiResult.words.size(), first + tx.wordCount);
-                    for (int wIdx = first; wIdx < end; ++wIdx) {
-                        const auto &w = m_spiResult.words.at(wIdx);
-                        if ((w.hasMosi && w.formatMosi(m_spiCfg.radix, m_spiCfg.wordBits).contains(filter, Qt::CaseInsensitive)) ||
-                            (w.hasMiso && w.formatMiso(m_spiCfg.radix, m_spiCfg.wordBits).contains(filter, Qt::CaseInsensitive))) {
-                            hit = true;
-                            break;
-                        }
-                    }
-                }
-                if (!hit) continue;
-            }
-            m_visibleIndices.append(i);
-        }
-    } else {
-        m_visibleIndices.reserve(m_spiResult.words.size());
-        for (int i = 0; i < m_spiResult.words.size(); ++i) {
-            const auto &w = m_spiResult.words.at(i);
-            if (errorsOnly && !w.hasError()) continue;
-            if (!filter.isEmpty()) {
-                const bool hit =
-                    (w.hasMosi && w.formatMosi(SerialDisplayRadix::Hex, m_spiCfg.wordBits).contains(filter, Qt::CaseInsensitive)) ||
-                    (w.hasMiso && w.formatMiso(SerialDisplayRadix::Hex, m_spiCfg.wordBits).contains(filter, Qt::CaseInsensitive)) ||
-                    (checkRadix && w.hasMosi && w.formatMosi(m_spiCfg.radix, m_spiCfg.wordBits).contains(filter, Qt::CaseInsensitive)) ||
-                    (checkRadix && w.hasMiso && w.formatMiso(m_spiCfg.radix, m_spiCfg.wordBits).contains(filter, Qt::CaseInsensitive)) ||
-                    w.asciiPairText(m_spiCfg.wordBits).contains(filter, Qt::CaseInsensitive) ||
-                    w.statusText().contains(filter, Qt::CaseInsensitive);
-                if (!hit) continue;
-            }
-            m_visibleIndices.append(i);
-        }
-    }
+    m_filterTruncated = false;
+    runFilterSyncOrAsyncSpi(m_spiCfg, m_spiResult, m_packetView, m_errorsOnly,
+                            filter, m_visibleIndices, m_filterTruncated);
     endResetModel();
 }
 
@@ -206,7 +791,8 @@ void ProtocolTableModel::refreshDisplayTimeZone()
 
 int ProtocolTableModel::rowCount(const QModelIndex &parent) const
 {
-    return parent.isValid() ? 0 : m_visibleIndices.size();
+    if (parent.isValid()) return 0;
+    return m_useIdentityMap ? m_identityRowCount : m_visibleIndices.size();
 }
 
 int ProtocolTableModel::columnCount(const QModelIndex &parent) const
@@ -244,57 +830,52 @@ QVariant ProtocolTableModel::headerData(int section, Qt::Orientation orientation
     return QString::fromUtf8(kByteHeaders[section]);
 }
 
-QString ProtocolTableModel::formatSpiTxData(const SpiDecodedTransaction &tx, bool isMosi) const
+quint64 ProtocolTableModel::sourceIndex64AtRow(int row) const
+{
+    if (row < 0) return std::numeric_limits<quint64>::max();
+    if (m_useIdentityMap)
+        return (row < m_identityRowCount) ? quint64(row) : std::numeric_limits<quint64>::max();
+    if (row >= m_visibleIndices.size()) return std::numeric_limits<quint64>::max();
+    return m_visibleIndices.at(row);
+}
+
+int ProtocolTableModel::sourceIndexAtRow(int row) const
+{
+    const quint64 idx = sourceIndex64AtRow(row);
+    if (idx >= quint64(std::numeric_limits<int>::max())) return -1;
+    return int(idx);
+}
+
+QString ProtocolTableModel::formatSpiTxDataAt(quint64 txIdx, bool isMosi) const
 {
     if ((isMosi && !m_spiCfg.hasMosi()) || (!isMosi && !m_spiCfg.hasMiso()))
         return QStringLiteral("-");
-    if (m_spiCfg.radix == SerialDisplayRadix::Hex)
-        return isMosi ? tx.mosiHexText : tx.misoHexText;
-
-    const int first = qMax(0, tx.firstWordIdx);
-    const int limit = qMin(tx.wordCount, 64);
-    const int end = qMin(m_spiResult.words.size(), first + limit);
-    QStringList parts;
-    parts.reserve(qMax(0, end - first));
-    for (int i = first; i < end; ++i) {
-        const auto &w = m_spiResult.words.at(i);
-        parts.append(isMosi ? w.formatMosi(m_spiCfg.radix, m_spiCfg.wordBits)
-                            : w.formatMiso(m_spiCfg.radix, m_spiCfg.wordBits));
-    }
-    QString joined = parts.join(QLatin1Char(' '));
-    if (tx.wordCount > 64)
-        joined += QStringLiteral(" ...");
-    return joined;
+    return m_spiResult.formatTxData(txIdx, isMosi, m_spiCfg.radix, m_spiCfg.wordBits, 64);
 }
 
-QString ProtocolTableModel::formatSpiTxAscii(const SpiDecodedTransaction &tx) const
+QString ProtocolTableModel::formatSpiTxAsciiAt(quint64 txIdx) const
 {
-    if (m_spiCfg.hasMosi() && m_spiCfg.hasMiso())
-        return QStringLiteral("%1 | %2").arg(tx.mosiAsciiText, tx.misoAsciiText);
-    if (m_spiCfg.hasMosi())
-        return tx.mosiAsciiText;
-    if (m_spiCfg.hasMiso())
-        return tx.misoAsciiText;
-    return QString();
+    return m_spiResult.formatTxAscii(txIdx, m_spiCfg.hasMosi(), m_spiCfg.hasMiso(), m_spiCfg.wordBits, 64);
 }
 
 QString ProtocolTableModel::spiCellText(int row, int col) const
 {
-    const int idx = m_visibleIndices.at(row);
+    const quint64 idx = sourceIndex64AtRow(row);
+    if (idx == std::numeric_limits<quint64>::max()) return QString();
     if (m_packetView) {
-        const auto &tx = m_spiResult.transactions.at(idx);
+        const SpiDecodedTransaction tx = m_spiResult.transactionHeaderAt(idx);
         switch (col) {
-        case 0: return QString::number(idx + 1);
+        case 0: return QString::number(idx + 1ULL);
         case 1: return formatTimestampMs(tx.startTimeMs, m_baseEpochNs);
         case 2: return QString::number(tx.wordCount);
-        case 3: return formatSpiTxData(tx, true);
-        case 4: return formatSpiTxData(tx, false);
-        case 5: return formatSpiTxAscii(tx);
+        case 3: return formatSpiTxDataAt(idx, true);
+        case 4: return formatSpiTxDataAt(idx, false);
+        case 5: return formatSpiTxAsciiAt(idx);
         case 6: return tx.statusText;
         default: return QString();
         }
     }
-    const auto &w = m_spiResult.words.at(idx);
+    const SpiDecodedWord w = m_spiResult.wordAt(idx);
     auto fmtWordSide = [this](bool enabled, const QString &valText) -> QString {
         if (!enabled) return QStringLiteral("-");
         if (m_spiCfg.radix == SerialDisplayRadix::Hex &&
@@ -305,7 +886,7 @@ QString ProtocolTableModel::spiCellText(int row, int col) const
         return valText;
     };
     switch (col) {
-    case 0: return QString::number(idx + 1);
+    case 0: return QString::number(idx + 1ULL);
     case 1: return formatTimestampMs(w.startTimeMs, m_baseEpochNs);
     case 2: return QString::number(w.transactionId + 1);
     case 3: return fmtWordSide(w.hasMosi, w.hasMosi ? w.formatMosi(m_spiCfg.radix, m_spiCfg.wordBits) : QString());
@@ -320,26 +901,27 @@ QString ProtocolTableModel::cellText(int row, int col) const
 {
     if (m_busKind == ProtocolBusKind::Spi)
         return spiCellText(row, col);
-    const int idx = m_visibleIndices.at(row);
+    const quint64 idx = sourceIndex64AtRow(row);
+    if (idx == std::numeric_limits<quint64>::max()) return QString();
     if (m_packetView) {
-        const auto &p = m_result.packets.at(idx);
+        const SerialDecodedPacket p = m_result.packetHeaderAt(idx);
         switch (col) {
-        case 0: return QString::number(idx + 1);
+        case 0: return QString::number(idx + 1ULL);
         case 1: return formatTimestampMs(p.startTimeMs, m_baseEpochNs);
         case 2:
             if (m_cfg.protocol == SerialProtocol::Rs422)
                 return (p.busId == 1) ? QStringLiteral("RX") : QStringLiteral("TX");
             return (m_cfg.protocol == SerialProtocol::Rs485) ? QStringLiteral("485") : QStringLiteral("BUS");
         case 3: return QString::number(p.frameCount);
-        case 4: return p.hexText;
-        case 5: return p.asciiText;
+        case 4: return m_result.formatPacketHex(idx, m_cfg.dataBits, 64);
+        case 5: return m_result.formatPacketAscii(idx, 64);
         case 6: return p.statusText;
         default: return QString();
         }
     }
-    const auto &f = m_result.frames.at(idx);
+    const SerialDecodedFrame f = m_result.frameAt(idx);
     switch (col) {
-    case 0: return QString::number(idx + 1);
+    case 0: return QString::number(idx + 1ULL);
     case 1: return formatTimestampMs(f.startTimeMs, m_baseEpochNs);
     case 2: return f.busLabel(m_cfg.protocol);
     case 3: return QStringLiteral("0x%1").arg(f.formatValue(SerialDisplayRadix::Hex, m_cfg.dataBits));
@@ -355,28 +937,33 @@ QVariant ProtocolTableModel::data(const QModelIndex &index, int role) const
     if (!index.isValid()) return QVariant();
     const int row = index.row();
     const int col = index.column();
-    if (row < 0 || row >= m_visibleIndices.size() || col < 0 || col >= 7)
+    const int totalRows = rowCount();
+    if (row < 0 || row >= totalRows || col < 0 || col >= 7)
         return QVariant();
 
-    const int idx = m_visibleIndices.at(row);
+    const quint64 idx = sourceIndex64AtRow(row);
+    if (idx == std::numeric_limits<quint64>::max()) return QVariant();
+
     if (role == Qt::DisplayRole)
         return cellText(row, col);
+
+    if (role == Qt::FontRole) {
+        static const QFont kMonoFont([]() {
+            QFont f(QStringLiteral("Consolas"));
+            f.setPointSize(9);
+            return f;
+        }());
+        return kMonoFont;
+    }
 
     if (m_busKind == ProtocolBusKind::Spi) {
         if (role == Qt::ToolTipRole && (col >= 3 && col <= 6))
             return spiCellText(row, col);
 
-        if (role == Qt::FontRole) {
-            QFont f(QStringLiteral("Consolas"));
-            f.setPointSize(9);
-            return f;
-        }
-
         if (m_packetView) {
-            const auto &tx = m_spiResult.transactions.at(idx);
+            const SpiDecodedTransaction tx = m_spiResult.transactionHeaderAt(idx);
             if (role == Qt::TextAlignmentRole) {
-                if (col == 0 || col == 2)
-                    return int(Qt::AlignCenter);
+                if (col == 0 || col == 2) return int(Qt::AlignCenter);
                 return int(Qt::AlignVCenter | Qt::AlignLeft);
             }
             if (role == Qt::BackgroundRole && tx.hasError())
@@ -391,7 +978,7 @@ QVariant ProtocolTableModel::data(const QModelIndex &index, int role) const
             return QVariant();
         }
 
-        const auto &w = m_spiResult.words.at(idx);
+        const SpiDecodedWord w = m_spiResult.wordAt(idx);
         if (role == Qt::TextAlignmentRole)
             return (col != 1) ? int(Qt::AlignCenter) : int(Qt::AlignVCenter | Qt::AlignLeft);
         if (role == Qt::BackgroundRole && w.hasError())
@@ -409,17 +996,10 @@ QVariant ProtocolTableModel::data(const QModelIndex &index, int role) const
     if (role == Qt::ToolTipRole && (col == 4 || col == 5 || col == 6))
         return cellText(row, col);
 
-    if (role == Qt::FontRole) {
-        QFont f(QStringLiteral("Consolas"));
-        f.setPointSize(9);
-        return f;
-    }
-
     if (m_packetView) {
-        const auto &p = m_result.packets.at(idx);
+        const SerialDecodedPacket p = m_result.packetHeaderAt(idx);
         if (role == Qt::TextAlignmentRole) {
-            if (col == 0 || col == 2 || col == 3)
-                return int(Qt::AlignCenter);
+            if (col == 0 || col == 2 || col == 3) return int(Qt::AlignCenter);
             return int(Qt::AlignVCenter | Qt::AlignLeft);
         }
         if (role == Qt::BackgroundRole && p.errorCount > 0)
@@ -435,10 +1015,9 @@ QVariant ProtocolTableModel::data(const QModelIndex &index, int role) const
         return QVariant();
     }
 
-    const auto &f = m_result.frames.at(idx);
-    if (role == Qt::TextAlignmentRole) {
+    const SerialDecodedFrame f = m_result.frameAt(idx);
+    if (role == Qt::TextAlignmentRole)
         return (col != 1) ? int(Qt::AlignCenter) : int(Qt::AlignVCenter | Qt::AlignLeft);
-    }
     if (role == Qt::BackgroundRole && f.hasError())
         return QBrush(QColor(0x3D, 0x15, 0x1B));
     if (role == Qt::ForegroundRole) {
@@ -452,36 +1031,37 @@ QVariant ProtocolTableModel::data(const QModelIndex &index, int role) const
     return QVariant();
 }
 
-int ProtocolTableModel::sourceIndexAtRow(int row) const
-{
-    if (row < 0 || row >= m_visibleIndices.size()) return -1;
-    return m_visibleIndices.at(row);
-}
-
 int ProtocolTableModel::findRowForFrame(int frameIndex) const
 {
-    if (m_busKind != ProtocolBusKind::Serial ||
-        frameIndex < 0 || frameIndex >= m_result.frames.size() || m_visibleIndices.isEmpty())
+    const quint64 nFrames = m_result.frameCount();
+    const int nRows = rowCount();
+    if (m_busKind != ProtocolBusKind::Serial || frameIndex < 0 ||
+        quint64(frameIndex) >= nFrames || nRows <= 0)
         return -1;
 
+    const quint64 fIdx = quint64(frameIndex);
     if (!m_packetView) {
-        auto it = std::lower_bound(m_visibleIndices.cbegin(), m_visibleIndices.cend(), frameIndex);
-        if (it != m_visibleIndices.cend() && *it == frameIndex)
+        if (m_useIdentityMap)
+            return (fIdx < quint64(nRows)) ? int(fIdx) : -1;
+        auto it = std::lower_bound(m_visibleIndices.cbegin(), m_visibleIndices.cend(), fIdx);
+        if (it != m_visibleIndices.cend() && *it == fIdx)
             return int(it - m_visibleIndices.cbegin());
         return -1;
     }
 
-    const auto &fr = m_result.frames.at(frameIndex);
-    const auto &pkts = m_result.packets;
-    auto it = std::upper_bound(
-        m_visibleIndices.cbegin(), m_visibleIndices.cend(), fr.startTimeMs,
-        [&pkts](double targetStartMs, int pIdx) {
-            return targetStartMs < pkts.at(pIdx).startTimeMs;
-        });
-
-    const int hiRow = qMin(m_visibleIndices.size() - 1, int(it - m_visibleIndices.cbegin()));
+    const SerialDecodedFrame fr = m_result.frameAt(fIdx);
+    // 二分定位第一个 startTimeMs > fr.startTimeMs 的包行
+    int lo = 0, hi = nRows;
+    while (lo < hi) {
+        const int mid = lo + ((hi - lo) >> 1);
+        const quint64 pIdx = sourceIndex64AtRow(mid);
+        const SerialDecodedPacket p = m_result.packetHeaderAt(pIdx);
+        if (p.startTimeMs <= fr.startTimeMs) lo = mid + 1;
+        else hi = mid;
+    }
+    const int hiRow = qMin(nRows - 1, lo);
     for (int r = hiRow; r >= 0; --r) {
-        const auto &p = pkts.at(m_visibleIndices.at(r));
+        const SerialDecodedPacket p = m_result.packetHeaderAt(sourceIndex64AtRow(r));
         if (p.busId == fr.busId &&
             frameIndex >= p.firstFrameIdx &&
             fr.startTimeMs >= p.startTimeMs - 1e-6 &&
@@ -491,10 +1071,8 @@ int ProtocolTableModel::findRowForFrame(int frameIndex) const
         if (p.endTimeMs + 1e-6 < fr.startTimeMs && r < hiRow - 4)
             break;
     }
-
-    // 兜底：若双工时间戳交叉导致边界容差未命中，再向上局部比对所属区间
     for (int r = hiRow; r >= 0 && r >= hiRow - 16; --r) {
-        const auto &p = pkts.at(m_visibleIndices.at(r));
+        const SerialDecodedPacket p = m_result.packetHeaderAt(sourceIndex64AtRow(r));
         if (frameIndex >= p.firstFrameIdx && frameIndex < p.firstFrameIdx + p.frameCount)
             return r;
     }
@@ -503,27 +1081,33 @@ int ProtocolTableModel::findRowForFrame(int frameIndex) const
 
 int ProtocolTableModel::findRowForSpiWord(int wordIndex) const
 {
-    if (m_busKind != ProtocolBusKind::Spi ||
-        wordIndex < 0 || wordIndex >= m_spiResult.words.size() || m_visibleIndices.isEmpty())
+    const quint64 nWords = m_spiResult.wordCount();
+    const int nRows = rowCount();
+    if (m_busKind != ProtocolBusKind::Spi || wordIndex < 0 ||
+        quint64(wordIndex) >= nWords || nRows <= 0)
         return -1;
 
+    const quint64 wIdx = quint64(wordIndex);
     if (!m_packetView) {
-        auto it = std::lower_bound(m_visibleIndices.cbegin(), m_visibleIndices.cend(), wordIndex);
-        if (it != m_visibleIndices.cend() && *it == wordIndex)
+        if (m_useIdentityMap)
+            return (wIdx < quint64(nRows)) ? int(wIdx) : -1;
+        auto it = std::lower_bound(m_visibleIndices.cbegin(), m_visibleIndices.cend(), wIdx);
+        if (it != m_visibleIndices.cend() && *it == wIdx)
             return int(it - m_visibleIndices.cbegin());
         return -1;
     }
 
-    const auto &txs = m_spiResult.transactions;
-    auto it = std::upper_bound(
-        m_visibleIndices.cbegin(), m_visibleIndices.cend(), wordIndex,
-        [&txs](int targetWordIdx, int txIdx) {
-            return targetWordIdx < txs.at(txIdx).firstWordIdx;
-        });
-
-    const int hiRow = qMin(m_visibleIndices.size() - 1, int(it - m_visibleIndices.cbegin()));
+    int lo = 0, hi = nRows;
+    while (lo < hi) {
+        const int mid = lo + ((hi - lo) >> 1);
+        const quint64 txIdx = sourceIndex64AtRow(mid);
+        const SpiDecodedTransaction tx = m_spiResult.transactionHeaderAt(txIdx);
+        if (quint64(tx.firstWordIdx) <= wIdx) lo = mid + 1;
+        else hi = mid;
+    }
+    const int hiRow = qMin(nRows - 1, lo);
     for (int r = hiRow; r >= 0; --r) {
-        const auto &tx = txs.at(m_visibleIndices.at(r));
+        const SpiDecodedTransaction tx = m_spiResult.transactionHeaderAt(sourceIndex64AtRow(r));
         if (wordIndex >= tx.firstWordIdx && wordIndex < tx.firstWordIdx + tx.wordCount)
             return r;
         if (tx.firstWordIdx + tx.wordCount <= wordIndex && r < hiRow - 4)
@@ -534,32 +1118,29 @@ int ProtocolTableModel::findRowForSpiWord(int wordIndex) const
 
 bool ProtocolTableModel::rowMatchesFilter(int row, const QString &needle) const
 {
-    if (row < 0 || row >= m_visibleIndices.size()) return false;
+    const quint64 idx = sourceIndex64AtRow(row);
+    if (idx == std::numeric_limits<quint64>::max()) return false;
     if (needle.isEmpty()) return true;
-    const int idx = m_visibleIndices.at(row);
     if (m_busKind == ProtocolBusKind::Spi) {
         if (m_packetView) {
-            const auto &tx = m_spiResult.transactions.at(idx);
-            if ((m_spiCfg.hasMosi() && tx.mosiHexText.contains(needle, Qt::CaseInsensitive)) ||
-                (m_spiCfg.hasMiso() && tx.misoHexText.contains(needle, Qt::CaseInsensitive)) ||
-                (m_spiCfg.hasMosi() && tx.mosiAsciiText.contains(needle, Qt::CaseInsensitive)) ||
-                (m_spiCfg.hasMiso() && tx.misoAsciiText.contains(needle, Qt::CaseInsensitive)) ||
-                tx.statusText.contains(needle, Qt::CaseInsensitive)) {
+            const SpiDecodedTransaction tx = m_spiResult.transactionHeaderAt(idx);
+            const QString mosiHex = m_spiCfg.hasMosi() ? m_spiResult.formatTxData(idx, true, SerialDisplayRadix::Hex, m_spiCfg.wordBits, 4096) : QString();
+            const QString misoHex = m_spiCfg.hasMiso() ? m_spiResult.formatTxData(idx, false, SerialDisplayRadix::Hex, m_spiCfg.wordBits, 4096) : QString();
+            const QString asc = m_spiResult.formatTxAscii(idx, m_spiCfg.hasMosi(), m_spiCfg.hasMiso(), m_spiCfg.wordBits, 4096);
+            if ((m_spiCfg.hasMosi() && mosiHex.contains(needle, Qt::CaseInsensitive)) ||
+                (m_spiCfg.hasMiso() && misoHex.contains(needle, Qt::CaseInsensitive)) ||
+                asc.contains(needle, Qt::CaseInsensitive) ||
+                tx.statusText.contains(needle, Qt::CaseInsensitive))
                 return true;
-            }
             if (m_spiCfg.radix != SerialDisplayRadix::Hex) {
-                const int first = qMax(0, tx.firstWordIdx);
-                const int end = qMin(m_spiResult.words.size(), first + tx.wordCount);
-                for (int wIdx = first; wIdx < end; ++wIdx) {
-                    const auto &w = m_spiResult.words.at(wIdx);
-                    if ((w.hasMosi && w.formatMosi(m_spiCfg.radix, m_spiCfg.wordBits).contains(needle, Qt::CaseInsensitive)) ||
-                        (w.hasMiso && w.formatMiso(m_spiCfg.radix, m_spiCfg.wordBits).contains(needle, Qt::CaseInsensitive)))
-                        return true;
-                }
+                if (m_spiCfg.hasMosi() && m_spiResult.formatTxData(idx, true, m_spiCfg.radix, m_spiCfg.wordBits, 4096).contains(needle, Qt::CaseInsensitive))
+                    return true;
+                if (m_spiCfg.hasMiso() && m_spiResult.formatTxData(idx, false, m_spiCfg.radix, m_spiCfg.wordBits, 4096).contains(needle, Qt::CaseInsensitive))
+                    return true;
             }
             return false;
         }
-        const auto &w = m_spiResult.words.at(idx);
+        const SpiDecodedWord w = m_spiResult.wordAt(idx);
         return (w.hasMosi && w.formatMosi(SerialDisplayRadix::Hex, m_spiCfg.wordBits).contains(needle, Qt::CaseInsensitive)) ||
                (w.hasMiso && w.formatMiso(SerialDisplayRadix::Hex, m_spiCfg.wordBits).contains(needle, Qt::CaseInsensitive)) ||
                (m_spiCfg.radix != SerialDisplayRadix::Hex && w.hasMosi &&
@@ -570,11 +1151,12 @@ bool ProtocolTableModel::rowMatchesFilter(int row, const QString &needle) const
                w.statusText().contains(needle, Qt::CaseInsensitive);
     }
     if (m_packetView) {
-        const auto &p = m_result.packets.at(idx);
-        return p.hexText.contains(needle, Qt::CaseInsensitive) ||
-               p.asciiText.contains(needle, Qt::CaseInsensitive);
+        const QString hexStr = m_result.formatPacketHex(idx, m_cfg.dataBits, 4096);
+        const QString ascStr = m_result.formatPacketAscii(idx, 4096);
+        return hexStr.contains(needle, Qt::CaseInsensitive) ||
+               ascStr.contains(needle, Qt::CaseInsensitive);
     }
-    const auto &f = m_result.frames.at(idx);
+    const SerialDecodedFrame f = m_result.frameAt(idx);
     return f.formatValue(SerialDisplayRadix::Hex, m_cfg.dataBits).contains(needle, Qt::CaseInsensitive) ||
            f.asciiChar().contains(needle, Qt::CaseInsensitive);
 }
@@ -647,6 +1229,10 @@ ProtocolPanel::ProtocolPanel(QWidget *parent)
     connect(m_errorsOnlyCheck, &QCheckBox::toggled, this, &ProtocolPanel::rebuildTable);
     barLay->addWidget(m_errorsOnlyCheck);
 
+    m_searchDebounceTimer.setSingleShot(true);
+    m_searchDebounceTimer.setInterval(150);
+    connect(&m_searchDebounceTimer, &QTimer::timeout, this, &ProtocolPanel::rebuildTable);
+
     m_searchEdit = new QLineEdit(bar);
     m_searchEdit->setObjectName(QStringLiteral("protocolSearchEdit"));
     m_searchEdit->setPlaceholderText(QStringLiteral("搜索 HEX / ASCII"));
@@ -656,7 +1242,12 @@ ProtocolPanel::ProtocolPanel(QWidget *parent)
         "QLineEdit { background:#0D131D; color:#DCE7F3; border:1px solid #35475E;"
         " border-radius:2px; padding:1px 5px; font-size:11px; min-height:18px; }"
         "QLineEdit:focus { border-color:#39A5C8; }"));
-    connect(m_searchEdit, &QLineEdit::textChanged, this, &ProtocolPanel::rebuildTable);
+    connect(m_searchEdit, &QLineEdit::textChanged, this, [this]() {
+        if (m_model.totalSourceCount() <= 5000ULL)
+            rebuildTable();
+        else
+            m_searchDebounceTimer.start();
+    });
     barLay->addWidget(m_searchEdit);
 
     m_searchPrevBtn = new QPushButton(QStringLiteral("上条"), bar);
@@ -717,6 +1308,13 @@ ProtocolPanel::ProtocolPanel(QWidget *parent)
     rebuildTable();
 }
 
+ProtocolPanel::~ProtocolPanel()
+{
+    m_searchDebounceTimer.stop();
+    if (m_filterCancel)
+        m_filterCancel->store(true, std::memory_order_relaxed);
+}
+
 void ProtocolPanel::setPacketView(bool packetView)
 {
     m_packetView = packetView;
@@ -730,14 +1328,14 @@ void ProtocolPanel::setActiveBusMode(ProtocolBusKind bus)
     m_activeBus = bus;
     updateToolbarForBus();
     if (bus == ProtocolBusKind::Spi) {
-        if (m_exportBtn) m_exportBtn->setEnabled(!m_model.spiResult().words.isEmpty());
-        if (m_summaryLabel && !m_spiCfg.enabled && m_model.spiResult().words.isEmpty()) {
+        if (m_exportBtn) m_exportBtn->setEnabled(m_model.spiResult().hasAnyWords());
+        if (m_summaryLabel && !m_spiCfg.enabled && !m_model.spiResult().hasAnyWords()) {
             m_summaryLabel->setStyleSheet(QStringLiteral("color:#8598AE; font-size:11px;"));
             m_summaryLabel->setText(QStringLiteral("未启用 SPI 解码"));
         }
     } else {
-        if (m_exportBtn) m_exportBtn->setEnabled(!m_model.result().frames.isEmpty());
-        if (m_summaryLabel && !m_cfg.enabled && m_model.result().frames.isEmpty()) {
+        if (m_exportBtn) m_exportBtn->setEnabled(m_model.result().hasAnyFrames());
+        if (m_summaryLabel && !m_cfg.enabled && !m_model.result().hasAnyFrames()) {
             m_summaryLabel->setStyleSheet(QStringLiteral("color:#8598AE; font-size:11px;"));
             m_summaryLabel->setText(QStringLiteral("未启用协议解码"));
         }
@@ -754,6 +1352,75 @@ void ProtocolPanel::setBaseEpochNs(qint64 epochNs)
 void ProtocolPanel::refreshDisplayTimeZone()
 {
     m_model.refreshDisplayTimeZone();
+}
+
+void ProtocolPanel::updateSummaryText(const QString &overrideStatus)
+{
+    if (!m_summaryLabel) return;
+    if (m_activeBus == ProtocolBusKind::Spi) {
+        const auto &result = m_model.spiResult();
+        const quint64 errCnt = result.totalErrorWordCount();
+        if (!m_spiCfg.enabled) {
+            m_summaryLabel->setStyleSheet(QStringLiteral("color:#8598AE; font-size:11px;"));
+            m_summaryLabel->setText(QStringLiteral("未启用 SPI 解码"));
+        } else if (result.overviewTooCoarse) {
+            m_summaryLabel->setStyleSheet(QStringLiteral("color:#E8B66D; font-size:11px;"));
+            m_summaryLabel->setText(result.summaryNote.isEmpty()
+                ? QStringLiteral("当前视窗处于降采样概览态，请放大视窗或点击“全记录后台解码”")
+                : result.summaryNote);
+        } else {
+            QString txt = QStringLiteral("共 %1 笔事务 / %2 字 · 异常 %3")
+                .arg(result.transactionCount()).arg(result.wordCount()).arg(errCnt);
+            if (result.samplesPerSclk > 0.0)
+                txt += QStringLiteral(" · %1 点/clk").arg(result.samplesPerSclk, 0, 'f', 1);
+            const QString note = !overrideStatus.isEmpty() ? overrideStatus : result.summaryNote;
+            if (!note.isEmpty())
+                txt += QStringLiteral(" · %1").arg(note);
+            if (m_model.isDisplayCapped())
+                txt += QStringLiteral("（表显上限 5000 万行，可用搜索/CSV 导出全量）");
+            else if (m_model.isFilterTruncated())
+                txt += QStringLiteral("（筛选上限 200 万行）");
+            const char *col = errCnt > 0 ? "#E07A84"
+                : (result.samplesPerSclk > 0.0 && result.samplesPerSclk < 4.0) ? "#E8B66D" : "#65C69F";
+            m_summaryLabel->setStyleSheet(QStringLiteral("color:%1; font-size:11px;").arg(QLatin1String(col)));
+            m_summaryLabel->setText(txt);
+        }
+        if (m_exportBtn) m_exportBtn->setEnabled(result.hasAnyWords());
+        return;
+    }
+
+    const auto &result = m_model.result();
+    const quint64 errCnt = result.totalErrorFrameCount();
+    if (!m_cfg.enabled) {
+        m_summaryLabel->setStyleSheet(QStringLiteral("color:#8598AE; font-size:11px;"));
+        m_summaryLabel->setText(QStringLiteral("未启用协议解码"));
+    } else if (result.overviewTooCoarse) {
+        m_summaryLabel->setStyleSheet(QStringLiteral("color:#E8B66D; font-size:11px;"));
+        m_summaryLabel->setText(QStringLiteral("当前视窗处于降采样概览态，请放大视窗或点击“全记录后台解码”"));
+    } else {
+        QString txt = QStringLiteral("%1 包 · %2 字节 · %3 错")
+            .arg(result.packetCount()).arg(result.frameCount()).arg(errCnt);
+        if (result.samplesPerBit > 0.0)
+            txt += QStringLiteral(" · %1 点/bit").arg(result.samplesPerBit, 0, 'f', 1);
+        const QString note = !overrideStatus.isEmpty() ? overrideStatus : result.summaryNote;
+        if (!note.isEmpty())
+            txt += QStringLiteral(" · %1").arg(note);
+        if (m_model.isDisplayCapped())
+            txt += QStringLiteral("（表显上限 5000 万行，可用搜索/CSV 导出全量）");
+        else if (m_model.isFilterTruncated())
+            txt += QStringLiteral("（筛选上限 200 万行）");
+        const char *col = errCnt > 0 ? "#E07A84"
+            : (result.samplesPerBit > 0.0 && result.samplesPerBit < 4.0) ? "#E8B66D" : "#65C69F";
+        m_summaryLabel->setStyleSheet(QStringLiteral("color:%1; font-size:11px;").arg(QLatin1String(col)));
+        m_summaryLabel->setText(txt);
+    }
+    if (m_exportBtn) m_exportBtn->setEnabled(result.hasAnyFrames());
+}
+
+void ProtocolPanel::refreshStreamingProgress(const QString &statusNote)
+{
+    m_model.refreshStreamingCounts();
+    updateSummaryText(statusNote);
 }
 
 void ProtocolPanel::updateToolbarForBus()
@@ -785,6 +1452,10 @@ void ProtocolPanel::updateColumnVisibility()
 
 void ProtocolPanel::setDecodeResult(const SerialDecoderConfig &cfg, const SerialDecodeResult &result)
 {
+    m_searchDebounceTimer.stop();
+    if (m_filterCancel) m_filterCancel->store(true, std::memory_order_relaxed);
+    m_filteringInFlight = false;
+
     m_activeBus = ProtocolBusKind::Serial;
     m_cfg = cfg;
     updateToolbarForBus();
@@ -795,82 +1466,141 @@ void ProtocolPanel::setDecodeResult(const SerialDecoderConfig &cfg, const Serial
         m_busFilterBtns[0]->setChecked(true);
     }
 
-    const int errCnt = result.totalErrorFrames();
-    if (!cfg.enabled) {
-        m_summaryLabel->setStyleSheet(QStringLiteral("color:#8598AE; font-size:11px;"));
-        m_summaryLabel->setText(QStringLiteral("未启用协议解码"));
-    } else if (result.overviewTooCoarse) {
-        m_summaryLabel->setStyleSheet(QStringLiteral("color:#E8B66D; font-size:11px;"));
-        m_summaryLabel->setText(QStringLiteral("当前视窗处于降采样概览态，请放大视窗或点击“全记录后台解码”"));
-    } else {
-        QString txt = QStringLiteral("%1 包 · %2 字节 · %3 错")
-            .arg(result.packets.size()).arg(result.frames.size()).arg(errCnt);
-        if (result.samplesPerBit > 0.0)
-            txt += QStringLiteral(" · %1 点/bit").arg(result.samplesPerBit, 0, 'f', 1);
-        if (!result.summaryNote.isEmpty())
-            txt += QStringLiteral(" · %1").arg(result.summaryNote);
-        const char *col = errCnt > 0 ? "#E07A84"
-            : (result.samplesPerBit > 0.0 && result.samplesPerBit < 4.0) ? "#E8B66D" : "#65C69F";
-        m_summaryLabel->setStyleSheet(QStringLiteral("color:%1; font-size:11px;").arg(QLatin1String(col)));
-        m_summaryLabel->setText(txt);
-    }
-    m_exportBtn->setEnabled(!result.frames.isEmpty());
+    const QString filter = m_searchEdit ? m_searchEdit->text().trimmed() : QString();
+    const bool errorsOnly = m_errorsOnlyCheck && m_errorsOnlyCheck->isChecked();
+    const bool unfiltered = filter.isEmpty() && !errorsOnly && (m_busFilter == 0);
+    const quint64 totalRows = m_packetView ? result.packetCount() : result.frameCount();
 
     m_syncing = true;
-    m_model.setDataAndFilter(m_cfg, result, m_packetView, m_busFilter,
-                             m_errorsOnlyCheck->isChecked(), m_searchEdit->text());
+    if (unfiltered || totalRows <= kSyncFilterThreshold) {
+        m_model.setDataAndFilter(m_cfg, result, m_packetView, m_busFilter, errorsOnly, filter);
+    } else {
+        m_model.setDataIdentity(m_cfg, result, m_packetView, m_busFilter, errorsOnly);
+        startAsyncFilter(++m_filterJobId, filter);
+    }
     applyColumnSizing();
     m_syncing = false;
+    updateSummaryText(m_filteringInFlight ? QStringLiteral("正在后台筛选...") : QString());
 }
 
 void ProtocolPanel::setSpiDecodeResult(const SpiDecoderConfig &cfg, const SpiDecodeResult &result)
 {
+    m_searchDebounceTimer.stop();
+    if (m_filterCancel) m_filterCancel->store(true, std::memory_order_relaxed);
+    m_filteringInFlight = false;
+
     m_activeBus = ProtocolBusKind::Spi;
     m_spiCfg = cfg;
     updateToolbarForBus();
 
-    const int errCnt = result.totalErrorWords();
-    if (!cfg.enabled) {
-        m_summaryLabel->setStyleSheet(QStringLiteral("color:#8598AE; font-size:11px;"));
-        m_summaryLabel->setText(QStringLiteral("未启用 SPI 解码"));
-    } else if (result.overviewTooCoarse) {
-        m_summaryLabel->setStyleSheet(QStringLiteral("color:#E8B66D; font-size:11px;"));
-        m_summaryLabel->setText(result.summaryNote.isEmpty()
-            ? QStringLiteral("当前视窗处于降采样概览态，请放大视窗或点击“全记录后台解码”")
-            : result.summaryNote);
-    } else {
-        QString txt = QStringLiteral("共 %1 笔事务 / %2 字 · 异常 %3")
-            .arg(result.transactions.size()).arg(result.words.size()).arg(errCnt);
-        if (result.samplesPerSclk > 0.0)
-            txt += QStringLiteral(" · %1 点/clk").arg(result.samplesPerSclk, 0, 'f', 1);
-        if (!result.summaryNote.isEmpty())
-            txt += QStringLiteral(" · %1").arg(result.summaryNote);
-        const char *col = errCnt > 0 ? "#E07A84"
-            : (result.samplesPerSclk > 0.0 && result.samplesPerSclk < 4.0) ? "#E8B66D" : "#65C69F";
-        m_summaryLabel->setStyleSheet(QStringLiteral("color:%1; font-size:11px;").arg(QLatin1String(col)));
-        m_summaryLabel->setText(txt);
-    }
-    m_exportBtn->setEnabled(!result.words.isEmpty());
+    const QString filter = m_searchEdit ? m_searchEdit->text().trimmed() : QString();
+    const bool errorsOnly = m_errorsOnlyCheck && m_errorsOnlyCheck->isChecked();
+    const bool unfiltered = filter.isEmpty() && !errorsOnly;
+    const quint64 totalRows = m_packetView ? result.transactionCount() : result.wordCount();
 
     m_syncing = true;
-    m_model.setSpiDataAndFilter(m_spiCfg, result, m_packetView,
-                                m_errorsOnlyCheck->isChecked(), m_searchEdit->text());
+    if (unfiltered || totalRows <= kSyncFilterThreshold) {
+        m_model.setSpiDataAndFilter(m_spiCfg, result, m_packetView, errorsOnly, filter);
+    } else {
+        m_model.setSpiDataIdentity(m_spiCfg, result, m_packetView, errorsOnly);
+        startAsyncFilter(++m_filterJobId, filter);
+    }
     applyColumnSizing();
     m_syncing = false;
+    updateSummaryText(m_filteringInFlight ? QStringLiteral("正在后台筛选...") : QString());
 }
 
 void ProtocolPanel::rebuildTable()
 {
+    m_searchDebounceTimer.stop();
+    if (m_filterCancel) m_filterCancel->store(true, std::memory_order_relaxed);
+    m_filteringInFlight = false;
+
+    const QString filter = m_searchEdit ? m_searchEdit->text().trimmed() : QString();
+    const bool errorsOnly = m_errorsOnlyCheck && m_errorsOnlyCheck->isChecked();
+
     m_syncing = true;
     if (m_activeBus == ProtocolBusKind::Spi) {
-        m_model.setSpiDataAndFilter(m_spiCfg, m_model.spiResult(), m_packetView,
-                                    m_errorsOnlyCheck->isChecked(), m_searchEdit->text());
+        const auto &res = m_model.spiResult();
+        const bool unfiltered = filter.isEmpty() && !errorsOnly;
+        const quint64 totalRows = m_packetView ? res.transactionCount() : res.wordCount();
+        if (unfiltered || totalRows <= kSyncFilterThreshold) {
+            m_model.setSpiDataAndFilter(m_spiCfg, res, m_packetView, errorsOnly, filter);
+        } else {
+            m_model.setSpiDataIdentity(m_spiCfg, res, m_packetView, errorsOnly);
+            startAsyncFilter(++m_filterJobId, filter);
+        }
     } else {
-        m_model.setDataAndFilter(m_cfg, m_model.result(), m_packetView, m_busFilter,
-                                 m_errorsOnlyCheck->isChecked(), m_searchEdit->text());
+        const auto &res = m_model.result();
+        const bool unfiltered = filter.isEmpty() && !errorsOnly && (m_busFilter == 0);
+        const quint64 totalRows = m_packetView ? res.packetCount() : res.frameCount();
+        if (unfiltered || totalRows <= kSyncFilterThreshold) {
+            m_model.setDataAndFilter(m_cfg, res, m_packetView, m_busFilter, errorsOnly, filter);
+        } else {
+            m_model.setDataIdentity(m_cfg, res, m_packetView, m_busFilter, errorsOnly);
+            startAsyncFilter(++m_filterJobId, filter);
+        }
     }
     applyColumnSizing();
     m_syncing = false;
+    if (m_filteringInFlight)
+        updateSummaryText(QStringLiteral("正在后台筛选..."));
+    else
+        updateSummaryText();
+}
+
+void ProtocolPanel::startAsyncFilter(quint64 jobId, const QString &filterText)
+{
+    auto cancel = std::make_shared<std::atomic_bool>(false);
+    m_filterCancel = cancel;
+    m_filteringInFlight = true;
+
+    const ProtocolBusKind bus = m_activeBus;
+    const bool packetView = m_packetView;
+    const int busFilter = m_busFilter;
+    const bool errorsOnly = m_errorsOnlyCheck && m_errorsOnlyCheck->isChecked();
+    QPointer<ProtocolPanel> self(this);
+
+    if (bus == ProtocolBusKind::Spi) {
+        const SpiDecoderConfig cfg = m_spiCfg;
+        const SpiDecodeResult res = m_model.spiResult();
+        QtConcurrent::run(ScopeThreadPools::computePool(),
+                          [self, jobId, cfg, res, packetView, errorsOnly, filterText, cancel]() {
+            QVector<quint64> matched;
+            bool truncated = false;
+            const bool ok = runFilterSyncOrAsyncSpi(cfg, res, packetView, errorsOnly,
+                                                    filterText, matched, truncated, cancel.get());
+            if (!ok || !self) return;
+            QMetaObject::invokeMethod(self, [self, jobId, matched, truncated]() mutable {
+                if (!self || self->m_filterJobId != jobId) return;
+                self->m_filteringInFlight = false;
+                self->m_syncing = true;
+                self->m_model.applyFilteredIndices(std::move(matched), truncated);
+                self->m_syncing = false;
+                self->updateSummaryText();
+            }, Qt::QueuedConnection);
+        });
+        return;
+    }
+
+    const SerialDecoderConfig cfg = m_cfg;
+    const SerialDecodeResult res = m_model.result();
+    QtConcurrent::run(ScopeThreadPools::computePool(),
+                      [self, jobId, cfg, res, packetView, busFilter, errorsOnly, filterText, cancel]() {
+        QVector<quint64> matched;
+        bool truncated = false;
+        const bool ok = runFilterSyncOrAsyncSerial(cfg, res, packetView, busFilter, errorsOnly,
+                                                   filterText, matched, truncated, cancel.get());
+        if (!ok || !self) return;
+        QMetaObject::invokeMethod(self, [self, jobId, matched, truncated]() mutable {
+            if (!self || self->m_filterJobId != jobId) return;
+            self->m_filteringInFlight = false;
+            self->m_syncing = true;
+            self->m_model.applyFilteredIndices(std::move(matched), truncated);
+            self->m_syncing = false;
+            self->updateSummaryText();
+        }, Qt::QueuedConnection);
+    });
 }
 
 void ProtocolPanel::applyColumnSizing()
@@ -950,33 +1680,35 @@ void ProtocolPanel::applyColumnSizing()
 
 void ProtocolPanel::emitJumpForRow(int row)
 {
-    const int srcIdx = m_model.sourceIndexAtRow(row);
-    if (srcIdx < 0) return;
+    const quint64 srcIdx = m_model.sourceIndex64AtRow(row);
+    if (srcIdx == std::numeric_limits<quint64>::max()) return;
     if (m_activeBus == ProtocolBusKind::Spi) {
         const auto &res = m_model.spiResult();
         if (m_packetView) {
-            if (srcIdx < res.transactions.size()) {
-                const auto &tx = res.transactions.at(srcIdx);
+            if (srcIdx < res.transactionCount()) {
+                const SpiDecodedTransaction tx = res.transactionHeaderAt(srcIdx);
                 emit jumpToTimeRangeRequested(tx.startTimeMs, tx.endTimeMs, tx.firstWordIdx);
             }
         } else {
-            if (srcIdx < res.words.size()) {
-                const auto &w = res.words.at(srcIdx);
-                emit jumpToTimeRangeRequested(w.startTimeMs, w.endTimeMs, srcIdx);
+            if (srcIdx < res.wordCount()) {
+                const SpiDecodedWord w = res.wordAt(srcIdx);
+                const int wInt = (srcIdx < quint64(std::numeric_limits<int>::max())) ? int(srcIdx) : -1;
+                emit jumpToTimeRangeRequested(w.startTimeMs, w.endTimeMs, wInt);
             }
         }
         return;
     }
     const auto &res = m_model.result();
     if (m_packetView) {
-        if (srcIdx < res.packets.size()) {
-            const auto &pkt = res.packets.at(srcIdx);
+        if (srcIdx < res.packetCount()) {
+            const SerialDecodedPacket pkt = res.packetHeaderAt(srcIdx);
             emit jumpToTimeRangeRequested(pkt.startTimeMs, pkt.endTimeMs, pkt.firstFrameIdx);
         }
     } else {
-        if (srcIdx < res.frames.size()) {
-            const auto &fr = res.frames.at(srcIdx);
-            emit jumpToTimeRangeRequested(fr.startTimeMs, fr.endTimeMs, srcIdx);
+        if (srcIdx < res.frameCount()) {
+            const SerialDecodedFrame fr = res.frameAt(srcIdx);
+            const int fInt = (srcIdx < quint64(std::numeric_limits<int>::max())) ? int(srcIdx) : -1;
+            emit jumpToTimeRangeRequested(fr.startTimeMs, fr.endTimeMs, fInt);
         }
     }
 }
@@ -1028,139 +1760,78 @@ void ProtocolPanel::stepSearch(int direction)
     emitJumpForRow(next);
 }
 
-bool ProtocolPanel::exportCsvToFile(const QString &path, QString *errOut) const
+bool ProtocolPanel::exportCsvToFile(const QString &path,
+                                    QString *errOut,
+                                    const std::atomic_bool *cancel,
+                                    const std::function<void(int percent)> &onProgress) const
 {
-    const auto utcColumn = [this](double ms) {
-        return m_baseEpochNs < 0 ? QString() : QStringLiteral(",%1,%2").arg(ms, 0, 'f', 9)
-            .arg(formatUtcEpochNsIso(m_baseEpochNs + std::llround(ms * 1e6)));
-    };
-    const QString utcHeader = m_baseEpochNs < 0 ? QString() : QStringLiteral(",StartTime_ms,Start_UTC_ISO");
-    if (path.isEmpty()) {
-        if (errOut) *errOut = QStringLiteral("输出路径为空");
-        return false;
-    }
-    if (m_activeBus == ProtocolBusKind::Spi) {
-        const auto &res = m_model.spiResult();
-        if (res.words.isEmpty()) {
-            if (errOut) *errOut = QStringLiteral("无 SPI 解码数据可导出");
-            return false;
-        }
-        QSaveFile file(path);
-        if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            if (errOut) *errOut = file.errorString();
-            return false;
-        }
-        QTextStream out(&file);
-        out.setCodec("UTF-8");
-        out.setGenerateByteOrderMark(true);
-        if (m_packetView && !res.transactions.isEmpty()) {
-            out << QStringLiteral("序号,起始样本,结束样本,起始时间(ms),结束时间(ms),字数,MOSI,MISO,ASCII,状态") << utcHeader << '\n';
-            for (int i = 0; i < res.transactions.size(); ++i) {
-                const auto &tx = res.transactions.at(i);
-                const QString mosiStr = m_spiCfg.hasMosi() ? tx.mosiHexText : QStringLiteral("-");
-                const QString misoStr = m_spiCfg.hasMiso() ? tx.misoHexText : QStringLiteral("-");
-                QString ascStr;
-                if (m_spiCfg.hasMosi() && m_spiCfg.hasMiso())
-                    ascStr = QStringLiteral("%1 | %2").arg(tx.mosiAsciiText, tx.misoAsciiText);
-                else if (m_spiCfg.hasMosi())
-                    ascStr = tx.mosiAsciiText;
-                else if (m_spiCfg.hasMiso())
-                    ascStr = tx.misoAsciiText;
-                out << (i + 1) << ',' << tx.startSample << ',' << tx.endSample << ','
-                    << QString::number(tx.startTimeMs, 'f', 9) << ','
-                    << QString::number(tx.endTimeMs, 'f', 9) << ','
-                    << tx.wordCount << ",\"" << csvEscape(mosiStr) << "\",\""
-                    << csvEscape(misoStr) << "\",\"" << csvEscape(ascStr) << "\",\""
-                    << csvEscape(tx.statusText) << '"' << utcColumn(tx.startTimeMs) << '\n';
-            }
-        } else {
-            out << QStringLiteral("序号,事务#,起始样本,结束样本,起始时间(ms),结束时间(ms),位宽,MOSI,MISO,ASCII,状态") << utcHeader << '\n';
-            for (int i = 0; i < res.words.size(); ++i) {
-                const auto &w = res.words.at(i);
-                const QString mosiStr = w.hasMosi
-                    ? w.formatMosi(m_spiCfg.radix, m_spiCfg.wordBits) : QStringLiteral("-");
-                const QString misoStr = w.hasMiso
-                    ? w.formatMiso(m_spiCfg.radix, m_spiCfg.wordBits) : QStringLiteral("-");
-                out << (i + 1) << ',' << (w.transactionId + 1) << ','
-                    << w.startSample << ',' << w.endSample << ','
-                    << QString::number(w.startTimeMs, 'f', 9) << ','
-                    << QString::number(w.endTimeMs, 'f', 9) << ','
-                    << w.bitCount << ",\"" << csvEscape(mosiStr) << "\",\""
-                    << csvEscape(misoStr) << "\",\""
-                    << csvEscape(w.asciiPairText(m_spiCfg.wordBits)) << "\",\""
-                    << csvEscape(w.statusText()) << '"' << utcColumn(w.startTimeMs) << '\n';
-            }
-        }
-        if (!file.commit()) {
-            if (errOut) *errOut = file.errorString();
-            return false;
-        }
-        return true;
-    }
-
-    const auto &res = m_model.result();
-    if (res.frames.isEmpty()) {
-        if (errOut) *errOut = QStringLiteral("无串口解码数据可导出");
-        return false;
-    }
-    QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
-        if (errOut) *errOut = file.errorString();
-        return false;
-    }
-    QTextStream out(&file);
-    out.setCodec("UTF-8");
-    out.setGenerateByteOrderMark(true);
-    if (m_packetView && !res.packets.isEmpty()) {
-        out << QStringLiteral("序号,起始时间(ms),结束时间(ms),总线,字节数,HEX报文,ASCII,状态") << utcHeader << '\n';
-        for (int i = 0; i < res.packets.size(); ++i) {
-            const auto &p = res.packets.at(i);
-            const QString busStr = (m_cfg.protocol == SerialProtocol::Rs422)
-                ? (p.busId == 1 ? QStringLiteral("RX") : QStringLiteral("TX"))
-                : (m_cfg.protocol == SerialProtocol::Rs485 ? QStringLiteral("485") : QStringLiteral("BUS"));
-            out << (i + 1) << ',' << QString::number(p.startTimeMs, 'f', 6) << ','
-                << QString::number(p.endTimeMs, 'f', 6) << ',' << busStr << ','
-                << p.frameCount << ",\"" << p.hexText << "\",\"" << csvEscape(p.asciiText) << "\","
-                << p.statusText << utcColumn(p.startTimeMs) << '\n';
-        }
-    } else {
-        out << QStringLiteral("序号,起始时间(ms),结束时间(ms),总线,HEX,DEC,ASCII,状态") << utcHeader << '\n';
-        for (int i = 0; i < res.frames.size(); ++i) {
-            const auto &f = res.frames.at(i);
-            out << (i + 1) << ',' << QString::number(f.startTimeMs, 'f', 6) << ','
-                << QString::number(f.endTimeMs, 'f', 6) << ','
-                << f.busLabel(m_cfg.protocol) << ','
-                << "0x" << f.formatValue(SerialDisplayRadix::Hex, m_cfg.dataBits) << ','
-                << f.value << ",\"" << f.asciiChar() << "\"," << f.statusText() << utcColumn(f.startTimeMs) << '\n';
-        }
-    }
-    if (!file.commit()) {
-        if (errOut) *errOut = file.errorString();
-        return false;
-    }
-    return true;
+    return exportCsvSnapshotToFile(m_activeBus, m_packetView, m_baseEpochNs,
+                                   m_cfg, m_model.result(), m_spiCfg, m_model.spiResult(),
+                                   path, errOut, cancel, onProgress);
 }
 
 void ProtocolPanel::exportCsv()
 {
-    if (m_activeBus == ProtocolBusKind::Spi) {
-        if (m_model.spiResult().words.isEmpty()) return;
-        const QString path = QFileDialog::getSaveFileName(
-            this, QStringLiteral("导出 SPI 协议解码日志"),
-            QStringLiteral("spi_decode.csv"), QStringLiteral("CSV 文件 (*.csv)"));
-        if (path.isEmpty()) return;
+    const bool isSpi = (m_activeBus == ProtocolBusKind::Spi);
+    if (isSpi ? !m_model.spiResult().hasAnyWords() : !m_model.result().hasAnyFrames())
+        return;
+
+    const QString path = QFileDialog::getSaveFileName(
+        this,
+        isSpi ? QStringLiteral("导出 SPI 协议解码日志") : QStringLiteral("导出协议解码日志"),
+        isSpi ? QStringLiteral("spi_decode.csv") : QStringLiteral("serial_decode.csv"),
+        QStringLiteral("CSV 文件 (*.csv)"));
+    if (path.isEmpty()) return;
+
+    const quint64 totalRows = m_model.totalSourceCount();
+    if (totalRows <= kAsyncExportThreshold) {
         QString err;
         if (!exportCsvToFile(path, &err))
             QMessageBox::warning(this, QStringLiteral("导出失败"), err);
         return;
     }
 
-    if (m_model.result().frames.isEmpty()) return;
-    const QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("导出协议解码日志"),
-        QStringLiteral("serial_decode.csv"), QStringLiteral("CSV 文件 (*.csv)"));
-    if (path.isEmpty()) return;
-    QString err;
-    if (!exportCsvToFile(path, &err))
-        QMessageBox::warning(this, QStringLiteral("导出失败"), err);
+    // 超大结果集：后台线程按不可变快照流式导出（零数据竞争、可取消、绝不卡死 GUI）
+    auto cancel = std::make_shared<std::atomic_bool>(false);
+    auto *dlg = new QProgressDialog(QStringLiteral("正在流式导出 CSV（共 %1 条）...").arg(totalRows),
+                                    QStringLiteral("取消"), 0, 100, this);
+    dlg->setWindowModality(Qt::WindowModal);
+    dlg->setMinimumDuration(0);
+    dlg->setValue(0);
+    connect(dlg, &QProgressDialog::canceled, this, [cancel]() {
+        cancel->store(true, std::memory_order_relaxed);
+    });
+
+    const ProtocolBusKind activeBus = m_activeBus;
+    const bool packetView = m_packetView;
+    const qint64 baseEpochNs = m_baseEpochNs;
+    const SerialDecoderConfig serCfg = m_cfg;
+    const SerialDecodeResult serRes = m_model.result();
+    const SpiDecoderConfig spiCfg = m_spiCfg;
+    const SpiDecodeResult spiRes = m_model.spiResult();
+    QPointer<ProtocolPanel> self(this);
+    QPointer<QProgressDialog> safeDlg(dlg);
+    QtConcurrent::run(ScopeThreadPools::backgroundIoPool(),
+                      [self, safeDlg, activeBus, packetView, baseEpochNs,
+                       serCfg, serRes, spiCfg, spiRes, path, cancel]() {
+        QString err;
+        const bool ok = exportCsvSnapshotToFile(
+            activeBus, packetView, baseEpochNs, serCfg, serRes, spiCfg, spiRes,
+            path, &err, cancel.get(),
+            [safeDlg](int pct) {
+                if (!safeDlg) return;
+                QMetaObject::invokeMethod(safeDlg, [safeDlg, pct]() {
+                    if (safeDlg) safeDlg->setValue(pct);
+                }, Qt::QueuedConnection);
+            });
+        QMetaObject::invokeMethod(self ? static_cast<QObject *>(self) : static_cast<QObject *>(qApp),
+                                  [self, safeDlg, ok, err, cancel]() {
+            if (safeDlg) {
+                safeDlg->close();
+                safeDlg->deleteLater();
+            }
+            if (!ok && !(cancel && cancel->load()) && self)
+                QMessageBox::warning(self, QStringLiteral("导出失败"), err);
+        }, Qt::QueuedConnection);
+    });
 }

@@ -1,6 +1,7 @@
 #include "serial_decoder.h"
 
 #include "scope_simd.h"
+#include "smb_protocol_engine.h"
 #include "voltageconverter.h"
 
 #include <QSet>
@@ -106,11 +107,77 @@ QString SerialDecodedFrame::statusText() const
 
 int SerialDecodeResult::totalErrorFrames() const
 {
+    if (store)
+        return int(qMin<quint64>(store->errorFrameCount(), quint64(std::numeric_limits<int>::max())));
     int count = 0;
     for (const auto &f : frames) {
         if (f.hasError()) ++count;
     }
     return count;
+}
+
+SerialDecodedFrame SerialDecodeResult::frameAt(quint64 idx) const
+{
+    SerialDecodedFrame out;
+    if (store) {
+        CompactSerialFrame cf{};
+        if (store->readFrame(idx, cf)) {
+            out.busId = int(cf.busId);
+            out.startSample = cf.startSample;
+            out.endSample = cf.endSample();
+            out.startTimeMs = store->sampleToMs(cf.startSample);
+            out.endTimeMs = store->sampleToMs(cf.endSample());
+            out.value = cf.value;
+            out.parityError = cf.parityError();
+            out.framingError = cf.framingError();
+            out.isBreak = cf.isBreak();
+        }
+        return out;
+    }
+    if (idx < quint64(frames.size()))
+        return frames.at(int(idx));
+    return out;
+}
+
+SerialDecodedPacket SerialDecodeResult::packetHeaderAt(quint64 idx) const
+{
+    SerialDecodedPacket out;
+    if (store) {
+        CompactSerialPacket cp{};
+        if (store->readPacket(idx, cp)) {
+            out.busId = int(cp.busId);
+            out.startTimeMs = store->sampleToMs(cp.startSample);
+            out.endTimeMs = store->sampleToMs(cp.endSample);
+            out.firstFrameIdx = int(qMin<quint64>(cp.firstFrameIdx, quint64(std::numeric_limits<int>::max())));
+            out.frameCount = int(cp.frameCount);
+            out.errorCount = int(cp.errorCount);
+            out.statusText = (cp.errorCount == 0)
+                ? QStringLiteral("正常")
+                : QStringLiteral("%1 处错误").arg(cp.errorCount);
+        }
+        return out;
+    }
+    if (idx < quint64(packets.size()))
+        return packets.at(int(idx));
+    return out;
+}
+
+QString SerialDecodeResult::formatPacketHex(quint64 idx, int /*dataBits*/, int maxFrames) const
+{
+    if (store)
+        return store->formatPacketHex(idx, maxFrames);
+    if (idx < quint64(packets.size()))
+        return packets.at(int(idx)).hexText;
+    return {};
+}
+
+QString SerialDecodeResult::formatPacketAscii(quint64 idx, int maxFrames) const
+{
+    if (store)
+        return store->formatPacketAscii(idx, maxFrames);
+    if (idx < quint64(packets.size()))
+        return packets.at(int(idx)).asciiText;
+    return {};
 }
 
 void SerialBusStreamDecoder::begin(int busId, const SerialDecoderConfig &cfg,
@@ -147,6 +214,85 @@ void SerialBusStreamDecoder::begin(int busId, const SerialDecoderConfig &cfg,
     m_cursor = 1;
     m_eof = false;
     m_frames.clear();
+    m_compactSink = nullptr;
+    m_compactBatch.clear();
+    m_emittedFrames = 0;
+}
+
+void SerialBusStreamDecoder::setCompactSink(CompactFrameSink sink)
+{
+    m_compactSink = std::move(sink);
+    m_compactBatch.clear();
+    if (m_compactSink)
+        m_compactBatch.reserve(4096);
+}
+
+void SerialBusStreamDecoder::emitFrame(quint64 startSample, quint64 endSample,
+                                       double startTimeMs, double endTimeMs,
+                                       quint16 value, bool parityErr, bool framingErr, bool isBreak)
+{
+    ++m_emittedFrames;
+    if (m_compactSink) {
+        CompactSerialFrame cf;
+        cf.startSample = startSample;
+        const quint64 span = (endSample > startSample) ? (endSample - startSample) : 1ULL;
+        cf.spanSamples = quint32(qMin<quint64>(span, quint64(std::numeric_limits<quint32>::max())));
+        cf.value = value;
+        cf.busId = quint8(m_busId & 0xFF);
+        cf.flags = quint8((parityErr ? CompactSerialFrame::FlagParityErr : 0u) |
+                          (framingErr ? CompactSerialFrame::FlagFramingErr : 0u) |
+                          (isBreak ? CompactSerialFrame::FlagBreak : 0u));
+        m_compactBatch.push_back(cf);
+        if (m_compactBatch.size() >= 4096u)
+            flushCompactBatch();
+        return;
+    }
+
+    SerialDecodedFrame frame;
+    frame.busId = m_busId;
+    frame.startSample = startSample;
+    frame.endSample = endSample;
+    frame.startTimeMs = startTimeMs;
+    frame.endTimeMs = endTimeMs;
+    frame.value = value;
+    frame.parityError = parityErr;
+    frame.framingError = framingErr;
+    frame.isBreak = isBreak;
+    m_frames.append(frame);
+}
+
+void SerialBusStreamDecoder::flushCompactBatch()
+{
+    if (m_compactSink && !m_compactBatch.empty()) {
+        m_compactSink(m_compactBatch.data(), m_compactBatch.size());
+        m_compactBatch.clear();
+    }
+}
+
+void SerialBusStreamDecoder::skipStrictMarkGap(quint64 nextGlobalSample)
+{
+    if (nextGlobalSample <= m_totalSamplesFed) return;
+    // 若先前缓冲仍有未完结帧，先用若干 Mark 尾点自然结帧
+    if (!m_histV.isEmpty() && m_cursor < m_totalSamplesFed) {
+        const double markV = m_cfg.invertLogic ? (m_vLo - 1.0) : (m_vHi + 1.0);
+        const int pad = qMax(8, m_glitchMinSamples + 4);
+        std::vector<double> padBuf(size_t(pad), markV);
+        const quint64 curEnd = m_totalSamplesFed;
+        if (curEnd + quint64(pad) <= nextGlobalSample)
+            feed(padBuf.data(), nullptr, pad, curEnd, nullptr);
+    }
+    const int markRawState = m_cfg.invertLogic ? 0 : 1;
+    m_histV.clear();
+    m_logicHist.clear();
+    m_histStartSample = nextGlobalSample;
+    m_totalSamplesFed = nextGlobalSample;
+    m_cursor = nextGlobalSample;
+    m_state = State::Idle;
+    m_rawState = markRawState;
+    m_stableLogic = 1;
+    m_pendingLogic = 1;
+    m_pendingCount = 0;
+    m_deadZoneRun = 0;
 }
 
 bool SerialBusStreamDecoder::tryResolveLogic(double v, int *outLogic)
@@ -205,7 +351,8 @@ void SerialBusStreamDecoder::trimHistory(quint64 keepFromGlobal)
     m_histStartSample += quint64(count);
 }
 
-void SerialBusStreamDecoder::feed(const double *pos, const double *neg, int count, quint64 firstGlobalSample)
+void SerialBusStreamDecoder::feed(const double *pos, const double *neg, int count, quint64 firstGlobalSample,
+                                  const std::atomic_bool *cancel)
 {
     if (!pos || count <= 0) return;
     if (m_totalSamplesFed == 0) {
@@ -218,6 +365,8 @@ void SerialBusStreamDecoder::feed(const double *pos, const double *neg, int coun
     m_logicHist.reserve(m_logicHist.size() + count);
 
     for (int i = 0; i < count; ++i) {
+        if ((i & 0xFFFF) == 0 && cancel && cancel->load(std::memory_order_relaxed))
+            return;
         const double v = neg ? (pos[i] - neg[i]) : pos[i];
         m_histV.append(v);
 
@@ -261,7 +410,8 @@ void SerialBusStreamDecoder::feed(const double *pos, const double *neg, int coun
 }
 
 void SerialBusStreamDecoder::feedRawI16(const qint16 *src, int count, quint64 firstGlobalSample,
-                                        double scale, double offset)
+                                        double scale, double offset,
+                                        const std::atomic_bool *cancel)
 {
     if (!src || count <= 0) return;
     if (m_totalSamplesFed == 0) {
@@ -447,6 +597,8 @@ void SerialBusStreamDecoder::feedRawI16(const qint16 *src, int count, quint64 fi
     }
 
     while (pos < count) {
+        if (cancel && cancel->load(std::memory_order_relaxed))
+            return;
         // 检查是否处于干净的 Idle-Mark 态且历史已追平
         const bool cleanIdle = (m_state == State::Idle &&
                                 m_stableLogic == 1 &&
@@ -518,19 +670,28 @@ void SerialBusStreamDecoder::feedRawI16(const qint16 *src, int count, quint64 fi
             m_cursor = gPos;
         }
 
-        // 2) 尝试整帧直解快路径（要求 nextIdx >= 1 且前一点为 Mark、从 nextIdx 起连续 g 点为 Space，且全帧在当前块安全边界内）
+        // 2) 尝试整帧直解快路径（支持瞬变沿以及 1..deadTol 点单调 RC 缓沿跨越死区）
         const int safeCount = count - (g + 1);
         bool fastFrameDone = false;
-        if (pos >= 1 && pos + maxFrameSamples < safeCount &&
-            classify(src[pos - 1]) == 1 && allSpaceWindow(pos, pos + g - 1)) {
-            const double vPrev = double(src[pos - 1]) * scale + offset;
-            const double vCur = double(src[pos]) * scale + offset;
+        const int maxRcDead = qBound(0, int(m_spb * 0.25), qMax(2, g));
+        int spaceStart = pos;
+        if (pos >= 1 && classify(src[pos - 1]) == 1) {
+            int dz = 0;
+            while (spaceStart < safeCount && dz < maxRcDead && classify(src[spaceStart]) < 0) {
+                ++spaceStart;
+                ++dz;
+            }
+        }
+        if (pos >= 1 && spaceStart + maxFrameSamples < safeCount &&
+            classify(src[pos - 1]) == 1 && allSpaceWindow(spaceStart, spaceStart + g - 1)) {
+            const double vPrev = double(src[spaceStart - 1]) * scale + offset;
+            const double vCur = double(src[spaceStart]) * scale + offset;
             double frac = 0.5;
             const double dv = vCur - vPrev;
             const bool expectedDir = m_cfg.invertLogic ? (dv > 1e-9) : (dv < -1e-9);
             if (expectedDir && std::abs(dv) > 1e-12)
                 frac = qBound(0.0, (m_cfg.thresholdV - vPrev) / dv, 1.0);
-            const double startExactLocal = double(pos - 1) + frac;
+            const double startExactLocal = double(spaceStart - 1) + frac;
             const double startExactGlobal = double(firstGlobalSample) + startExactLocal;
 
             const double stopPosLocal = startExactLocal + (1.5 + m_cfg.dataBits + hasParity) * m_spb;
@@ -575,21 +736,15 @@ void SerialBusStreamDecoder::feedRawI16(const qint16 *src, int count, quint64 fi
                         const bool framingErr = (stopBit != 1);
                         const bool isBreak = framingErr && (value == 0) && (!hasParity || !parityErr);
 
-                        SerialDecodedFrame frame;
-                        frame.busId = m_busId;
-                        frame.startSample = firstGlobalSample + quint64(pos - 1);
-                        const quint64 endSmp = quint64(qRound64(startExactGlobal + frameBits * m_spb));
-                        frame.endSample = qMax(frame.startSample + 1, endSmp);
-                        frame.startTimeMs = m_baseTimeMs + startExactGlobal * invRateMs;
-                        frame.endTimeMs = m_baseTimeMs + (startExactGlobal + frameBits * m_spb) * invRateMs;
-                        frame.value = value;
-                        frame.parityError = parityErr && !isBreak;
-                        frame.framingError = framingErr && !isBreak;
-                        frame.isBreak = isBreak;
-                        m_frames.append(frame);
+                        const quint64 startSmp = firstGlobalSample + quint64(spaceStart - 1);
+                        const quint64 endSmp = qMax(startSmp + 1, quint64(qRound64(startExactGlobal + frameBits * m_spb)));
+                        emitFrame(startSmp, endSmp,
+                                  m_baseTimeMs + startExactGlobal * invRateMs,
+                                  m_baseTimeMs + (startExactGlobal + frameBits * m_spb) * invRateMs,
+                                  value, parityErr && !isBreak, framingErr && !isBreak, isBreak);
 
                         if (!framingErr) {
-                            const int nextAdvLocal = qMax(pos + 1, int(qRound64(
+                            const int nextAdvLocal = qMax(spaceStart + 1, int(qRound64(
                                 startExactLocal + (1.0 + m_cfg.dataBits + hasParity + 0.35 * m_cfg.stopBits) * m_spb)));
                             // fastSampleBit(stopMidLocal) 已验证 [stopMidLocal - g .. stopMidLocal] 全为严格 Mark；
                             // 仅需检查该范围外与 nextAdvLocal - 1 之间的剩余区间即可保证 100% 比特等价！
@@ -681,10 +836,406 @@ void SerialBusStreamDecoder::feedRawI16(const qint16 *src, int count, quint64 fi
     }
 }
 
+void SerialBusStreamDecoder::feedDiffRawI16(const qint16 *srcA, double scaleA, double offsetA,
+                                            const qint16 *srcB, double scaleB, double offsetB,
+                                            int count, quint64 firstGlobalSample,
+                                            const std::atomic_bool *cancel)
+{
+    if (!srcA || !srcB || count <= 0) return;
+    if (m_totalSamplesFed == 0) {
+        m_histStartSample = firstGlobalSample;
+        m_totalSamplesFed = firstGlobalSample;
+        m_cursor = firstGlobalSample + 1;
+    }
+
+    const double netOff = offsetA - offsetB;
+    const auto sampleV = [&](int i) -> double {
+        return double(srcA[i]) * scaleA - double(srcB[i]) * scaleB + netOff;
+    };
+
+    auto feedSlowRange = [&](int from, int to) {
+        if (from >= to) return;
+        const int n = to - from;
+        m_histV.reserve(m_histV.size() + n);
+        m_logicHist.reserve(m_logicHist.size() + n);
+        for (int i = from; i < to; ++i) {
+            if ((i & 0xFFFF) == 0 && cancel && cancel->load(std::memory_order_relaxed))
+                return;
+            const double v = sampleV(i);
+            m_histV.append(v);
+            int rawLogic = 1;
+            tryResolveLogic(v, &rawLogic);
+            if (m_glitchMinSamples <= 1) {
+                m_stableLogic = rawLogic;
+                m_logicHist.append(quint8(rawLogic));
+            } else if (rawLogic == m_stableLogic) {
+                m_pendingLogic = m_stableLogic;
+                m_pendingCount = 0;
+                m_logicHist.append(quint8(m_stableLogic));
+            } else {
+                if (rawLogic != m_pendingLogic) {
+                    m_pendingLogic = rawLogic;
+                    m_pendingCount = 1;
+                } else {
+                    ++m_pendingCount;
+                }
+                if (m_pendingCount >= m_glitchMinSamples) {
+                    m_stableLogic = rawLogic;
+                    m_logicHist.append(quint8(m_stableLogic));
+                    const int back = qMin(m_pendingCount - 1, m_logicHist.size() - 1);
+                    const int first = m_logicHist.size() - 1 - back;
+                    for (int k = first; k < m_logicHist.size() - 1; ++k) {
+                        if (quint64(k) + m_histStartSample >= m_cursor)
+                            m_logicHist[k] = quint8(m_stableLogic);
+                    }
+                    m_pendingCount = 0;
+                } else {
+                    m_logicHist.append(quint8(m_stableLogic));
+                }
+            }
+        }
+        m_totalSamplesFed += quint64(n);
+        processLoop();
+    };
+
+    if (m_spb < 1.5 || !std::isfinite(scaleA) || !std::isfinite(scaleB) || !std::isfinite(netOff)) {
+        feedSlowRange(0, count);
+        return;
+    }
+
+    // 检查是否同比例尺（绝大多数 485/422 双通道量程一致 -> 纯 int32 差值 SIMD 跳扫，零浮点！）
+    const bool equalScale = (scaleA != 0.0) &&
+                            (std::fabs(scaleA - scaleB) <= 1e-12 * std::fabs(scaleA));
+    bool markIsGeI32 = true;
+    qint32 markDiffThr = 0;
+    qint32 spaceDiffThr = 0;
+    if (equalScale) {
+        if (scaleA > 0.0) {
+            auto diffGe = [&](double vThr) -> qint32 {
+                const double d = (vThr - netOff) / scaleA;
+                if (d <= -65536.0) return -65536;
+                if (d > 65536.0) return 65537;
+                qint32 c = qint32(std::ceil(d));
+                while (c > -65536 && double(c - 1) * scaleA + netOff >= vThr) --c;
+                while (c <= 65536 && double(c) * scaleA + netOff < vThr) ++c;
+                return c;
+            };
+            auto diffLe = [&](double vThr) -> qint32 {
+                const double d = (vThr - netOff) / scaleA;
+                if (d >= 65536.0) return 65536;
+                if (d < -65536.0) return -65537;
+                qint32 c = qint32(std::floor(d));
+                while (c < 65536 && double(c + 1) * scaleA + netOff <= vThr) ++c;
+                while (c >= -65536 && double(c) * scaleA + netOff > vThr) --c;
+                return c;
+            };
+            const qint32 hiC = diffGe(m_vHi);
+            const qint32 loC = diffLe(m_vLo);
+            if (!m_cfg.invertLogic) { markIsGeI32 = true; markDiffThr = hiC; spaceDiffThr = loC; }
+            else                    { markIsGeI32 = false; markDiffThr = loC; spaceDiffThr = hiC; }
+        } else {
+            auto diffLeGe = [&](double vThr) -> qint32 {
+                const double d = (vThr - netOff) / scaleA;
+                if (d >= 65536.0) return 65536;
+                if (d < -65536.0) return -65537;
+                qint32 c = qint32(std::floor(d));
+                while (c < 65536 && double(c + 1) * scaleA + netOff >= vThr) ++c;
+                while (c >= -65536 && double(c) * scaleA + netOff < vThr) --c;
+                return c;
+            };
+            auto diffGeLe = [&](double vThr) -> qint32 {
+                const double d = (vThr - netOff) / scaleA;
+                if (d <= -65536.0) return -65536;
+                if (d > 65536.0) return 65537;
+                qint32 c = qint32(std::ceil(d));
+                while (c > -65536 && double(c - 1) * scaleA + netOff <= vThr) --c;
+                while (c <= 65536 && double(c) * scaleA + netOff > vThr) ++c;
+                return c;
+            };
+            const qint32 hiC = diffLeGe(m_vHi);
+            const qint32 loC = diffGeLe(m_vLo);
+            if (!m_cfg.invertLogic) { markIsGeI32 = false; markDiffThr = hiC; spaceDiffThr = loC; }
+            else                    { markIsGeI32 = true; markDiffThr = loC; spaceDiffThr = hiC; }
+        }
+    }
+
+    auto classifyIdx = [&](int idx) -> int {
+        if (equalScale) {
+            const qint32 d = qint32(srcA[idx]) - qint32(srcB[idx]);
+            if (markIsGeI32)
+                return (d >= markDiffThr) ? 1 : ((d <= spaceDiffThr) ? 0 : -1);
+            return (d <= markDiffThr) ? 1 : ((d >= spaceDiffThr) ? 0 : -1);
+        }
+        const double v = sampleV(idx);
+        if (!m_cfg.invertLogic)
+            return (v >= m_vHi) ? 1 : ((v <= m_vLo) ? 0 : -1);
+        return (v <= m_vLo) ? 1 : ((v >= m_vHi) ? 0 : -1);
+    };
+
+    const int g = m_glitchMinSamples;
+    const int hasParity = (m_cfg.parity != SerialParity::None) ? 1 : 0;
+    const double frameBits = 1.0 + m_cfg.dataBits + hasParity + m_cfg.stopBits;
+    const int maxFrameSamples = int(std::ceil((frameBits + 2.0) * m_spb)) + g + 8;
+    const bool useMaj3 = (m_spb >= 7.0);
+    const int markRawState = m_cfg.invertLogic ? 0 : 1;
+    const double invRateMs = 1000.0 / m_sampleRate;
+
+    auto fastSampleBit = [&](int targetIdx, int &outBit) -> bool {
+        const int loCheck = targetIdx - g;
+        const int hiCheck = useMaj3 ? (targetIdx + 1) : targetIdx;
+        if (loCheck < 0 || hiCheck >= count) return false;
+        const int c0 = classifyIdx(loCheck);
+        if (c0 < 0) return false;
+        for (int k = loCheck + 1; k <= hiCheck; ++k) {
+            if (classifyIdx(k) != c0) return false;
+        }
+        outBit = c0;
+        return true;
+    };
+
+    auto allClassWindow = [&](int from, int toIncl, int cls) -> bool {
+        if (from < 0 || toIncl >= count) return false;
+        for (int k = from; k <= toIncl; ++k) {
+            if (classifyIdx(k) != cls) return false;
+        }
+        return true;
+    };
+
+    int pos = 0;
+    if (m_totalSamplesFed > firstGlobalSample || m_cursor < m_totalSamplesFed ||
+        m_state != State::Idle || m_stableLogic != 1 || m_deadZoneRun != 0 || m_pendingCount != 0) {
+        const int headEnd = qMin(count, maxFrameSamples + 32);
+        feedSlowRange(0, headEnd);
+        pos = headEnd;
+    }
+
+    while (pos < count) {
+        if (cancel && cancel->load(std::memory_order_relaxed))
+            return;
+
+        const bool cleanIdle = (m_state == State::Idle &&
+                                m_stableLogic == 1 &&
+                                m_rawState == markRawState &&
+                                m_deadZoneRun == 0 &&
+                                m_pendingCount == 0 &&
+                                m_cursor + quint64(g + 2) >= m_totalSamplesFed);
+        if (!cleanIdle) {
+            const int stepEnd = qMin(count, pos + qMax(64, maxFrameSamples));
+            feedSlowRange(pos, stepEnd);
+            pos = stepEnd;
+            continue;
+        }
+
+        if (pos == 0 && m_histV.isEmpty()) {
+            const int initTake = qMin(count, g + 2);
+            feedSlowRange(0, initTake);
+            pos = initTake;
+            continue;
+        }
+
+        // 1) SIMD 差分空闲跳扫（16 样点/周期 AVX2 或 8 样点/周期 SSE2）
+        int nextIdx = pos;
+        if (equalScale) {
+            nextIdx = ScopeSimd::findFirstDiffViolI16(srcA, srcB, pos, count, markIsGeI32, markDiffThr);
+        } else {
+            nextIdx = ScopeSimd::findFirstScaledDiffViolI16(
+                srcA, srcB, pos, count, scaleA, scaleB, netOff,
+                !m_cfg.invertLogic, !m_cfg.invertLogic ? m_vHi : m_vLo);
+        }
+
+        if (nextIdx >= count) {
+            const int tailKeep = qMin(count - pos, g + 2);
+            const int skipEnd = count - tailKeep;
+            if (skipEnd > pos) {
+                m_histV.clear();
+                m_logicHist.clear();
+                m_histStartSample = firstGlobalSample + quint64(skipEnd);
+                m_totalSamplesFed = m_histStartSample;
+                m_cursor = m_histStartSample;
+            }
+            feedSlowRange(skipEnd, count);
+            return;
+        }
+
+        if (nextIdx > pos) {
+            m_histV.clear();
+            m_logicHist.clear();
+            m_histStartSample = firstGlobalSample + quint64(nextIdx);
+            m_totalSamplesFed = m_histStartSample;
+            m_cursor = m_histStartSample;
+            pos = nextIdx;
+        } else if (firstGlobalSample + quint64(pos) > m_totalSamplesFed) {
+            m_histV.clear();
+            m_logicHist.clear();
+            m_histStartSample = firstGlobalSample + quint64(pos);
+            m_totalSamplesFed = m_histStartSample;
+            m_cursor = m_histStartSample;
+        }
+
+        // 2) 零分配差分整帧直解快路径（含 RC 缓沿跨越死区容忍）
+        const int safeCount = count - (g + 1);
+        bool fastFrameDone = false;
+        const int maxRcDead = qBound(0, int(m_spb * 0.25), qMax(2, g));
+        int spaceStart = pos;
+        if (pos >= 1 && classifyIdx(pos - 1) == 1) {
+            int dz = 0;
+            while (spaceStart < safeCount && dz < maxRcDead && classifyIdx(spaceStart) < 0) {
+                ++spaceStart;
+                ++dz;
+            }
+        }
+        if (pos >= 1 && spaceStart + maxFrameSamples < safeCount &&
+            classifyIdx(pos - 1) == 1 && allClassWindow(spaceStart, spaceStart + g - 1, 0)) {
+            const double vPrev = sampleV(spaceStart - 1);
+            const double vCur = sampleV(spaceStart);
+            double frac = 0.5;
+            const double dv = vCur - vPrev;
+            const bool expectedDir = m_cfg.invertLogic ? (dv > 1e-9) : (dv < -1e-9);
+            if (expectedDir && std::abs(dv) > 1e-12)
+                frac = qBound(0.0, (m_cfg.thresholdV - vPrev) / dv, 1.0);
+            const double startExactLocal = double(spaceStart - 1) + frac;
+            const double startExactGlobal = double(firstGlobalSample) + startExactLocal;
+
+            const double stopPosLocal = startExactLocal + (1.5 + m_cfg.dataBits + hasParity) * m_spb;
+            const int stopMidLocal = int(qRound64(stopPosLocal));
+            const int neededEndLocal = useMaj3 ? (stopMidLocal + 2) : (stopMidLocal + 1);
+
+            if (neededEndLocal < safeCount) {
+                int startMidBit = 1;
+                const int startMidLocal = qMax(0, int(qRound64(startExactLocal + 0.5 * m_spb)));
+                bool ok = fastSampleBit(startMidLocal, startMidBit);
+                if (ok && startMidBit == 0) {
+                    quint16 value = 0;
+                    int onesCount = 0;
+                    for (int bitIdx = 0; bitIdx < m_cfg.dataBits && ok; ++bitIdx) {
+                        const int bIdx = int(qRound64(startExactLocal + (1.5 + bitIdx) * m_spb));
+                        int bit = 0;
+                        ok = fastSampleBit(bIdx, bit);
+                        onesCount += bit;
+                        if (m_cfg.bitOrder == SerialBitOrder::LsbFirst)
+                            value |= static_cast<quint16>(bit << bitIdx);
+                        else
+                            value = static_cast<quint16>((value << 1) | bit);
+                    }
+                    bool parityErr = false;
+                    if (ok && hasParity) {
+                        const int pIdx = int(qRound64(startExactLocal + (1.5 + m_cfg.dataBits) * m_spb));
+                        int pBit = 0;
+                        ok = fastSampleBit(pIdx, pBit);
+                        switch (m_cfg.parity) {
+                        case SerialParity::Even:  parityErr = (((onesCount + pBit) & 1) != 0); break;
+                        case SerialParity::Odd:   parityErr = (((onesCount + pBit) & 1) == 0); break;
+                        case SerialParity::Mark:  parityErr = (pBit != 1); break;
+                        case SerialParity::Space: parityErr = (pBit != 0); break;
+                        case SerialParity::None:  break;
+                        }
+                    }
+                    int stopBit = 0;
+                    if (ok) ok = fastSampleBit(stopMidLocal, stopBit);
+
+                    if (ok) {
+                        const bool framingErr = (stopBit != 1);
+                        const bool isBreak = framingErr && (value == 0) && (!hasParity || !parityErr);
+                        const quint64 startSmp = firstGlobalSample + quint64(spaceStart - 1);
+                        const quint64 endSmp = qMax(startSmp + 1, quint64(qRound64(startExactGlobal + frameBits * m_spb)));
+                        emitFrame(startSmp, endSmp,
+                                  m_baseTimeMs + startExactGlobal * invRateMs,
+                                  m_baseTimeMs + (startExactGlobal + frameBits * m_spb) * invRateMs,
+                                  value, parityErr && !isBreak, framingErr && !isBreak, isBreak);
+
+                        if (!framingErr) {
+                            const int nextAdvLocal = qMax(spaceStart + 1, int(qRound64(
+                                startExactLocal + (1.0 + m_cfg.dataBits + hasParity + 0.35 * m_cfg.stopBits) * m_spb)));
+                            const bool stopClean = (nextAdvLocal < count) &&
+                                ((nextAdvLocal - 1 >= stopMidLocal - g) || allClassWindow(nextAdvLocal - 1, stopMidLocal - g - 1, 1)) &&
+                                ((nextAdvLocal - 1 <= stopMidLocal) || allClassWindow(stopMidLocal + 1, nextAdvLocal - 1, 1));
+                            if (stopClean) {
+                                pos = nextAdvLocal;
+                                m_histV.clear();
+                                m_logicHist.clear();
+                                m_histStartSample = firstGlobalSample + quint64(pos);
+                                m_totalSamplesFed = m_histStartSample;
+                                m_cursor = m_histStartSample;
+                                m_state = State::Idle;
+                                m_rawState = markRawState;
+                                m_stableLogic = 1;
+                                m_pendingLogic = 1;
+                                m_pendingCount = 0;
+                                m_deadZoneRun = 0;
+                                fastFrameDone = true;
+                            } else {
+                                const int resumeFrom = qMax(0, stopMidLocal - g);
+                                m_histV.clear();
+                                m_logicHist.clear();
+                                m_histStartSample = firstGlobalSample + quint64(resumeFrom);
+                                m_totalSamplesFed = m_histStartSample;
+                                m_cursor = firstGlobalSample + quint64(nextAdvLocal);
+                                m_state = State::Idle;
+                                m_rawState = markRawState;
+                                m_stableLogic = 1;
+                                m_pendingLogic = 1;
+                                m_pendingCount = 0;
+                                m_deadZoneRun = 0;
+                                const int slowTo = qMin(count, nextAdvLocal + maxFrameSamples);
+                                feedSlowRange(resumeFrom, slowTo);
+                                pos = slowTo;
+                                fastFrameDone = true;
+                            }
+                        } else {
+                            int resyncPos = qMin(count, stopMidLocal + 1);
+                            m_state = State::ResyncHigh;
+                            m_rawState = 1 - markRawState;
+                            m_stableLogic = 0;
+                            m_pendingLogic = 0;
+                            m_pendingCount = 0;
+                            m_deadZoneRun = 0;
+                            if (resyncPos < count) {
+                                int nonSpace = resyncPos;
+                                if (equalScale) {
+                                    nonSpace = ScopeSimd::findFirstDiffViolI16(
+                                        srcA, srcB, resyncPos, count, !markIsGeI32, spaceDiffThr);
+                                } else {
+                                    nonSpace = ScopeSimd::findFirstScaledDiffViolI16(
+                                        srcA, srcB, resyncPos, count, scaleA, scaleB, netOff,
+                                        m_cfg.invertLogic, m_cfg.invertLogic ? m_vHi : m_vLo);
+                                }
+                                resyncPos = qMax(resyncPos, nonSpace - 1);
+                            }
+                            m_histV.clear();
+                            m_logicHist.clear();
+                            m_histStartSample = firstGlobalSample + quint64(resyncPos);
+                            m_totalSamplesFed = m_histStartSample;
+                            m_cursor = m_histStartSample;
+                            const int slowTo = qMin(count, resyncPos + maxFrameSamples);
+                            feedSlowRange(resyncPos, slowTo);
+                            pos = slowTo;
+                            fastFrameDone = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!fastFrameDone) {
+            const int seedFrom = qMax(0, pos - 1);
+            if (m_histV.isEmpty()) {
+                m_histStartSample = firstGlobalSample + quint64(seedFrom);
+                m_totalSamplesFed = m_histStartSample;
+                m_cursor = firstGlobalSample + quint64(qMax(1, pos));
+                feedSlowRange(seedFrom, pos);
+            }
+            const int slowTo = qMin(count, pos + maxFrameSamples);
+            feedSlowRange(pos, slowTo);
+            pos = slowTo;
+        }
+    }
+}
+
 void SerialBusStreamDecoder::finish()
 {
     m_eof = true;
     processLoop();
+    flushCompactBatch();
     m_histV.clear();
     m_logicHist.clear();
 }
@@ -775,18 +1326,12 @@ void SerialBusStreamDecoder::processLoop()
         const bool framingErr = (stopBit != 1);
         const bool isBreak = framingErr && (value == 0) && (!hasParity || !parityErr);
 
-        SerialDecodedFrame frame;
-        frame.busId = m_busId;
-        frame.startSample = m_cursor - 1;
-        const quint64 endSmp = quint64(qRound64(startExact + frameBits * m_spb));
-        frame.endSample = qMax(frame.startSample + 1, endSmp);
-        frame.startTimeMs = m_baseTimeMs + startExact * 1000.0 / m_sampleRate;
-        frame.endTimeMs = m_baseTimeMs + (startExact + frameBits * m_spb) * 1000.0 / m_sampleRate;
-        frame.value = value;
-        frame.parityError = parityErr && !isBreak;
-        frame.framingError = framingErr && !isBreak;
-        frame.isBreak = isBreak;
-        m_frames.append(frame);
+        const quint64 startSmp = m_cursor - 1;
+        const quint64 endSmp = qMax(startSmp + 1, quint64(qRound64(startExact + frameBits * m_spb)));
+        emitFrame(startSmp, endSmp,
+                  m_baseTimeMs + startExact * 1000.0 / m_sampleRate,
+                  m_baseTimeMs + (startExact + frameBits * m_spb) * 1000.0 / m_sampleRate,
+                  value, parityErr && !isBreak, framingErr && !isBreak, isBreak);
 
         if (framingErr) {
             m_cursor = qMin(safeLimit, stopMidIdx + 1);
@@ -1218,6 +1763,23 @@ void decodeRawBusStream(int busId,
         outFrames = dec.takeFrames();
         return;
     }
+    if (useDiff && !gnd && !softAc && !bwEnabled) {
+        const bool negGnd = (negIn->cparams.coupling == CouplingMode::GND);
+        const bool negSoftAc = (!negGnd && negIn->cparams.coupling == CouplingMode::AC && !negIn->cparams.hardwareAcApplied);
+        const bool negBw = (!negGnd && total >= 3 &&
+                            negIn->cparams.bwLimitHz > 0 && negIn->cparams.sampleRate > 0.0 &&
+                            double(negIn->cparams.bwLimitHz) < negIn->cparams.sampleRate * 0.48);
+        if (!negGnd && !negSoftAc && !negBw) {
+            const double scaleA = ScopeDsp::effectiveScale(posIn.cparams);
+            const double scaleB = ScopeDsp::effectiveScale(negIn->cparams);
+            dec.feedDiffRawI16(posIn.samples.constData(), scaleA, posIn.cparams.offsetV,
+                               negIn->samples.constData(), scaleB, negIn->cparams.offsetV,
+                               total, 0);
+            dec.finish();
+            outFrames = dec.takeFrames();
+            return;
+        }
+    }
 
     StreamChannelConditioner condPos;
     condPos.init(posIn);
@@ -1323,123 +1885,27 @@ SerialDecodeResult decodeSmbRecording(
     const std::atomic_bool *cancel,
     const std::function<void(int percent)> &onProgress)
 {
-    SerialDecodeResult res;
-    if (!cfg.enabled || record.info.sampleRate == 0 || cfg.baudRate <= 0 || record.segments.isEmpty())
-        return res;
-
-    const double rate = double(record.info.sampleRate);
-    res.valid = true;
-    res.sampleRate = rate;
-    res.samplesPerBit = rate / double(cfg.baudRate);
-    if (res.samplesPerBit < 2.0) {
-        res.summaryNote = QStringLiteral("采样率过低（%1 点/bit）").arg(res.samplesPerBit, 0, 'f', 2);
-        return res;
+    std::function<void(const FullDecodeProgressInfo &)> wrapped;
+    if (onProgress) {
+        wrapped = [onProgress](const FullDecodeProgressInfo &info) {
+            onProgress(info.percent);
+        };
     }
+    return decodeSmbRecordingEx(record, cfg, scaling, triggerTimeMs, cancel, wrapped, nullptr, false);
+}
 
-    const quint32 wantedMask = cfg.requiredChannelMask() & record.info.channelMask;
-    if (!(wantedMask & (1u << cfg.chA)) || (cfg.differential && !(wantedMask & (1u << cfg.chB)))) {
-        res.summaryNote = QStringLiteral("记录中不包含所选解码通道");
-        return res;
-    }
-
-    const bool doRx = cfg.hasRxBus() && (wantedMask & (1u << cfg.rxChA)) &&
-                      (!cfg.differential || (wantedMask & (1u << cfg.rxChB)));
-
-    const double baseTimeMs = -triggerTimeMs;
-    SerialBusStreamDecoder txDec;
-    txDec.begin(0, cfg, rate, baseTimeMs);
-    SerialBusStreamDecoder rxDec;
-    if (doRx) rxDec.begin(1, cfg, rate, baseTimeMs);
-
-    QVector<double> bufA, bufB, bufRxA, bufRxB;
-    auto convertChannel = [&](const QVector<qint16> &raw, int ch, QVector<double> &dst) {
-        dst.resize(raw.size());
-        const auto &sc = scaling[ch];
-        if (sc.grounded) {
-            std::fill(dst.begin(), dst.end(), 0.0);
-            return;
-        }
-        const double sign = sc.inverted ? -1.0 : 1.0;
-        const double k = sc.scale * sign;
-        const double offset = sc.offset * sign;
-        const qint16 *src = raw.constData();
-        double *out = dst.data();
-        for (int i = 0; i < raw.size(); ++i)
-            out[i] = double(src[i]) * k + offset;
-    };
-
-    const QString err = streamSmbRawSegments(
-        record, wantedMask, cancel,
-        [&](quint64 firstPoint, const QVector<QVector<qint16>> &channels, int segIdx, int segCount) -> bool {
-            if (cfg.chA < channels.size() && !channels.at(cfg.chA).isEmpty()) {
-                const auto &scA = scaling[cfg.chA];
-                if (!cfg.differential && !scA.grounded) {
-                    const double sign = scA.inverted ? -1.0 : 1.0;
-                    txDec.feedRawI16(channels.at(cfg.chA).constData(), channels.at(cfg.chA).size(),
-                                     firstPoint, scA.scale * sign, scA.offset * sign);
-                } else {
-                    convertChannel(channels.at(cfg.chA), cfg.chA, bufA);
-                    const double *negTx = nullptr;
-                    if (cfg.differential && cfg.chB < channels.size() &&
-                        channels.at(cfg.chB).size() == bufA.size()) {
-                        convertChannel(channels.at(cfg.chB), cfg.chB, bufB);
-                        negTx = bufB.constData();
-                    }
-                    txDec.feed(bufA.constData(), negTx, bufA.size(), firstPoint);
-                }
-            }
-            if (doRx && cfg.rxChA < channels.size() && !channels.at(cfg.rxChA).isEmpty()) {
-                const auto &scRx = scaling[cfg.rxChA];
-                if (!cfg.differential && !scRx.grounded) {
-                    const double sign = scRx.inverted ? -1.0 : 1.0;
-                    rxDec.feedRawI16(channels.at(cfg.rxChA).constData(), channels.at(cfg.rxChA).size(),
-                                     firstPoint, scRx.scale * sign, scRx.offset * sign);
-                } else {
-                    convertChannel(channels.at(cfg.rxChA), cfg.rxChA, bufRxA);
-                    const double *negRx = nullptr;
-                    if (cfg.differential && cfg.rxChB < channels.size() &&
-                        channels.at(cfg.rxChB).size() == bufRxA.size()) {
-                        convertChannel(channels.at(cfg.rxChB), cfg.rxChB, bufRxB);
-                        negRx = bufRxB.constData();
-                    }
-                    rxDec.feed(bufRxA.constData(), negRx, bufRxA.size(), firstPoint);
-                }
-            }
-            if (onProgress && segCount > 0)
-                onProgress(qBound(1, ((segIdx + 1) * 100) / segCount, 100));
-            return true;
-        });
-
-    if (cancel && cancel->load(std::memory_order_relaxed)) {
-        res.valid = false;
-        res.summaryNote = QStringLiteral("已取消全记录解码");
-        return res;
-    }
-
-    txDec.finish();
-    res.frames = txDec.takeFrames();
-    if (doRx) {
-        rxDec.finish();
-        const QVector<SerialDecodedFrame> rxFrames = rxDec.takeFrames();
-        QVector<SerialDecodedFrame> merged;
-        merged.reserve(res.frames.size() + rxFrames.size());
-        std::merge(res.frames.cbegin(), res.frames.cend(),
-                   rxFrames.cbegin(), rxFrames.cend(),
-                   std::back_inserter(merged),
-                   [](const SerialDecodedFrame &a, const SerialDecodedFrame &b) {
-            if (!qFuzzyCompare(1.0 + a.startTimeMs, 1.0 + b.startTimeMs))
-                return a.startTimeMs < b.startTimeMs;
-            return a.busId < b.busId;
-        });
-        res.frames = std::move(merged);
-    }
-    res.packets = buildPackets(res.frames, cfg.baudRate, cfg.dataBits,
-                               cfg.parity, cfg.stopBits, cfg.packetGapChars);
-    if (!err.isEmpty())
-        res.summaryNote = QStringLiteral("部分分段读取提示：%1").arg(err);
-    else
-        res.summaryNote = QStringLiteral("全记录共扫描 %1 段").arg(record.segments.size());
-    return res;
+SerialDecodeResult decodeSmbRecordingEx(
+    const SmbReplayRecording &record,
+    const SerialDecoderConfig &cfg,
+    const std::array<ChannelScaling, 32> &scaling,
+    double triggerTimeMs,
+    const std::atomic_bool *cancel,
+    const std::function<void(const FullDecodeProgressInfo &info)> &onProgress,
+    const std::function<void(const std::shared_ptr<const SerialDecodeStore> &store)> &onStoreReady,
+    bool usePersistentCache)
+{
+    return SmbProtocolEngine::decodeSerialRecording(
+        record, cfg, scaling, triggerTimeMs, cancel, onProgress, onStoreReady, usePersistentCache);
 }
 
 void synthesizeTestWaveform(SerialProtocol protocol,

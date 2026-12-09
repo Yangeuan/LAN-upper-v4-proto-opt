@@ -37,6 +37,9 @@
 #include <vector>
 
 #ifdef Q_OS_WIN
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -2699,7 +2702,7 @@ SmbReplayRecording openSmbReplay(const SmbRecordInfo &info, quint32 round,
     };
 
     bool usedDirectSegs = false;
-    if (end.hasEnd && end.segmentCount > 0u && end.segmentCount <= 256u) {
+    if (end.hasEnd && end.segmentCount > 0u) {
         const quint32 segCount = end.segmentCount;
         QString dirPrefix = dir.path();
         if (!dirPrefix.endsWith(QLatin1Char('/')) && !dirPrefix.endsWith(QLatin1Char('\\')))
@@ -2717,45 +2720,135 @@ SmbReplayRecording openSmbReplay(const SmbRecordInfo &info, quint32 round,
             return p;
         };
 
-        bool allOpened = true;
-        recording.segments.reserve(int(segCount));
-        for (quint32 idx = 0u; idx < segCount; ++idx) {
+        if (segCount >= 16u) {
+            const int workers = qBound(2, int(std::thread::hardware_concurrency()), 8);
+            std::vector<QVector<SmbReplaySegment>> partial(static_cast<size_t>(workers));
+            std::atomic_bool allOpened{true};
+            std::atomic_bool anyGap{false};
+            std::vector<std::thread> threads;
+            threads.reserve(size_t(workers));
+            for (int t = 0; t < workers; ++t) {
+                const quint32 beginIdx = quint32((quint64(segCount) * quint64(t)) / quint64(workers));
+                const quint32 endIdx   = quint32((quint64(segCount) * quint64(t + 1)) / quint64(workers));
+                threads.emplace_back([&, t, beginIdx, endIdx]() {
+                    QVector<SmbReplaySegment> local;
+                    local.reserve(int(endIdx - beginIdx));
+                    for (quint32 idx = beginIdx; idx < endIdx; ++idx) {
+                        if ((cancel && cancel->load(std::memory_order_relaxed)) ||
+                            !allOpened.load(std::memory_order_relaxed))
+                            return;
+                        SmbReplaySegment seg;
+                        bool segGap = false;
+                        if (!validateSegmentHeader(makeSegPath(idx), QString(), true, idx, seg, segGap)) {
+                            allOpened.store(false, std::memory_order_relaxed);
+                            return;
+                        }
+                        if (segGap) anyGap.store(true, std::memory_order_relaxed);
+                        else local.append(std::move(seg));
+                    }
+                    partial[size_t(t)] = std::move(local);
+                });
+            }
+            for (auto &th : threads) th.join();
             if (cancel && cancel->load(std::memory_order_relaxed)) {
                 recording.error = QStringLiteral("已取消");
                 return recording;
             }
-            SmbReplaySegment seg;
-            bool segGap = false;
-            if (!validateSegmentHeader(makeSegPath(idx), QString(), true, idx, seg, segGap)) {
-                allOpened = false;
-                break;
+            if (allOpened.load(std::memory_order_relaxed)) {
+                usedDirectSegs = true;
+                if (anyGap.load(std::memory_order_relaxed)) gaps = true;
+                int totalValid = 0;
+                for (const auto &v : partial) totalValid += v.size();
+                recording.segments.reserve(totalValid);
+                for (auto &v : partial) {
+                    for (auto &s : v) recording.segments.append(std::move(s));
+                }
+            } else {
+                recording.segments.clear();
+                gaps = !markerError.isEmpty();
             }
-            if (segGap) gaps = true;
-            else recording.segments.append(std::move(seg));
-        }
-        if (allOpened) {
-            usedDirectSegs = true;
         } else {
-            recording.segments.clear();
-            gaps = !markerError.isEmpty();
+            bool allOpened = true;
+            recording.segments.reserve(int(segCount));
+            for (quint32 idx = 0u; idx < segCount; ++idx) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) {
+                    recording.error = QStringLiteral("已取消");
+                    return recording;
+                }
+                SmbReplaySegment seg;
+                bool segGap = false;
+                if (!validateSegmentHeader(makeSegPath(idx), QString(), true, idx, seg, segGap)) {
+                    allOpened = false;
+                    break;
+                }
+                if (segGap) gaps = true;
+                else recording.segments.append(std::move(seg));
+            }
+            if (allOpened) {
+                usedDirectSegs = true;
+            } else {
+                recording.segments.clear();
+                gaps = !markerError.isEmpty();
+            }
         }
     }
     if (!usedDirectSegs) {
         const auto files = dir.entryInfoList({QStringLiteral("seg-*.bin")}, QDir::Files);
-        recording.segments.reserve(files.size());
-        for (const QFileInfo &entry : files) {
+        if (files.size() >= 16) {
+            const int n = files.size();
+            const int workers = qBound(2, int(std::thread::hardware_concurrency()), 8);
+            std::vector<QVector<SmbReplaySegment>> partial(static_cast<size_t>(workers));
+            std::atomic_bool anyGap{false};
+            std::vector<std::thread> threads;
+            threads.reserve(size_t(workers));
+            for (int t = 0; t < workers; ++t) {
+                const int b = (n * t) / workers;
+                const int e = (n * (t + 1)) / workers;
+                threads.emplace_back([&, t, b, e]() {
+                    QVector<SmbReplaySegment> local;
+                    local.reserve(e - b);
+                    for (int i = b; i < e; ++i) {
+                        if (cancel && cancel->load(std::memory_order_relaxed)) return;
+                        SmbReplaySegment seg;
+                        bool segGap = false;
+                        const QFileInfo &entry = files.at(i);
+                        if (!validateSegmentHeader(entry.absoluteFilePath(), entry.fileName(), false, 0u, seg, segGap) || segGap) {
+                            anyGap.store(true, std::memory_order_relaxed);
+                        } else {
+                            local.append(std::move(seg));
+                        }
+                    }
+                    partial[size_t(t)] = std::move(local);
+                });
+            }
+            for (auto &th : threads) th.join();
             if (cancel && cancel->load(std::memory_order_relaxed)) {
                 recording.error = QStringLiteral("已取消");
                 return recording;
             }
-            SmbReplaySegment seg;
-            bool segGap = false;
-            if (!validateSegmentHeader(entry.absoluteFilePath(), entry.fileName(), false, 0u, seg, segGap)) {
-                gaps = true;
-            } else if (segGap) {
-                gaps = true;
-            } else {
-                recording.segments.append(std::move(seg));
+            if (anyGap.load(std::memory_order_relaxed)) gaps = true;
+            int totalValid = 0;
+            for (const auto &v : partial) totalValid += v.size();
+            recording.segments.reserve(totalValid);
+            for (auto &v : partial) {
+                for (auto &s : v) recording.segments.append(std::move(s));
+            }
+        } else {
+            recording.segments.reserve(files.size());
+            for (const QFileInfo &entry : files) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) {
+                    recording.error = QStringLiteral("已取消");
+                    return recording;
+                }
+                SmbReplaySegment seg;
+                bool segGap = false;
+                if (!validateSegmentHeader(entry.absoluteFilePath(), entry.fileName(), false, 0u, seg, segGap)) {
+                    gaps = true;
+                } else if (segGap) {
+                    gaps = true;
+                } else {
+                    recording.segments.append(std::move(seg));
+                }
             }
         }
     }
@@ -2855,6 +2948,7 @@ SmbReplayWindow readSmbReplayWindow(const SmbReplayRecording &record, quint64 fi
                                     int targetBuckets, const std::atomic_bool *cancel,
                                     int maxUncachedBudgetSegments)
 {
+    notifyInteractiveReplayIoActivity();
     SmbReplayWindow result;
     if (endPoint <= firstPoint) return result;
     const quint64 spanPts = endPoint - firstPoint;
@@ -4236,6 +4330,166 @@ QString streamSmbRawSegments(
             break;
     }
     return {};
+}
+
+namespace {
+QElapsedTimer s_interactiveIoEpoch;
+std::atomic<qint64> s_lastInteractiveIoMs{-1000000LL};
+std::atomic_bool s_interactiveIoInited{false};
+} // namespace
+
+void notifyInteractiveReplayIoActivity()
+{
+    if (!s_interactiveIoInited.load(std::memory_order_acquire)) {
+        static QMutex s_initMu;
+        QMutexLocker lk(&s_initMu);
+        if (!s_interactiveIoInited.load(std::memory_order_relaxed)) {
+            s_interactiveIoEpoch.start();
+            s_interactiveIoInited.store(true, std::memory_order_release);
+        }
+    }
+    s_lastInteractiveIoMs.store(s_interactiveIoEpoch.elapsed(), std::memory_order_relaxed);
+}
+
+qint64 msSinceLastInteractiveReplayIo()
+{
+    if (!s_interactiveIoInited.load(std::memory_order_acquire))
+        return 1000000LL;
+    const qint64 last = s_lastInteractiveIoMs.load(std::memory_order_relaxed);
+    if (last < 0) return 1000000LL;
+    return qMax<qint64>(0, s_interactiveIoEpoch.elapsed() - last);
+}
+
+bool readSegmentOverviewChannels(
+    const SmbReplayRecording &record,
+    const SmbReplaySegment &seg,
+    quint32 wantedMask,
+    quint32 &outBucketPoints,
+    quint32 &outBucketCount,
+    QVector<QVector<qint16>> &outMinMaxPairs)
+{
+    outBucketPoints = 0;
+    outBucketCount = 0;
+    const quint32 mask = wantedMask & record.info.channelMask;
+    if (!mask || seg.pointCount == 0) return false;
+
+    // 1. 先检查内存缓存（仅接受完整概览，不接受粗探测 isProbe）
+    if (record.overviewCache) {
+        std::shared_ptr<const SegmentOverview> cached;
+        {
+            QMutexLocker lk(&record.overviewCache->mutex);
+            cached = record.overviewCache->getOverviewLocked(seg.index);
+        }
+        if (cached && !cached->isProbe && cached->bucketCount > 0 &&
+            cached->pointCount == seg.pointCount &&
+            (cached->channelMask & mask) == mask) {
+            outBucketPoints = cached->bucketPoints;
+            outBucketCount = cached->bucketCount;
+            outMinMaxPairs.resize(WD6522_CHANNEL_COUNT);
+            for (quint32 ch = 0; ch < WD6522_CHANNEL_COUNT; ++ch) {
+                if (mask & (1u << ch))
+                    outMinMaxPairs[int(ch)] = cached->channels.at(int(ch));
+            }
+            return true;
+        }
+    }
+
+    auto tryReadOvwFile = [&](const QString &ovwPath) -> bool {
+        if (ovwPath.isEmpty()) return false;
+#ifdef Q_OS_WIN
+        const QString native = QDir::toNativeSeparators(ovwPath);
+        HANDLE h = CreateFileW(
+            reinterpret_cast<const wchar_t *>(native.utf16()),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        struct HandleGuard { HANDLE h; ~HandleGuard() { CloseHandle(h); } } guard{h};
+        LARGE_INTEGER liSize{};
+        uchar p[kOverviewHeaderBytes]{};
+        DWORD got = 0;
+        if (!GetFileSizeEx(h, &liSize) || !ReadFile(h, p, kOverviewHeaderBytes, &got, nullptr) ||
+            got != DWORD(kOverviewHeaderBytes))
+            return false;
+        const qint64 fileSize = qint64(liSize.QuadPart);
+#else
+        QFile file(ovwPath);
+        if (!file.open(QIODevice::ReadOnly)) return false;
+        uchar p[kOverviewHeaderBytes]{};
+        if (file.read(reinterpret_cast<char *>(p), kOverviewHeaderBytes) != kOverviewHeaderBytes)
+            return false;
+        const qint64 fileSize = file.size();
+#endif
+        if (std::memcmp(p, "WDOV", 4) != 0) return false;
+        const quint16 version = qFromLittleEndian<quint16>(p + 4);
+        const quint16 hdrSize = qFromLittleEndian<quint16>(p + 6);
+        const quint64 hdrRecId = qFromLittleEndian<quint64>(p + 8);
+        const quint32 hdrIdx = qFromLittleEndian<quint32>(p + 16);
+        const quint32 hdrMask = qFromLittleEndian<quint32>(p + 20);
+        const quint64 hdrFirstPt = qFromLittleEndian<quint64>(p + 24);
+        const quint32 hdrPts = qFromLittleEndian<quint32>(p + 32);
+        const quint32 hdrBucketPts = qFromLittleEndian<quint32>(p + 36);
+        const quint32 hdrBucketCnt = qFromLittleEndian<quint32>(p + 40);
+        if (version != kOverviewVersion || hdrSize != kOverviewHeaderBytes ||
+            hdrRecId != record.info.recordId || hdrIdx != seg.index ||
+            hdrMask != record.info.channelMask || hdrFirstPt != seg.firstPoint ||
+            hdrPts != seg.pointCount || hdrBucketPts == 0 || hdrBucketCnt == 0 ||
+            hdrBucketCnt != (seg.pointCount + hdrBucketPts - 1u) / hdrBucketPts)
+            return false;
+
+        const quint32 chCount = qPopulationCount(hdrMask);
+        const qint64 rowBytes = qint64(hdrBucketCnt) * 4LL;
+        if (fileSize != qint64(kOverviewHeaderBytes) + qint64(chCount) * rowBytes)
+            return false;
+
+        outMinMaxPairs.resize(WD6522_CHANNEL_COUNT);
+        quint32 slot = 0;
+        for (quint32 ch = 0; ch < WD6522_CHANNEL_COUNT; ++ch) {
+            const quint32 bit = 1u << ch;
+            if (!(hdrMask & bit)) continue;
+            if (mask & bit) {
+                const qint64 rowOff = qint64(kOverviewHeaderBytes) + qint64(slot) * rowBytes;
+                QVector<qint16> pairs(int(hdrBucketCnt * 2u));
+#ifdef Q_OS_WIN
+                LARGE_INTEGER liOff{};
+                liOff.QuadPart = LONGLONG(rowOff);
+                if (!SetFilePointerEx(h, liOff, nullptr, FILE_BEGIN))
+                    return false;
+                qint64 readDone = 0;
+                char *dst = reinterpret_cast<char *>(pairs.data());
+                while (readDone < rowBytes) {
+                    DWORD nRead = 0;
+                    const DWORD chunk = DWORD(qMin<qint64>(rowBytes - readDone, 16LL * 1024LL * 1024LL));
+                    if (!ReadFile(h, dst + readDone, chunk, &nRead, nullptr) || nRead == 0)
+                        return false;
+                    readDone += qint64(nRead);
+                }
+#else
+                if (!file.seek(rowOff) ||
+                    file.read(reinterpret_cast<char *>(pairs.data()), rowBytes) != rowBytes)
+                    return false;
+#endif
+                outMinMaxPairs[int(ch)] = std::move(pairs);
+            }
+            ++slot;
+        }
+        outBucketPoints = hdrBucketPts;
+        outBucketCount = hdrBucketCnt;
+        return true;
+    };
+
+    // 2. 优先同目录侧车 seg-NNNNNNNN.ovw（下位机自动生成，仅读 1~4 路所需行）
+    if (tryReadOvwFile(overviewSidecarPath(seg.filePath)))
+        return true;
+
+    // 3. 回退查本机 ovw_cache
+    const QFileInfo binInfo(seg.filePath);
+    if (binInfo.exists()) {
+        if (tryReadOvwFile(overviewDiskCachePath(seg, record.info, binInfo.size())))
+            return true;
+    }
+    return false;
 }
 
 namespace {

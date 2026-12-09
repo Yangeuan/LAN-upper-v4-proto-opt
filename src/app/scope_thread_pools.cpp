@@ -13,6 +13,7 @@ struct PoolRegistry {
     QThreadPool *compute = nullptr;
     QThreadPool *replayIo = nullptr;
     QThreadPool *backgroundIo = nullptr;
+    QThreadPool *protocolDecode = nullptr;
     QThreadPool *smbEnum = nullptr;
     bool postRoutineRegistered = false;
 };
@@ -29,20 +30,23 @@ void cleanupPools()
     QThreadPool *c = nullptr;
     QThreadPool *r = nullptr;
     QThreadPool *b = nullptr;
+    QThreadPool *pd = nullptr;
     QThreadPool *s = nullptr;
     {
         QMutexLocker lock(&reg.mutex);
         c = reg.compute;
         r = reg.replayIo;
         b = reg.backgroundIo;
+        pd = reg.protocolDecode;
         s = reg.smbEnum;
         reg.compute = nullptr;
         reg.replayIo = nullptr;
         reg.backgroundIo = nullptr;
+        reg.protocolDecode = nullptr;
         reg.smbEnum = nullptr;
         reg.postRoutineRegistered = false;
     }
-    for (QThreadPool *p : {c, r, b}) {
+    for (QThreadPool *p : {c, r, b, pd}) {
         if (!p) continue;
         p->waitForDone(5000);
         delete p;
@@ -109,6 +113,20 @@ QThreadPool *backgroundIoPool()
     return reg.backgroundIo;
 }
 
+QThreadPool *protocolDecodePool()
+{
+    PoolRegistry &reg = registry();
+    QMutexLocker lock(&reg.mutex);
+    ensureCleanupRegistered(reg);
+    if (!reg.protocolDecode) {
+        auto *pool = new QThreadPool;
+        pool->setMaxThreadCount(2);
+        pool->setExpiryTimeout(30000);
+        reg.protocolDecode = pool;
+    }
+    return reg.protocolDecode;
+}
+
 QThreadPool *smbEnumPool()
 {
     PoolRegistry &reg = registry();
@@ -125,7 +143,7 @@ QThreadPool *smbEnumPool()
 
 void waitForAll(int timeoutMs)
 {
-    QThreadPool *pools[3]{};
+    QThreadPool *pools[4]{};
     QThreadPool *smb = nullptr;
     {
         PoolRegistry &reg = registry();
@@ -133,6 +151,7 @@ void waitForAll(int timeoutMs)
         pools[0] = reg.compute;
         pools[1] = reg.replayIo;
         pools[2] = reg.backgroundIo;
+        pools[3] = reg.protocolDecode;
         smb = reg.smbEnum;
     }
     for (QThreadPool *p : pools) {

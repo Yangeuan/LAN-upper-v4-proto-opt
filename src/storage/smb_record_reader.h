@@ -348,6 +348,19 @@ QString streamSmbRawSegments(
     const std::atomic_bool *cancel,
     const std::function<bool(quint64 firstPoint, const QVector<QVector<qint16>> &channels,
                              int segIdx, int segCount)> &onSegment);
+
+// 读取单段 .ovw 侧车（优先内存缓存 -> 同目录 .ovw -> 本机 ovw_cache），仅读取 wantedMask 通道行
+bool readSegmentOverviewChannels(
+    const SmbReplayRecording &record,
+    const SmbReplaySegment &seg,
+    quint32 wantedMask,
+    quint32 &outBucketPoints,
+    quint32 &outBucketCount,
+    QVector<QVector<qint16>> &outMinMaxPairs);
+
+// 交互式回放 I/O 活跃提示（供后台全记录解码在 SMB 网络下短暂退让）
+void notifyInteractiveReplayIoActivity();
+qint64 msSinceLastInteractiveReplayIo();
 SmbDownloadResult downloadSmbRecords(
     const QVector<SmbRecordInfo> &records,
     const QString &destinationRoot,

@@ -1,6 +1,7 @@
 #include "spi_decoder.h"
 
 #include "scope_simd.h"
+#include "smb_protocol_engine.h"
 #include "voltageconverter.h"
 
 #include <QDateTime>
@@ -304,12 +305,129 @@ QString SpiDecodedWord::statusText() const
 
 int SpiDecodeResult::totalErrorWords() const
 {
+    if (store)
+        return int(qMin<quint64>(store->errorWordCount(), quint64(std::numeric_limits<int>::max())));
     int count = 0;
     for (const auto &w : words) {
         if (w.hasError())
             ++count;
     }
     return count;
+}
+
+SpiDecodedWord SpiDecodeResult::wordAt(quint64 idx) const
+{
+    SpiDecodedWord out;
+    if (store) {
+        CompactSpiWord cw{};
+        if (store->readWord(idx, cw)) {
+            out.transactionId = int(cw.transactionId);
+            out.startSample = cw.startSample;
+            out.endSample = cw.endSample();
+            out.startTimeMs = store->sampleToMs(cw.startSample);
+            out.endTimeMs = store->sampleToMs(cw.endSample());
+            out.hasMosi = cw.hasMosi();
+            out.mosiValue = cw.mosiValue;
+            out.hasMiso = cw.hasMiso();
+            out.misoValue = cw.misoValue;
+            out.bitCount = int(cw.bitCount);
+            out.incompleteWord = cw.incompleteWord();
+            out.clkGlitchWarning = cw.clkGlitchWarning();
+        }
+        return out;
+    }
+    if (idx < quint64(words.size()))
+        return words.at(int(idx));
+    return out;
+}
+
+SpiDecodedTransaction SpiDecodeResult::transactionHeaderAt(quint64 idx) const
+{
+    SpiDecodedTransaction out;
+    if (store) {
+        CompactSpiTransaction ctx{};
+        if (store->readTransaction(idx, ctx)) {
+            out.transactionId = int(idx);
+            out.startSample = ctx.startSample;
+            out.endSample = ctx.endSample;
+            out.startTimeMs = store->sampleToMs(ctx.startSample);
+            out.endTimeMs = store->sampleToMs(ctx.endSample);
+            out.firstWordIdx = int(qMin<quint64>(ctx.firstWordIdx, quint64(std::numeric_limits<int>::max())));
+            out.wordCount = int(ctx.wordCount);
+            out.errorCount = int(ctx.errorCount);
+            out.statusText = (ctx.errorCount == 0)
+                ? QStringLiteral("正常")
+                : QStringLiteral("%1 处错误").arg(ctx.errorCount);
+        }
+        return out;
+    }
+    if (idx < quint64(transactions.size()))
+        return transactions.at(int(idx));
+    return out;
+}
+
+QString SpiDecodeResult::formatTxData(quint64 idx, bool isMosi, SerialDisplayRadix radix,
+                                      int wordBits, int maxWords) const
+{
+    if (store) {
+        if (radix == SerialDisplayRadix::Hex)
+            return store->formatTxHex(idx, isMosi, maxWords);
+        CompactSpiTransaction ctx{};
+        if (!store->readTransaction(idx, ctx) || ctx.wordCount == 0)
+            return QString();
+        const quint64 limit = (maxWords > 0) ? std::min<quint64>(ctx.wordCount, quint64(maxWords))
+                                             : quint64(ctx.wordCount);
+        std::vector<CompactSpiWord> buf(static_cast<size_t>(limit));
+        const quint64 got = store->readWords(ctx.firstWordIdx, limit, buf.data());
+        QStringList parts;
+        parts.reserve(int(got));
+        for (quint64 i = 0; i < got; ++i) {
+            const auto &w = buf[size_t(i)];
+            const int bits = (w.bitCount > 0) ? int(w.bitCount) : wordBits;
+            parts.append(SpiDecoder::formatValue(isMosi ? w.mosiValue : w.misoValue, radix, bits));
+        }
+        QString joined = parts.join(QLatin1Char(' '));
+        if (ctx.wordCount > got)
+            joined += QStringLiteral(" ...(+%1)").arg(ctx.wordCount - got);
+        return joined;
+    }
+    if (idx >= quint64(transactions.size()))
+        return {};
+    const auto &tx = transactions.at(int(idx));
+    if (radix == SerialDisplayRadix::Hex)
+        return isMosi ? tx.mosiHexText : tx.misoHexText;
+    const int first = qMax(0, tx.firstWordIdx);
+    const int limit = (maxWords > 0) ? qMin(tx.wordCount, maxWords) : tx.wordCount;
+    const int end = qMin(words.size(), first + limit);
+    QStringList parts;
+    parts.reserve(qMax(0, end - first));
+    for (int i = first; i < end; ++i) {
+        const auto &w = words.at(i);
+        parts.append(isMosi ? w.formatMosi(radix, wordBits) : w.formatMiso(radix, wordBits));
+    }
+    QString joined = parts.join(QLatin1Char(' '));
+    if (tx.wordCount > limit)
+        joined += QStringLiteral(" ...");
+    return joined;
+}
+
+QString SpiDecodeResult::formatTxAscii(quint64 idx, bool hasMosi, bool hasMiso,
+                                       int /*wordBits*/, int maxWords) const
+{
+    if (store) {
+        if (hasMosi && hasMiso)
+            return QStringLiteral("%1 | %2").arg(store->formatTxAscii(idx, true, maxWords),
+                                                 store->formatTxAscii(idx, false, maxWords));
+        if (hasMosi) return store->formatTxAscii(idx, true, maxWords);
+        if (hasMiso) return store->formatTxAscii(idx, false, maxWords);
+        return {};
+    }
+    if (idx >= quint64(transactions.size())) return {};
+    const auto &tx = transactions.at(int(idx));
+    if (hasMosi && hasMiso) return QStringLiteral("%1 | %2").arg(tx.mosiAsciiText, tx.misoAsciiText);
+    if (hasMosi) return tx.mosiAsciiText;
+    if (hasMiso) return tx.misoAsciiText;
+    return {};
 }
 
 void SpiBusStreamDecoder::MatchedChannelFilter::init(double threshV, double hystV, int defaultIdle)
@@ -441,6 +559,78 @@ void SpiBusStreamDecoder::begin(const SpiDecoderConfig &cfg, double sampleRate, 
 
     m_words.clear();
     m_transactions.clear();
+    m_compactMode = false;
+    m_compactWordSink = nullptr;
+    m_compactTxSink = nullptr;
+    m_compactWordBatch.clear();
+    m_compactTxBatch.clear();
+    m_activeCompactTx = {};
+    m_hasActiveCompactLastWord = false;
+    m_activeCompactLastWord = {};
+    m_emittedWords = 0;
+    m_emittedTxs = 0;
+    m_globalWordCursor = 0;
+}
+
+void SpiBusStreamDecoder::setCompactSinks(CompactWordSink wordSink, CompactTxSink txSink,
+                                          quint64 initialGlobalWordIdx, quint32 initialTxId)
+{
+    m_compactMode = (wordSink != nullptr || txSink != nullptr);
+    m_compactWordSink = std::move(wordSink);
+    m_compactTxSink = std::move(txSink);
+    m_compactWordBatch.clear();
+    m_compactTxBatch.clear();
+    if (m_compactMode) {
+        m_compactWordBatch.reserve(4096);
+        m_compactTxBatch.reserve(1024);
+    }
+    m_globalWordCursor = initialGlobalWordIdx;
+    m_nextTransactionId = int(initialTxId);
+    m_hasActiveCompactLastWord = false;
+    m_emittedWords = 0;
+    m_emittedTxs = 0;
+}
+
+void SpiBusStreamDecoder::flushCompactBatches()
+{
+    if (!m_compactMode) return;
+    if (m_compactWordSink && !m_compactWordBatch.empty()) {
+        m_compactWordSink(m_compactWordBatch.data(), m_compactWordBatch.size());
+        m_compactWordBatch.clear();
+    }
+    if (m_compactTxSink && !m_compactTxBatch.empty()) {
+        m_compactTxSink(m_compactTxBatch.data(), m_compactTxBatch.size());
+        m_compactTxBatch.clear();
+    }
+}
+
+void SpiBusStreamDecoder::skipStrictIdleGap(quint64 nextGlobalSample, int steadySclkLogic, int steadyCsLogic)
+{
+    if (m_inTransaction)
+        closeActiveTransaction((!m_cfg.hasCs() && m_hasSampleEdgeInTx)
+                                   ? (m_lastSampleEdgeIdx + 1ULL)
+                                   : (m_lastProcessedSample + 1ULL));
+    if (nextGlobalSample < 2ULL) return;
+    const quint64 s0 = nextGlobalSample - 2ULL;
+    const quint64 s1 = nextGlobalSample - 1ULL;
+    auto resetFilter = [s0, s1](MatchedChannelFilter &f, int logic) {
+        f.initialized = true;
+        f.schmittState = logic;
+        f.hist[0] = logic;
+        f.hist[1] = logic;
+        f.histSample[0] = s0;
+        f.histSample[1] = s1;
+        f.histCount = 2;
+        f.glitchDetected = false;
+    };
+    resetFilter(m_sclkFilter, steadySclkLogic);
+    resetFilter(m_mosiFilter, 0);
+    resetFilter(m_misoFilter, 0);
+    resetFilter(m_csFilter, steadyCsLogic);
+    m_hasPrevSample = true;
+    m_prevSclk = steadySclkLogic;
+    m_prevCs = steadyCsLogic;
+    m_lastProcessedSample = s0;
 }
 
 void SpiBusStreamDecoder::feed(const double *sclk,
@@ -448,7 +638,8 @@ void SpiBusStreamDecoder::feed(const double *sclk,
                                const double *miso,
                                const double *cs,
                                int count,
-                               quint64 firstGlobalSample)
+                               quint64 firstGlobalSample,
+                               const std::atomic_bool *cancel)
 {
     if (!sclk || count <= 0)
         return;
@@ -459,6 +650,8 @@ void SpiBusStreamDecoder::feed(const double *sclk,
     const bool useCs = m_cfg.hasCs() && (cs != nullptr);
 
     for (int i = 0; i < count; ++i) {
+        if ((i & 0xFFFF) == 0 && cancel && cancel->load(std::memory_order_relaxed))
+            return;
         const quint64 idx = firstGlobalSample + quint64(i);
         int sclkLogic = 0;
         quint64 outIdx = 0;
@@ -495,7 +688,8 @@ void SpiBusStreamDecoder::feedRawI16(const qint16 *rawSclk, const RawChannelSpec
                                      const qint16 *rawMosi, const RawChannelSpec &mosiSpec,
                                      const qint16 *rawMiso, const RawChannelSpec &misoSpec,
                                      const qint16 *rawCs, const RawChannelSpec &csSpec,
-                                     int count, quint64 firstGlobalSample)
+                                     int count, quint64 firstGlobalSample,
+                                     const std::atomic_bool *cancel)
 {
     if (!rawSclk || count <= 0)
         return;
@@ -545,67 +739,7 @@ void SpiBusStreamDecoder::feedRawI16(const qint16 *rawSclk, const RawChannelSpec
         return;
     }
 
-    // 保存块起点滤波器快照，供罕见全死区回溯时 100% 精确重放
-    const MatchedChannelFilter chunkStartSclk = m_sclkFilter;
-    const MatchedChannelFilter chunkStartMosi = m_mosiFilter;
-    const MatchedChannelFilter chunkStartMiso = m_misoFilter;
-
-    // 同步推进单个 MatchedChannelFilter 至指定索引 targetIncl（向后查找最近稳定双点，通常 2 步即止）
-    auto resyncFilterTo = [&](const qint16 *raw, const Int16SchmittThresh &thr,
-                              const MatchedChannelFilter &chunkStart, int targetIncl,
-                              MatchedChannelFilter &dst, int *outPrevLogic = nullptr) {
-        int anchor = -1;
-        int anchorVal = 0;
-        for (int k = targetIncl - 1; k >= 1; --k) {
-            const int c1 = thr.classify(raw[k]);
-            if (c1 >= 0 && thr.classify(raw[k - 1]) == c1) {
-                anchor = k;
-                anchorVal = c1;
-                break;
-            }
-        }
-        int lastOut = 0;
-        if (anchor >= 1) {
-            dst.initialized = true;
-            dst.schmittState = anchorVal;
-            dst.hist[0] = anchorVal;
-            dst.hist[1] = anchorVal;
-            dst.histSample[0] = firstGlobalSample + quint64(anchor - 1);
-            dst.histSample[1] = firstGlobalSample + quint64(anchor);
-            dst.histCount = 2;
-            lastOut = anchorVal;
-            for (int k = anchor + 1; k <= targetIncl; ++k) {
-                quint64 dummyIdx = 0;
-                bool dummyGlitch = false;
-                dst.push(thr.toVoltage(raw[k]), firstGlobalSample + quint64(k), lastOut, dummyIdx, dummyGlitch);
-            }
-        } else {
-            dst = chunkStart;
-            for (int k = 0; k <= targetIncl; ++k) {
-                quint64 dummyIdx = 0;
-                bool dummyGlitch = false;
-                dst.push(thr.toVoltage(raw[k]), firstGlobalSample + quint64(k), lastOut, dummyIdx, dummyGlitch);
-            }
-        }
-        if (outPrevLogic) *outPrevLogic = lastOut;
-    };
-
-    // 仅在采样沿懒求值 MOSI/MISO 在局部索引 t 处的精确 3 点去毛刺逻辑值（t >= 2 且 t + 1 < count）
-    auto evalMatchedAt = [&](const qint16 *raw, const Int16SchmittThresh &thr,
-                             const MatchedChannelFilter &chunkStart, int t) -> int {
-        const int cm2 = thr.classify(raw[t - 2]);
-        const int cm1 = thr.classify(raw[t - 1]);
-        const int c0  = thr.classify(raw[t]);
-        const int cp1 = thr.classify(raw[t + 1]);
-        if (cm2 >= 0 && cm1 >= 0 && c0 >= 0 && cp1 >= 0 && cm2 == cm1)
-            return (cm1 == cp1) ? cm1 : c0;
-        MatchedChannelFilter tmp;
-        int outLogic = 0;
-        resyncFilterTo(raw, thr, chunkStart, t + 1, tmp, &outLogic);
-        return outLogic;
-    };
-
-    // 单步整数推入 SCLK/CS 匹配滤波器（零浮点运算，与 MatchedChannelFilter::push 100% 比特等价）
+    // 单步整数推入匹配滤波器（零浮点，与 MatchedChannelFilter::push 100% 比特等价）
     auto pushFilterI16 = [](MatchedChannelFilter &f, const Int16SchmittThresh &thr,
                             qint16 s, quint64 globalIdx,
                             int &outLogic, quint64 &outSampleIdx, bool &outGlitch) {
@@ -629,14 +763,143 @@ void SpiBusStreamDecoder::feedRawI16(const qint16 *rawSclk, const RawChannelSpec
     // 头部 4 点走完整推入，确保 histCount == 2 且 m_hasPrevSample == true
     for (int i = 0; i < 4; ++i) pushRawFull(i);
 
+    // 严格 O(N) 单调前进懒同步状态（根除浮空/死区引脚 O(N^2) 灾难！）
+    struct MonotoneLazySync {
+        MatchedChannelFilter filter;
+        int syncedPos = 3; // 已精确推进到的局部下标（含）
+
+        int advanceTo(const qint16 *raw, const Int16SchmittThresh &thr,
+                      quint64 firstGlobal, int targetIncl,
+                      const decltype(pushFilterI16) &pushFn)
+        {
+            if (targetIncl <= syncedPos)
+                return filter.hist[0];
+            // 仅向回搜索至 syncedPos + 1（绝不越过已推进位置，保证全局 O(N)）
+            int anchor = -1;
+            int anchorVal = 0;
+            const int minSearch = qMax(1, syncedPos + 1);
+            for (int k = targetIncl - 1; k >= minSearch; --k) {
+                const int c1 = thr.classify(raw[k]);
+                if (c1 >= 0 && thr.classify(raw[k - 1]) == c1) {
+                    anchor = k;
+                    anchorVal = c1;
+                    break;
+                }
+            }
+            int lastOut = filter.hist[0];
+            int kStart = syncedPos + 1;
+            if (anchor >= minSearch) {
+                filter.initialized = true;
+                filter.schmittState = anchorVal;
+                filter.hist[0] = anchorVal;
+                filter.hist[1] = anchorVal;
+                filter.histSample[0] = firstGlobal + quint64(anchor - 1);
+                filter.histSample[1] = firstGlobal + quint64(anchor);
+                filter.histCount = 2;
+                lastOut = anchorVal;
+                kStart = anchor + 1;
+            }
+            for (int k = kStart; k <= targetIncl; ++k) {
+                quint64 dummyIdx = 0;
+                bool dummyGlitch = false;
+                pushFn(filter, thr, raw[k], firstGlobal + quint64(k), lastOut, dummyIdx, dummyGlitch);
+            }
+            syncedPos = targetIncl;
+            return lastOut;
+        }
+    };
+
+    MonotoneLazySync mosiLazy{m_mosiFilter, 3};
+    MonotoneLazySync misoLazy{m_misoFilter, 3};
+
+    // SCLK 跳扫后向前回溯同步（仅向回扫描到 prevSynced + 1，严格 O(N)）
+    auto resyncSclkForward = [&](int fromSynced, int targetIncl, int &outPrevLogic) {
+        int anchor = -1;
+        int anchorVal = 0;
+        const int minSearch = qMax(1, fromSynced + 1);
+        for (int k = targetIncl - 1; k >= minSearch; --k) {
+            const int c1 = sclkThr.classify(rawSclk[k]);
+            if (c1 >= 0 && sclkThr.classify(rawSclk[k - 1]) == c1) {
+                anchor = k;
+                anchorVal = c1;
+                break;
+            }
+        }
+        int lastOut = m_prevSclk;
+        int kStart = fromSynced + 1;
+        if (anchor >= minSearch) {
+            m_sclkFilter.initialized = true;
+            m_sclkFilter.schmittState = anchorVal;
+            m_sclkFilter.hist[0] = anchorVal;
+            m_sclkFilter.hist[1] = anchorVal;
+            m_sclkFilter.histSample[0] = firstGlobalSample + quint64(anchor - 1);
+            m_sclkFilter.histSample[1] = firstGlobalSample + quint64(anchor);
+            m_sclkFilter.histCount = 2;
+            lastOut = anchorVal;
+            kStart = anchor + 1;
+        }
+        for (int k = kStart; k <= targetIncl; ++k) {
+            quint64 dummyIdx = 0;
+            bool dummyGlitch = false;
+            pushFilterI16(m_sclkFilter, sclkThr, rawSclk[k], firstGlobalSample + quint64(k),
+                          lastOut, dummyIdx, dummyGlitch);
+        }
+        outPrevLogic = lastOut;
+    };
+
+    auto evalMatchedAt = [&](const qint16 *raw, const Int16SchmittThresh &thr,
+                             MonotoneLazySync &lazy, int t) -> int {
+        const int cm2 = thr.classify(raw[t - 2]);
+        const int cm1 = thr.classify(raw[t - 1]);
+        const int c0  = thr.classify(raw[t]);
+        const int cp1 = thr.classify(raw[t + 1]);
+        if (cm2 >= 0 && cm1 >= 0 && c0 >= 0 && cp1 >= 0 && cm2 == cm1)
+            return (cm1 == cp1) ? cm1 : c0;
+        return lazy.advanceTo(raw, thr, firstGlobalSample, t + 1, pushFilterI16);
+    };
+
+    // 双通道联合 AVX2/SSE2 跳扫（CS 激活期内同时跳过 SCLK/CS 双恒定区间！）
+    auto skipWhileBothStrict = [&](int start, int limit, int wantSclk, int wantCs) -> int {
+        if (sclkThr.grounded || csThr.grounded) {
+            if (sclkThr.grounded && sclkThr.groundedClass != wantSclk) return start;
+            if (csThr.grounded && csThr.groundedClass != wantCs) return start;
+            if (sclkThr.grounded && csThr.grounded) return limit;
+            if (sclkThr.grounded) return csThr.skipWhileStrict(rawCs, limit, start, wantCs);
+            return sclkThr.skipWhileStrict(rawSclk, limit, start, wantSclk);
+        }
+        const bool sWantGe = (wantSclk == 1) ? !sclkThr.negScale : sclkThr.negScale;
+        const int  sThrInt = (wantSclk == 1) ? sclkThr.hiCode : sclkThr.loCode;
+        const bool cWantGe = (wantCs == 1)   ? !csThr.negScale : csThr.negScale;
+        const int  cThrInt = (wantCs == 1)   ? csThr.hiCode : csThr.loCode;
+        if ((sWantGe && sThrInt > 32767) || (!sWantGe && sThrInt < -32768) ||
+            (cWantGe && cThrInt > 32767) || (!cWantGe && cThrInt < -32768))
+            return start;
+        const bool sAlwaysOk = (sWantGe && sThrInt <= -32768) || (!sWantGe && sThrInt >= 32767);
+        const bool cAlwaysOk = (cWantGe && cThrInt <= -32768) || (!cWantGe && cThrInt >= 32767);
+        if (sAlwaysOk && cAlwaysOk) return limit;
+        if (sAlwaysOk) return csThr.skipWhileStrict(rawCs, limit, start, wantCs);
+        if (cAlwaysOk) return sclkThr.skipWhileStrict(rawSclk, limit, start, wantSclk);
+        return ScopeSimd::findFirstSpiChangeI16(
+            rawSclk, rawCs, start, limit,
+            sWantGe, qint16(sThrInt),
+            cWantGe, qint16(cThrInt));
+    };
+
     const int csIdle = defaultCs;
     const int activeLevel = m_cfg.csActiveLow ? 0 : 1;
     const bool sampleOnRising = (m_cfg.cpol == m_cfg.cpha);
     const int interiorEnd = count - 2;
 
     int i = 4;
+    int cancelCheckAt = 65536;
     while (i < interiorEnd) {
-        // 1) CS 空闲期 AVX2 跳扫（16 样点/周期，直接掠过百万空闲样点！）
+        if (i >= cancelCheckAt) {
+            if (cancel && cancel->load(std::memory_order_relaxed))
+                return;
+            cancelCheckAt = i + 65536;
+        }
+
+        // 1) CS 空闲期 32-wide AVX2 / 8-wide SSE2 跳扫
         if (useCs && !m_inTransaction &&
             m_csFilter.hist[0] == csIdle && m_csFilter.hist[1] == csIdle && m_csFilter.schmittState == csIdle) {
             const int nextIdx = csThr.skipWhileStrict(rawCs, interiorEnd, i, csIdle);
@@ -649,14 +912,38 @@ void SpiBusStreamDecoder::feedRawI16(const qint16 *rawSclk, const RawChannelSpec
                 m_csFilter.histSample[1] = firstGlobalSample + quint64(syncAt);
                 m_prevCs = csIdle;
                 m_lastProcessedSample = firstGlobalSample + quint64(syncAt - 1);
-                resyncFilterTo(rawSclk, sclkThr, chunkStartSclk, syncAt, m_sclkFilter, &m_prevSclk);
+                resyncSclkForward(i - 1, syncAt, m_prevSclk);
+                i = nextIdx;
+                if (i >= interiorEnd) break;
+            }
+        } else if (useCs && m_inTransaction &&
+                   m_csFilter.hist[0] == activeLevel && m_csFilter.hist[1] == activeLevel && m_csFilter.schmittState == activeLevel &&
+                   m_sclkFilter.hist[0] == m_sclkFilter.hist[1] && m_sclkFilter.hist[1] == m_sclkFilter.schmittState) {
+            // 2) CS 激活期内双通道联合 AVX2/SSE2 跳扫（同时掠过 SCLK 与 CS 均未跳变的样点！）
+            const int curSclk = m_sclkFilter.schmittState;
+            const int nextIdx = skipWhileBothStrict(i, interiorEnd, curSclk, activeLevel);
+            if (nextIdx > i + 2) {
+                const int syncAt = nextIdx - 1;
+                m_csFilter.schmittState = activeLevel;
+                m_csFilter.hist[0] = activeLevel;
+                m_csFilter.hist[1] = activeLevel;
+                m_csFilter.histSample[0] = firstGlobalSample + quint64(syncAt - 1);
+                m_csFilter.histSample[1] = firstGlobalSample + quint64(syncAt);
+                m_prevCs = activeLevel;
+                m_sclkFilter.schmittState = curSclk;
+                m_sclkFilter.hist[0] = curSclk;
+                m_sclkFilter.hist[1] = curSclk;
+                m_sclkFilter.histSample[0] = firstGlobalSample + quint64(syncAt - 1);
+                m_sclkFilter.histSample[1] = firstGlobalSample + quint64(syncAt);
+                m_prevSclk = curSclk;
+                m_lastProcessedSample = firstGlobalSample + quint64(syncAt - 1);
                 i = nextIdx;
                 if (i >= interiorEnd) break;
             }
         } else if (!useCs &&
                    m_sclkFilter.hist[0] == m_sclkFilter.hist[1] &&
                    m_sclkFilter.hist[1] == m_sclkFilter.schmittState) {
-            // 2) 无 CS 模式下的恒定 SCLK 空闲区 AVX2 跳扫
+            // 3) 无 CS 模式下的恒定 SCLK 空闲区 32-wide AVX2/SSE2 跳扫
             const int curSclk = m_sclkFilter.schmittState;
             const int nextIdx = sclkThr.skipWhileStrict(rawSclk, interiorEnd, i, curSclk);
             if (nextIdx > i + 2) {
@@ -673,7 +960,7 @@ void SpiBusStreamDecoder::feedRawI16(const qint16 *rawSclk, const RawChannelSpec
             }
         }
 
-        // 3) 仅推进 SCLK 与 CS（完全不访问 MOSI/MISO 内存）
+        // 4) 仅推进 SCLK 与 CS（完全不访问 MOSI/MISO 内存）
         const quint64 gIdx = firstGlobalSample + quint64(i);
         int sclkLogic = 0;
         quint64 outIdx = 0;
@@ -687,7 +974,6 @@ void SpiBusStreamDecoder::feedRawI16(const qint16 *rawSclk, const RawChannelSpec
             pushFilterI16(m_csFilter, csThr, rawCs[i], gIdx, csLogic, dummyIdx, dummyGlitch);
         }
 
-        // 检查是否需要进入完整状态机（CS 边沿或 SCLK 边沿；无边沿时仅更新状态）
         const bool sclkChanged = (sclkLogic != m_prevSclk);
         const bool csChanged = useCs && (csLogic != m_prevCs);
         if (!sclkChanged && !csChanged) {
@@ -703,17 +989,23 @@ void SpiBusStreamDecoder::feedRawI16(const qint16 *rawSclk, const RawChannelSpec
         int mosiLogic = 0;
         int misoLogic = 0;
         if (isSampleEdge && willBeInTx) {
-            const int t = i - 1; // outIdx 对应的局部下标
-            if (useMosi) mosiLogic = evalMatchedAt(rawMosi, mosiThr, chunkStartMosi, t);
-            if (useMiso) misoLogic = evalMatchedAt(rawMiso, misoThr, chunkStartMiso, t);
+            const int t = i - 1;
+            if (useMosi) mosiLogic = evalMatchedAt(rawMosi, mosiThr, mosiLazy, t);
+            if (useMiso) misoLogic = evalMatchedAt(rawMiso, misoThr, misoLazy, t);
         }
         processAlignedSample(outIdx, sclkLogic, mosiLogic, misoLogic, csLogic, sclkGlitch);
         ++i;
     }
 
-    // 块尾重新对齐 MOSI/MISO 滤波器并完整推入最后 2 点，确保跨块与 finish() 100% 比特精确
-    if (useMosi) resyncFilterTo(rawMosi, mosiThr, chunkStartMosi, interiorEnd - 1, m_mosiFilter);
-    if (useMiso) resyncFilterTo(rawMiso, misoThr, chunkStartMiso, interiorEnd - 1, m_misoFilter);
+    // 块尾重新对齐 MOSI/MISO 滤波器并完整推入最后 2 点（严格 O(N)），确保跨块与 finish() 100% 比特精确
+    if (useMosi) {
+        mosiLazy.advanceTo(rawMosi, mosiThr, firstGlobalSample, interiorEnd - 1, pushFilterI16);
+        m_mosiFilter = mosiLazy.filter;
+    }
+    if (useMiso) {
+        misoLazy.advanceTo(rawMiso, misoThr, firstGlobalSample, interiorEnd - 1, pushFilterI16);
+        m_misoFilter = misoLazy.filter;
+    }
     for (int k = interiorEnd; k < count; ++k) pushRawFull(k);
 }
 
@@ -740,6 +1032,7 @@ void SpiBusStreamDecoder::finish()
 
     if (m_inTransaction)
         closeActiveTransaction(m_lastProcessedSample + 1ULL);
+    flushCompactBatches();
 }
 
 double SpiBusStreamDecoder::sampleToMs(quint64 sampleIdx) const
@@ -752,18 +1045,30 @@ void SpiBusStreamDecoder::startNewTransaction(quint64 startSample)
     if (m_inTransaction)
         closeActiveTransaction(startSample);
 
-    SpiDecodedTransaction tx;
-    tx.transactionId = m_nextTransactionId++;
-    tx.startSample = startSample;
-    tx.endSample = startSample + 1ULL;
-    tx.startTimeMs = sampleToMs(tx.startSample);
-    tx.endTimeMs = sampleToMs(tx.endSample);
-    tx.firstWordIdx = m_words.size();
-    tx.wordCount = 0;
-    tx.errorCount = 0;
+    if (m_compactMode) {
+        m_activeCompactTx = {};
+        m_activeCompactTx.startSample = startSample;
+        m_activeCompactTx.endSample = startSample + 1ULL;
+        m_activeCompactTx.firstWordIdx = m_globalWordCursor;
+        m_activeCompactTx.wordCount = 0;
+        m_activeCompactTx.errorCount = 0;
+        m_hasActiveCompactLastWord = false;
+        ++m_nextTransactionId;
+        m_activeTxIndex = 0;
+    } else {
+        SpiDecodedTransaction tx;
+        tx.transactionId = m_nextTransactionId++;
+        tx.startSample = startSample;
+        tx.endSample = startSample + 1ULL;
+        tx.startTimeMs = sampleToMs(tx.startSample);
+        tx.endTimeMs = sampleToMs(tx.endSample);
+        tx.firstWordIdx = m_words.size();
+        tx.wordCount = 0;
+        tx.errorCount = 0;
 
-    m_activeTxIndex = m_transactions.size();
-    m_transactions.append(tx);
+        m_activeTxIndex = m_transactions.size();
+        m_transactions.append(tx);
+    }
     m_inTransaction = true;
     m_hasSampleEdgeInTx = false;
     m_bitAccCount = 0;
@@ -783,25 +1088,71 @@ void SpiBusStreamDecoder::flushIncompleteWord(quint64 endSample)
     if (m_bitAccCount >= wordBits)
         return;
 
-    SpiDecodedWord w;
-    w.transactionId = m_transactions.at(m_activeTxIndex).transactionId;
-    w.startSample = m_wordStartSample;
     quint64 wEnd = m_wordLastEdgeSample + 1ULL;
     if (m_bitAccCount > 1 && m_wordLastEdgeSample > m_wordStartSample) {
         const quint64 avgBit = (m_wordLastEdgeSample - m_wordStartSample) / quint64(m_bitAccCount - 1);
         wEnd = m_wordLastEdgeSample + qMax<quint64>(1ULL, avgBit / 2ULL);
     }
-    if (endSample > w.startSample && wEnd > endSample)
+    if (endSample > m_wordStartSample && wEnd > endSample)
         wEnd = endSample;
-    w.endSample = qMax(w.startSample + 1ULL, wEnd);
-    w.startTimeMs = sampleToMs(w.startSample);
-    w.endTimeMs = sampleToMs(w.endSample);
+    wEnd = qMax(m_wordStartSample + 1ULL, wEnd);
 
     const quint32 partialMask = (1u << m_bitAccCount) - 1u;
-    w.hasMosi = m_cfg.hasMosi();
-    w.mosiValue = w.hasMosi ? (m_mosiShift & partialMask) : 0u;
-    w.hasMiso = m_cfg.hasMiso();
-    w.misoValue = w.hasMiso ? (m_misoShift & partialMask) : 0u;
+    const bool hMosi = m_cfg.hasMosi();
+    const quint32 mosiVal = hMosi ? (m_mosiShift & partialMask) : 0u;
+    const bool hMiso = m_cfg.hasMiso();
+    const quint32 misoVal = hMiso ? (m_misoShift & partialMask) : 0u;
+
+    if (m_compactMode) {
+        if (m_hasActiveCompactLastWord) {
+            if (m_activeCompactLastWord.endSample() > m_wordStartSample) {
+                const quint64 clampedEnd = qMax(m_activeCompactLastWord.startSample + 1ULL, m_wordStartSample);
+                m_activeCompactLastWord.spanSamples = quint32(qMin<quint64>(
+                    clampedEnd - m_activeCompactLastWord.startSample, quint64(std::numeric_limits<quint32>::max())));
+            }
+            m_compactWordBatch.push_back(m_activeCompactLastWord);
+            if (m_compactWordBatch.size() >= 4096u) {
+                if (m_compactWordSink) m_compactWordSink(m_compactWordBatch.data(), m_compactWordBatch.size());
+                m_compactWordBatch.clear();
+            }
+        }
+        CompactSpiWord cw;
+        cw.startSample = m_wordStartSample;
+        cw.spanSamples = quint32(qMin<quint64>(wEnd - m_wordStartSample, quint64(std::numeric_limits<quint32>::max())));
+        cw.transactionId = quint32(m_nextTransactionId - 1);
+        cw.mosiValue = mosiVal;
+        cw.misoValue = misoVal;
+        cw.bitCount = quint8(m_bitAccCount);
+        cw.flags = quint8((hMosi ? CompactSpiWord::FlagHasMosi : 0u) |
+                          (hMiso ? CompactSpiWord::FlagHasMiso : 0u) |
+                          CompactSpiWord::FlagIncomplete |
+                          (m_wordGlitchFlag ? CompactSpiWord::FlagClkGlitch : 0u));
+        m_activeCompactLastWord = cw;
+        m_hasActiveCompactLastWord = true;
+        ++m_globalWordCursor;
+        ++m_emittedWords;
+        m_maxWordDurationMs = qMax(m_maxWordDurationMs, sampleToMs(wEnd) - sampleToMs(m_wordStartSample));
+        m_activeCompactTx.wordCount += 1u;
+        m_activeCompactTx.errorCount += 1u;
+        m_activeCompactTx.endSample = qMax(m_activeCompactTx.endSample, wEnd);
+
+        m_bitAccCount = 0;
+        m_mosiShift = 0;
+        m_misoShift = 0;
+        m_wordGlitchFlag = false;
+        return;
+    }
+
+    SpiDecodedWord w;
+    w.transactionId = m_transactions.at(m_activeTxIndex).transactionId;
+    w.startSample = m_wordStartSample;
+    w.endSample = wEnd;
+    w.startTimeMs = sampleToMs(w.startSample);
+    w.endTimeMs = sampleToMs(w.endSample);
+    w.hasMosi = hMosi;
+    w.mosiValue = mosiVal;
+    w.hasMiso = hMiso;
+    w.misoValue = misoVal;
     w.bitCount = m_bitAccCount;
     w.incompleteWord = true;
     w.clkGlitchWarning = m_wordGlitchFlag;
@@ -815,6 +1166,7 @@ void SpiBusStreamDecoder::flushIncompleteWord(quint64 endSample)
     }
 
     m_words.append(w);
+    ++m_emittedWords;
     m_maxWordDurationMs = qMax(m_maxWordDurationMs, w.endTimeMs - w.startTimeMs);
 
     if (w.hasMosi) {
@@ -844,6 +1196,48 @@ void SpiBusStreamDecoder::closeActiveTransaction(quint64 endSample)
     if (m_bitAccCount > 0)
         flushIncompleteWord(endSample);
 
+    if (m_compactMode) {
+        if (m_activeCompactTx.wordCount == 0) {
+            if (m_nextTransactionId > 0) --m_nextTransactionId;
+        } else {
+            if (m_hasActiveCompactLastWord) {
+                if (m_cfg.hasCs() && endSample > m_activeCompactLastWord.startSample &&
+                    m_activeCompactLastWord.endSample() > endSample) {
+                    const quint64 clampedEnd = qMax(m_activeCompactLastWord.startSample + 1ULL, endSample);
+                    m_activeCompactLastWord.spanSamples = quint32(qMin<quint64>(
+                        clampedEnd - m_activeCompactLastWord.startSample, quint64(std::numeric_limits<quint32>::max())));
+                }
+                const quint64 lastWordEnd = m_activeCompactLastWord.endSample();
+                m_compactWordBatch.push_back(m_activeCompactLastWord);
+                m_hasActiveCompactLastWord = false;
+                if (m_compactWordBatch.size() >= 4096u) {
+                    if (m_compactWordSink) m_compactWordSink(m_compactWordBatch.data(), m_compactWordBatch.size());
+                    m_compactWordBatch.clear();
+                }
+                if (m_cfg.hasCs())
+                    m_activeCompactTx.endSample = qMax(endSample, lastWordEnd);
+                else
+                    m_activeCompactTx.endSample = qMax(m_activeCompactTx.startSample + 1ULL, lastWordEnd);
+            } else {
+                m_activeCompactTx.endSample = qMax(m_activeCompactTx.startSample + 1ULL, endSample);
+            }
+            m_compactTxBatch.push_back(m_activeCompactTx);
+            ++m_emittedTxs;
+            if (m_compactTxBatch.size() >= 1024u) {
+                if (m_compactTxSink) m_compactTxSink(m_compactTxBatch.data(), m_compactTxBatch.size());
+                m_compactTxBatch.clear();
+            }
+        }
+        m_inTransaction = false;
+        m_activeTxIndex = -1;
+        m_hasSampleEdgeInTx = false;
+        m_bitAccCount = 0;
+        m_mosiShift = 0;
+        m_misoShift = 0;
+        m_wordGlitchFlag = false;
+        return;
+    }
+
     SpiDecodedTransaction &tx = m_transactions[m_activeTxIndex];
     if (tx.wordCount == 0) {
         m_transactions.removeAt(m_activeTxIndex);
@@ -867,6 +1261,7 @@ void SpiBusStreamDecoder::closeActiveTransaction(quint64 endSample)
         tx.statusText = (tx.errorCount == 0)
             ? QStringLiteral("正常")
             : QStringLiteral("%1 处错误").arg(tx.errorCount);
+        ++m_emittedTxs;
     }
 
     m_inTransaction = false;
@@ -953,54 +1348,98 @@ void SpiBusStreamDecoder::processAlignedSample(
 
         const int wordBits = qBound(4, m_cfg.wordBits, 32);
         if (m_bitAccCount >= wordBits) {
-            SpiDecodedTransaction &tx = m_transactions[m_activeTxIndex];
-            SpiDecodedWord w;
-            w.transactionId = tx.transactionId;
-            w.startSample = m_wordStartSample;
             const quint64 avgBit = (wordBits > 1 && m_wordLastEdgeSample > m_wordStartSample)
                 ? (m_wordLastEdgeSample - m_wordStartSample) / quint64(wordBits - 1)
                 : 2ULL;
-            w.endSample = qMax(w.startSample + 1ULL, m_wordLastEdgeSample + qMax<quint64>(1ULL, avgBit / 2ULL));
-            w.startTimeMs = sampleToMs(w.startSample);
-            w.endTimeMs = sampleToMs(w.endSample);
-
+            const quint64 wEnd = qMax(m_wordStartSample + 1ULL, m_wordLastEdgeSample + qMax<quint64>(1ULL, avgBit / 2ULL));
             const quint32 fullMask = (wordBits == 32) ? 0xFFFFFFFFu : ((1u << wordBits) - 1u);
-            w.hasMosi = m_cfg.hasMosi();
-            w.mosiValue = w.hasMosi ? (m_mosiShift & fullMask) : 0u;
-            w.hasMiso = m_cfg.hasMiso();
-            w.misoValue = w.hasMiso ? (m_misoShift & fullMask) : 0u;
-            w.bitCount = wordBits;
-            w.incompleteWord = false;
-            w.clkGlitchWarning = m_wordGlitchFlag;
+            const bool hMosi = m_cfg.hasMosi();
+            const quint32 mosiVal = hMosi ? (m_mosiShift & fullMask) : 0u;
+            const bool hMiso = m_cfg.hasMiso();
+            const quint32 misoVal = hMiso ? (m_misoShift & fullMask) : 0u;
 
-            if (tx.wordCount > 0 && !m_words.isEmpty() &&
-                m_words.last().transactionId == tx.transactionId &&
-                m_words.last().endSample > w.startSample) {
-                m_words.last().endSample = qMax(m_words.last().startSample + 1ULL, w.startSample);
-                m_words.last().endTimeMs = sampleToMs(m_words.last().endSample);
+            if (m_compactMode) {
+                if (m_hasActiveCompactLastWord) {
+                    if (m_activeCompactLastWord.endSample() > m_wordStartSample) {
+                        const quint64 clampedEnd = qMax(m_activeCompactLastWord.startSample + 1ULL, m_wordStartSample);
+                        m_activeCompactLastWord.spanSamples = quint32(qMin<quint64>(
+                            clampedEnd - m_activeCompactLastWord.startSample, quint64(std::numeric_limits<quint32>::max())));
+                    }
+                    m_compactWordBatch.push_back(m_activeCompactLastWord);
+                    if (m_compactWordBatch.size() >= 4096u) {
+                        if (m_compactWordSink) m_compactWordSink(m_compactWordBatch.data(), m_compactWordBatch.size());
+                        m_compactWordBatch.clear();
+                    }
+                }
+                CompactSpiWord cw;
+                cw.startSample = m_wordStartSample;
+                cw.spanSamples = quint32(qMin<quint64>(wEnd - m_wordStartSample, quint64(std::numeric_limits<quint32>::max())));
+                cw.transactionId = quint32(m_nextTransactionId - 1);
+                cw.mosiValue = mosiVal;
+                cw.misoValue = misoVal;
+                cw.bitCount = quint8(wordBits);
+                cw.flags = quint8((hMosi ? CompactSpiWord::FlagHasMosi : 0u) |
+                                  (hMiso ? CompactSpiWord::FlagHasMiso : 0u) |
+                                  (m_wordGlitchFlag ? CompactSpiWord::FlagClkGlitch : 0u));
+                m_activeCompactLastWord = cw;
+                m_hasActiveCompactLastWord = true;
+                ++m_globalWordCursor;
+                ++m_emittedWords;
+                m_maxWordDurationMs = qMax(m_maxWordDurationMs, sampleToMs(wEnd) - sampleToMs(m_wordStartSample));
+                m_activeCompactTx.wordCount += 1u;
+                if (m_wordGlitchFlag) m_activeCompactTx.errorCount += 1u;
+                m_activeCompactTx.endSample = qMax(m_activeCompactTx.endSample, wEnd);
+
+                m_bitAccCount = 0;
+                m_mosiShift = 0;
+                m_misoShift = 0;
+                m_wordGlitchFlag = false;
+            } else {
+                SpiDecodedTransaction &tx = m_transactions[m_activeTxIndex];
+                SpiDecodedWord w;
+                w.transactionId = tx.transactionId;
+                w.startSample = m_wordStartSample;
+                w.endSample = wEnd;
+                w.startTimeMs = sampleToMs(w.startSample);
+                w.endTimeMs = sampleToMs(w.endSample);
+                w.hasMosi = hMosi;
+                w.mosiValue = mosiVal;
+                w.hasMiso = hMiso;
+                w.misoValue = misoVal;
+                w.bitCount = wordBits;
+                w.incompleteWord = false;
+                w.clkGlitchWarning = m_wordGlitchFlag;
+
+                if (tx.wordCount > 0 && !m_words.isEmpty() &&
+                    m_words.last().transactionId == tx.transactionId &&
+                    m_words.last().endSample > w.startSample) {
+                    m_words.last().endSample = qMax(m_words.last().startSample + 1ULL, w.startSample);
+                    m_words.last().endTimeMs = sampleToMs(m_words.last().endSample);
+                }
+
+                m_words.append(w);
+                ++m_emittedWords;
+                m_maxWordDurationMs = qMax(m_maxWordDurationMs, w.endTimeMs - w.startTimeMs);
+
+                if (w.hasMosi) {
+                    appendHexWord(tx.mosiHexText, w.mosiValue, wordBits);
+                    appendAsciiWord(tx.mosiAsciiText, w.mosiValue, wordBits);
+                }
+                if (w.hasMiso) {
+                    appendHexWord(tx.misoHexText, w.misoValue, wordBits);
+                    appendAsciiWord(tx.misoAsciiText, w.misoValue, wordBits);
+                }
+                tx.wordCount += 1;
+                if (w.hasError())
+                    tx.errorCount += 1;
+                tx.endSample = qMax(tx.endSample, w.endSample);
+                tx.endTimeMs = sampleToMs(tx.endSample);
+
+                m_bitAccCount = 0;
+                m_mosiShift = 0;
+                m_misoShift = 0;
+                m_wordGlitchFlag = false;
             }
-
-            m_words.append(w);
-            m_maxWordDurationMs = qMax(m_maxWordDurationMs, w.endTimeMs - w.startTimeMs);
-
-            if (w.hasMosi) {
-                appendHexWord(tx.mosiHexText, w.mosiValue, wordBits);
-                appendAsciiWord(tx.mosiAsciiText, w.mosiValue, wordBits);
-            }
-            if (w.hasMiso) {
-                appendHexWord(tx.misoHexText, w.misoValue, wordBits);
-                appendAsciiWord(tx.misoAsciiText, w.misoValue, wordBits);
-            }
-            tx.wordCount += 1;
-            if (w.hasError())
-                tx.errorCount += 1;
-            tx.endSample = qMax(tx.endSample, w.endSample);
-            tx.endTimeMs = sampleToMs(tx.endSample);
-
-            m_bitAccCount = 0;
-            m_mosiShift = 0;
-            m_misoShift = 0;
-            m_wordGlitchFlag = false;
         }
     }
 
@@ -1008,19 +1447,20 @@ void SpiBusStreamDecoder::processAlignedSample(
     m_prevCs = cs;
 }
 
-void SpiBusStreamDecoder::fillResultMeta(SpiDecodeResult &out) const
+void SpiBusStreamDecoder::computeSignalMeta(double sampleRate, const QVector<double> &halfPeriods,
+                                            double maxWordDurMs, SpiDecodeResult &out)
 {
     out.valid = true;
-    out.sampleRate = m_sampleRate;
-    out.maxWordDurationMs = m_maxWordDurationMs;
+    out.sampleRate = sampleRate;
+    out.maxWordDurationMs = maxWordDurMs;
     out.measuredSclkHz = 0.0;
     out.samplesPerSclk = 0.0;
     out.summaryNote.clear();
 
-    if (m_halfPeriodSamples.isEmpty())
+    if (halfPeriods.isEmpty())
         return;
 
-    QVector<double> work = m_halfPeriodSamples;
+    QVector<double> work = halfPeriods;
     const int q25Idx = work.size() / 4;
     std::nth_element(work.begin(), work.begin() + q25Idx, work.end());
     const double refHalf = work.at(q25Idx);
@@ -1057,12 +1497,17 @@ void SpiBusStreamDecoder::fillResultMeta(SpiDecodeResult &out) const
     const double periodSamples = 2.0 * estHalf;
     if (periodSamples > 0.0) {
         out.samplesPerSclk = periodSamples;
-        out.measuredSclkHz = m_sampleRate / periodSamples;
+        out.measuredSclkHz = sampleRate / periodSamples;
         if (out.samplesPerSclk < 2.0)
             out.summaryNote = QStringLiteral("采样率不足 (<2点/SCLK)");
         else if (out.samplesPerSclk < 4.0)
             out.summaryNote = QStringLiteral("过采样偏低 (<4点/SCLK)");
     }
+}
+
+void SpiBusStreamDecoder::fillResultMeta(SpiDecodeResult &out) const
+{
+    computeSignalMeta(m_sampleRate, m_halfPeriodSamples, m_maxWordDurationMs, out);
 }
 
 namespace SpiDecoder
@@ -1292,94 +1737,27 @@ SpiDecodeResult decodeSmbRecording(const SmbReplayRecording &record,
                                    const std::atomic_bool *cancel,
                                    const std::function<void(int percent)> &onProgress)
 {
-    SpiDecodeResult res;
-    if (!cfg.enabled || record.info.sampleRate == 0 || !cfg.isChannelConfigValid() || record.segments.isEmpty())
-        return res;
-
-    const double rate = double(record.info.sampleRate);
-    res.valid = true;
-    res.sampleRate = rate;
-
-    const quint32 wantedMask = cfg.requiredChannelMask() & record.info.channelMask;
-    if (!(wantedMask & (1u << cfg.sclkCh))) {
-        res.summaryNote = QStringLiteral("记录中不包含所选 SCLK 解码通道");
-        return res;
+    std::function<void(const SerialDecoder::FullDecodeProgressInfo &)> wrapped;
+    if (onProgress) {
+        wrapped = [onProgress](const SerialDecoder::FullDecodeProgressInfo &info) {
+            onProgress(info.percent);
+        };
     }
+    return decodeSmbRecordingEx(record, cfg, scaling, triggerTimeMs, cancel, wrapped, nullptr, false);
+}
 
-    const bool doMosi = cfg.hasMosi() && (wantedMask & (1u << cfg.mosiCh));
-    const bool doMiso = cfg.hasMiso() && (wantedMask & (1u << cfg.misoCh));
-    const bool doCs   = cfg.hasCs()   && (wantedMask & (1u << cfg.csCh));
-    if (!doMosi && !doMiso) {
-        res.summaryNote = QStringLiteral("记录中不包含所选 MOSI/MISO 解码通道");
-        return res;
-    }
-
-    SpiDecoderConfig effCfg = cfg;
-    if (!doMosi) effCfg.mosiCh = -1;
-    if (!doMiso) effCfg.misoCh = -1;
-    if (!doCs)   effCfg.csCh = -1;
-
-    const double baseTimeMs = -triggerTimeMs;
-    SpiBusStreamDecoder dec;
-    dec.begin(effCfg, rate, baseTimeMs);
-
-    auto makeSpec = [&](int ch) -> SpiBusStreamDecoder::RawChannelSpec {
-        SpiBusStreamDecoder::RawChannelSpec sp;
-        if (ch >= 0 && ch < 32) {
-            const auto &sc = scaling[ch];
-            const double sign = sc.inverted ? -1.0 : 1.0;
-            sp.grounded = sc.grounded;
-            sp.scale = sc.scale * sign;
-            sp.offset = sc.offset * sign;
-        }
-        return sp;
-    };
-    const auto sSclk = makeSpec(cfg.sclkCh);
-    const auto sMosi = makeSpec(cfg.mosiCh);
-    const auto sMiso = makeSpec(cfg.misoCh);
-    const auto sCs   = makeSpec(cfg.csCh);
-
-    const QString err = streamSmbRawSegments(
-        record, wantedMask, cancel,
-        [&](quint64 firstPoint, const QVector<QVector<qint16>> &channels, int segIdx, int segCount) -> bool {
-            if (cfg.sclkCh < channels.size() && !channels.at(cfg.sclkCh).isEmpty()) {
-                const int n = channels.at(cfg.sclkCh).size();
-                const qint16 *mosiRaw = (doMosi && cfg.mosiCh < channels.size() && channels.at(cfg.mosiCh).size() == n)
-                    ? channels.at(cfg.mosiCh).constData() : nullptr;
-                const qint16 *misoRaw = (doMiso && cfg.misoCh < channels.size() && channels.at(cfg.misoCh).size() == n)
-                    ? channels.at(cfg.misoCh).constData() : nullptr;
-                const qint16 *csRaw = (doCs && cfg.csCh < channels.size() && channels.at(cfg.csCh).size() == n)
-                    ? channels.at(cfg.csCh).constData() : nullptr;
-                dec.feedRawI16(channels.at(cfg.sclkCh).constData(), sSclk,
-                               mosiRaw, sMosi, misoRaw, sMiso, csRaw, sCs, n, firstPoint);
-            }
-            if (onProgress && segCount > 0)
-                onProgress(qBound(1, ((segIdx + 1) * 100) / segCount, 100));
-            return true;
-        });
-
-    if (cancel && cancel->load(std::memory_order_relaxed)) {
-        res.valid = false;
-        res.summaryNote = QStringLiteral("已取消全记录解码");
-        return res;
-    }
-
-    dec.finish();
-    res.words = dec.takeWords();
-    res.transactions = dec.takeTransactions();
-    dec.fillResultMeta(res);
-
-    const QString qualityNote = res.summaryNote;
-    if (!err.isEmpty()) {
-        res.summaryNote = qualityNote.isEmpty()
-            ? QStringLiteral("部分分段读取提示：%1").arg(err)
-            : QStringLiteral("%1 · 部分分段读取提示：%2").arg(qualityNote, err);
-    } else {
-        res.summaryNote = qualityNote.isEmpty()
-            ? QStringLiteral("全记录共扫描 %1 段").arg(record.segments.size())
-            : QStringLiteral("全记录共扫描 %1 段 · %2").arg(record.segments.size()).arg(qualityNote);
-    }
-    return res;
+SpiDecodeResult decodeSmbRecordingEx(
+    const SmbReplayRecording &record,
+    const SpiDecoderConfig &cfg,
+    const std::array<ChannelScaling, 32> &scaling,
+    double triggerTimeMs,
+    const std::atomic_bool *cancel,
+    const std::function<void(const SerialDecoder::FullDecodeProgressInfo &info)> &onProgress,
+    const std::function<void(const std::shared_ptr<const SpiDecodeStore> &store)> &onStoreReady,
+    bool usePersistentCache)
+{
+    return SmbProtocolEngine::decodeSpiRecording(
+        record, cfg, scaling, triggerTimeMs, cancel, onProgress, onStoreReady, usePersistentCache);
 }
 
 void synthesizeTestWaveform(const SpiDecoderConfig &cfg,

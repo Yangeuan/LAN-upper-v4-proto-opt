@@ -7,6 +7,7 @@ TARGET = ScopeDemo
 TEMPLATE = app
 
 DEFINES += QT_DEPRECATED_WARNINGS
+win32: DEFINES += _WIN32_WINNT=0x0601 WINVER=0x0601
 
 win32: LIBS += -lnetapi32 -lws2_32
 win32: RC_FILE = app.rc
@@ -95,6 +96,8 @@ SOURCES += \
 
 # --- decode: 串口/SPI 解码核心、调度控制器、协议停靠窗与结果对照表 ---
 HEADERS += \
+    src/decode/protocol_decode_store.h \
+    src/decode/smb_protocol_engine.h \
     src/decode/serial_decoder.h \
     src/decode/spi_decoder.h \
     src/decode/protocol_decode_controller.h \
@@ -102,6 +105,8 @@ HEADERS += \
     src/decode/protocol_panel.h
 
 SOURCES += \
+    src/decode/protocol_decode_store.cpp \
+    src/decode/smb_protocol_engine.cpp \
     src/decode/serial_decoder.cpp \
     src/decode/spi_decoder.cpp \
     src/decode/protocol_decode_controller.cpp \

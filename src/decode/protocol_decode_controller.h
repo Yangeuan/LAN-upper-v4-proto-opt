@@ -59,6 +59,7 @@ public:
     void handleAutoBaud();
     void startFullRecordDecode();
     void cancelFullRecordDecode();
+    void onReplayRecordChanged(const QString &directory, quint64 recordId, quint32 round);
     void applyCurrentOverlayToWidget(WaveformWidget *w, bool isLive) const;
     void invalidateCache();
     void shutdown();
@@ -133,9 +134,10 @@ private:
 
     struct PinnedRecordCache {
         bool valid = false;
-        const SmbReplayRecording *recPtr = nullptr;
         QString directory;
+        quint64 recordId = 0;
         quint32 round = 0;
+        quint64 totalPoints = 0;
         double triggerMs = 0.0;
         DecodeParamKey paramKey;
         std::array<double, 4> chScaleFingerprints{};
@@ -215,14 +217,34 @@ private:
 
     struct SpiPinnedRecordCache {
         bool valid = false;
-        const SmbReplayRecording *recPtr = nullptr;
         QString directory;
+        quint64 recordId = 0;
         quint32 round = 0;
+        quint64 totalPoints = 0;
         double triggerMs = 0.0;
         SpiDecodeParamKey paramKey;
         std::array<double, 4> chScaleFingerprints{};
         SpiDecodeResult result;
         quint64 generationId = 0;
+    };
+
+    struct ActiveFullJob {
+        bool running = false;
+        ProtocolBusKind bus = ProtocolBusKind::Serial;
+        quint64 jobId = 0;
+        QString directory;
+        quint64 recordId = 0;
+        quint32 round = 0;
+        quint64 totalPoints = 0;
+        double triggerMs = 0.0;
+        std::shared_ptr<const SmbReplayRecording> record;
+        std::shared_ptr<std::atomic_bool> cancel;
+        SerialDecoderConfig serCfg;
+        SpiDecoderConfig spiCfg;
+        DecodeParamKey serParamKey;
+        SpiDecodeParamKey spiParamKey;
+        std::array<double, 4> chScaleFingerprints{};
+        quint64 streamingGenId = 0;
     };
 
     struct SpiUiPushSignature {
@@ -248,11 +270,9 @@ private:
     SpiDecoderConfig m_spiConfig;
     QTimer m_debounceTimer;
     QFutureWatcher<SerialDecodeResult> m_windowWatcher;
-    QFutureWatcher<SerialDecodeResult> m_fullWatcher;
-    std::shared_ptr<std::atomic_bool> m_fullCancel;
     QFutureWatcher<SpiDecodeResult> m_spiWindowWatcher;
-    QFutureWatcher<SpiDecodeResult> m_spiFullWatcher;
-    std::shared_ptr<std::atomic_bool> m_spiFullCancel;
+    ActiveFullJob m_activeFullJob;
+    quint64 m_fullJobId = 0;
     quint64 m_windowRev = 0;
     bool m_windowInFlight = false;
     bool m_windowPending = false;

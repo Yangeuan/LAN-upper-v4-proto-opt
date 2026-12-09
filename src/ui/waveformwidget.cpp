@@ -6658,7 +6658,7 @@ void WaveformWidget::setSerialDecodeOverlay(const SerialDecoderConfig &cfg, cons
         m_activeDecodeBus = ProtocolBusKind::Serial;
         m_spiHits.clear();
     }
-    if (m_selectedSerialFrame >= m_serialResult.frames.size())
+    if (m_selectedSerialFrame >= 0 && quint64(m_selectedSerialFrame) >= m_serialResult.frameCount())
         m_selectedSerialFrame = -1;
     if (wasDiff != serialDiffVisible() || (serialDiffVisible() && diffAppearanceChanged))
         invalidateTraceCache();
@@ -6681,7 +6681,7 @@ void WaveformWidget::setSpiDecodeOverlay(const SpiDecoderConfig &cfg, const SpiD
         m_activeDecodeBus = ProtocolBusKind::Spi;
         m_serialHits.clear();
     }
-    if (m_selectedSpiWord >= m_spiResult.words.size())
+    if (m_selectedSpiWord >= 0 && quint64(m_selectedSpiWord) >= m_spiResult.wordCount())
         m_selectedSpiWord = -1;
     if (wasDiff != serialDiffVisible())
         invalidateTraceCache();
@@ -6697,9 +6697,9 @@ void WaveformWidget::setSelectedSpiWord(int wordIndex)
 
 QString WaveformWidget::serialTooltipText(int frameIndex) const
 {
-    if (frameIndex < 0 || frameIndex >= m_serialResult.frames.size())
+    if (frameIndex < 0 || quint64(frameIndex) >= m_serialResult.frameCount())
         return {};
-    const auto &fr = m_serialResult.frames.at(frameIndex);
+    const SerialDecodedFrame fr = m_serialResult.frameAt(quint64(frameIndex));
     return QStringLiteral("[%1] %2  |  ASCII: %3  |  %4  |  %5 ~ %6 ms")
         .arg(fr.busLabel(m_serialCfg.protocol),
              fr.formatValue(m_serialCfg.radix, m_serialCfg.dataBits),
@@ -6711,9 +6711,9 @@ QString WaveformWidget::serialTooltipText(int frameIndex) const
 
 QString WaveformWidget::spiTooltipText(int wordIndex) const
 {
-    if (wordIndex < 0 || wordIndex >= m_spiResult.words.size())
+    if (wordIndex < 0 || quint64(wordIndex) >= m_spiResult.wordCount())
         return {};
-    const auto &w = m_spiResult.words.at(wordIndex);
+    const SpiDecodedWord w = m_spiResult.wordAt(quint64(wordIndex));
     QStringList parts;
     parts << QStringLiteral("事务 #%1").arg(w.transactionId);
     parts << QStringLiteral("字 #%1").arg(wordIndex);
@@ -6895,11 +6895,49 @@ void WaveformWidget::drawSerialDecodeOverlay(QPainter &p, const QRect &r)
     p.setFont(f);
     const QFontMetrics fm = p.fontMetrics();
 
+    const quint64 nFrames = m_serialResult.frameCount();
+    const quint64 nPkts = m_serialResult.packetCount();
     const double maxFrameMs = 20.0 * 1000.0 / qMax(50, m_serialCfg.baudRate);
-    auto firstFrameIt = std::lower_bound(
-        m_serialResult.frames.cbegin(), m_serialResult.frames.cend(), winStartMs - maxFrameMs,
-        [](const SerialDecodedFrame &fr, double target) { return fr.startTimeMs < target; });
-    const int startIdx = int(firstFrameIt - m_serialResult.frames.cbegin());
+    auto lowerBoundFrame = [&](double targetMs) -> quint64 {
+        if (m_serialResult.store)
+            return m_serialResult.store->lowerBoundFrameByTime(targetMs);
+        auto it = std::lower_bound(
+            m_serialResult.frames.cbegin(), m_serialResult.frames.cend(), targetMs,
+            [](const SerialDecodedFrame &fr, double target) { return fr.startTimeMs < target; });
+        return quint64(it - m_serialResult.frames.cbegin());
+    };
+    auto lowerBoundPktByEnd = [&](double targetMs) -> quint64 {
+        if (m_serialResult.store)
+            return m_serialResult.store->lowerBoundPacketByEndTime(targetMs);
+        auto it = std::lower_bound(
+            m_serialResult.packets.cbegin(), m_serialResult.packets.cend(), targetMs,
+            [](const SerialDecodedPacket &pkt, double target) { return pkt.endTimeMs < target; });
+        return quint64(it - m_serialResult.packets.cbegin());
+    };
+    auto anyPktErrorInRange = [&](quint64 lo, quint64 hi, int busId) -> bool {
+        if (lo >= hi || lo >= nPkts) return false;
+        const quint64 end = qMin(hi, nPkts);
+        if (m_serialResult.store) {
+            if (!dualBus)
+                return m_serialResult.store->anyPacketErrorInRange(lo, end);
+            if (end - lo <= 32ULL) {
+                for (quint64 k = lo; k < end; ++k) {
+                    const SerialDecodedPacket p = m_serialResult.packetHeaderAt(k);
+                    if (p.busId == busId && p.errorCount > 0) return true;
+                }
+                return false;
+            }
+            return m_serialResult.store->anyPacketErrorInRange(lo, end);
+        }
+        for (quint64 k = lo; k < end; ++k) {
+            const auto &p = m_serialResult.packets.at(int(k));
+            if ((!dualBus || p.busId == busId) && p.errorCount > 0) return true;
+        }
+        return false;
+    };
+
+    const quint64 startIdx = lowerBoundFrame(winStartMs - maxFrameMs);
+    const quint64 startPktIdx = lowerBoundPktByEnd(winStartMs);
 
     for (int busId = 0; busId < busCount; ++busId) {
         const int yTop = r.bottom() - 4 - (busCount - busId) * trackH - (busCount - 1 - busId) * gap;
@@ -6916,10 +6954,10 @@ void WaveformWidget::drawSerialDecodeOverlay(QPainter &p, const QRect &r)
         const int tagW = fm.horizontalAdvance(busTag) + 10;
         const int contentLeft = r.left() + tagW + 4;
 
-        QVector<int> visFrames;
+        QVector<quint64> visFrames;
         visFrames.reserve(142);
-        for (int i = startIdx; i < m_serialResult.frames.size(); ++i) {
-            const auto &fr = m_serialResult.frames.at(i);
+        for (quint64 i = startIdx; i < nFrames; ++i) {
+            const SerialDecodedFrame fr = m_serialResult.frameAt(i);
             if (fr.startTimeMs > winEndMs) break;
             if (fr.busId != busId || fr.endTimeMs < winStartMs) continue;
             visFrames.append(i);
@@ -6929,8 +6967,8 @@ void WaveformWidget::drawSerialDecodeOverlay(QPainter &p, const QRect &r)
         bool packetMode = (visFrames.size() > 140);
         if (!packetMode && !visFrames.isEmpty()) {
             double totalPx = 0.0;
-            for (int idx : visFrames) {
-                const auto &fr = m_serialResult.frames.at(idx);
+            for (quint64 idx : visFrames) {
+                const SerialDecodedFrame fr = m_serialResult.frameAt(idx);
                 const double x0 = qMax(double(contentLeft), timeToX(fr.startTimeMs));
                 const double x1 = qMin(double(r.right()), timeToX(fr.endTimeMs));
                 totalPx += qMax(0.0, x1 - x0);
@@ -6943,28 +6981,59 @@ void WaveformWidget::drawSerialDecodeOverlay(QPainter &p, const QRect &r)
         const QColor normText   = (busId == 1) ? QColor(0xE2, 0xFA, 0xEF) : QColor(0xEA, 0xF6, 0xFC);
 
         if (packetMode) {
-            auto firstPktIt = std::lower_bound(
-                m_serialResult.packets.cbegin(), m_serialResult.packets.cend(), winStartMs,
-                [](const SerialDecodedPacket &pkt, double target) { return pkt.endTimeMs < target; });
             p.setRenderHint(QPainter::Antialiasing, false);
             int lastDrawnX = -1000000;
             bool lastDrawnErr = false;
-            for (auto it = firstPktIt; it != m_serialResult.packets.cend(); ++it) {
-                const auto &pkt = *it;
+            const double invWidth = (r.width() > 0) ? (winSpanMs / double(r.width())) : 0.0;
+
+            for (quint64 i = startPktIdx; i < nPkts; ) {
+                const SerialDecodedPacket pkt = m_serialResult.packetHeaderAt(i);
                 if (pkt.startTimeMs > winEndMs) break;
-                if (pkt.busId != busId || pkt.endTimeMs < winStartMs) continue;
+                if (pkt.busId != busId || pkt.endTimeMs < winStartMs) {
+                    ++i;
+                    continue;
+                }
                 const double rawX1 = timeToX(pkt.endTimeMs);
-                if (rawX1 <= contentLeft) continue;
+                if (rawX1 <= contentLeft) { ++i; continue; }
                 const double x0 = qMax(double(contentLeft), timeToX(pkt.startTimeMs));
                 const double x1 = qMin(double(r.right()), rawX1);
-                if (x1 <= x0) continue;
+                if (x1 <= x0) { ++i; continue; }
                 const int ix0 = qRound(x0);
                 const int w = qMax(4, qRound(x1 - x0));
-                const bool err = (pkt.errorCount > 0);
-                const bool sel = (m_selectedSerialFrame >= pkt.firstFrameIdx &&
-                                  m_selectedSerialFrame < pkt.firstFrameIdx + pkt.frameCount);
-                if (!sel && ix0 < lastDrawnX + 2 && (!err || lastDrawnErr))
+                bool err = (pkt.errorCount > 0);
+                bool sel = (m_selectedSerialFrame >= 0 &&
+                            m_selectedSerialFrame >= pkt.firstFrameIdx &&
+                            m_selectedSerialFrame < pkt.firstFrameIdx + pkt.frameCount);
+
+                // O(W_px * log N) 像素桶二分跳跃：同一 2px 密集簇直接跳转，同时用错误位图保真标红！
+                quint64 nextI = i + 1ULL;
+                if (nextI < nPkts && invWidth > 0.0) {
+                    const SerialDecodedPacket nxtPkt = m_serialResult.packetHeaderAt(nextI);
+                    if (timeToX(nxtPkt.startTimeMs) < double(ix0 + 2)) {
+                        const double jumpMs = winStartMs + double(ix0 + 2 - r.left()) * invWidth;
+                        const quint64 jumped = lowerBoundPktByEnd(jumpMs);
+                        if (jumped > nextI) {
+                            if (!err && anyPktErrorInRange(nextI, jumped, busId))
+                                err = true;
+                            if (!sel && m_selectedSerialFrame >= 0 &&
+                                m_selectedSerialFrame >= pkt.firstFrameIdx) {
+                                if (jumped >= nPkts) {
+                                    sel = true;
+                                } else {
+                                    const SerialDecodedPacket endPkt = m_serialResult.packetHeaderAt(jumped);
+                                    if (m_selectedSerialFrame < endPkt.firstFrameIdx)
+                                        sel = true;
+                                }
+                            }
+                            nextI = jumped;
+                        }
+                    }
+                }
+
+                if (!sel && ix0 < lastDrawnX + 2 && (!err || lastDrawnErr)) {
+                    i = nextI;
                     continue;
+                }
                 lastDrawnX = ix0;
                 lastDrawnErr = err;
 
@@ -6980,14 +7049,16 @@ void WaveformWidget::drawSerialDecodeOverlay(QPainter &p, const QRect &r)
                     p.drawRect(box);
 
                 if (w >= 26) {
-                    const QString txt = fm.elidedText(pkt.hexText, Qt::ElideRight, w - 8);
+                    const QString hexText = m_serialResult.formatPacketHex(i, m_serialCfg.dataBits, 32);
+                    const QString txt = fm.elidedText(hexText, Qt::ElideRight, w - 8);
                     p.setPen(err ? QColor(0xFF, 0xD6, 0xD6) : normText);
                     p.drawText(box.adjusted(4, 0, -4, 0), Qt::AlignCenter, txt);
                 }
+                i = nextI;
             }
         } else {
-            for (int idx : visFrames) {
-                const auto &fr = m_serialResult.frames.at(idx);
+            for (quint64 idx : visFrames) {
+                const SerialDecodedFrame fr = m_serialResult.frameAt(idx);
                 const double rawX0 = timeToX(fr.startTimeMs);
                 const double rawX1 = timeToX(fr.endTimeMs);
                 if (rawX1 <= contentLeft) continue;
@@ -6996,10 +7067,11 @@ void WaveformWidget::drawSerialDecodeOverlay(QPainter &p, const QRect &r)
                 if (x1 <= x0) continue;
                 const double w = qMax(5.0, x1 - x0);
                 const QRect hitBox(qRound(x0), yTop, qMax(5, qRound(w)), trackH);
-                m_serialHits.append({idx, hitBox});
+                if (idx < quint64(std::numeric_limits<int>::max()))
+                    m_serialHits.append({int(idx), hitBox});
 
                 const bool err = fr.hasError();
-                const bool sel = (idx == m_selectedSerialFrame);
+                const bool sel = (m_selectedSerialFrame >= 0 && idx == quint64(m_selectedSerialFrame));
                 p.setPen(QPen(sel ? QColor(0xFF, 0xD1, 0x66) : (err ? QColor(0xF0, 0x54, 0x54) : normBorder),
                               sel ? 2.0 : 1.0));
                 p.setBrush(err ? QColor(0x52, 0x1A, 0x20, 235) : normFill);
@@ -7189,16 +7261,38 @@ void WaveformWidget::drawSpiDecodeOverlay(QPainter &p, const QRect &r)
         maxTagW = qMax(maxTagW, fm.horizontalAdvance(tr.tag) + 10);
     const int contentLeft = r.left() + maxTagW + 4;
 
+    const quint64 nWords = m_spiResult.wordCount();
+    const quint64 nTxs = m_spiResult.transactionCount();
     const double padMs = qMax(m_spiResult.maxWordDurationMs, qMax(0.05, winSpanMs * 0.10));
-    auto firstWordIt = std::lower_bound(
-        m_spiResult.words.cbegin(), m_spiResult.words.cend(), winStartMs - padMs,
-        [](const SpiDecodedWord &w, double target) { return w.startTimeMs < target; });
-    const int startWordIdx = int(firstWordIt - m_spiResult.words.cbegin());
+    auto lowerBoundWord = [&](double targetMs) -> quint64 {
+        if (m_spiResult.store)
+            return m_spiResult.store->lowerBoundWordByTime(targetMs);
+        auto it = std::lower_bound(
+            m_spiResult.words.cbegin(), m_spiResult.words.cend(), targetMs,
+            [](const SpiDecodedWord &w, double target) { return w.startTimeMs < target; });
+        return quint64(it - m_spiResult.words.cbegin());
+    };
+    auto lowerBoundTxByEnd = [&](double targetMs) -> quint64 {
+        if (m_spiResult.store)
+            return m_spiResult.store->lowerBoundTxByEndTime(targetMs);
+        auto it = std::lower_bound(
+            m_spiResult.transactions.cbegin(), m_spiResult.transactions.cend(), targetMs,
+            [](const SpiDecodedTransaction &tx, double target) { return tx.endTimeMs < target; });
+        return quint64(it - m_spiResult.transactions.cbegin());
+    };
+    auto anyTxErrorInRange = [&](quint64 lo, quint64 hi) -> bool {
+        if (lo >= hi || lo >= nTxs) return false;
+        const quint64 end = qMin(hi, nTxs);
+        if (m_spiResult.store)
+            return m_spiResult.store->anyTxErrorInRange(lo, end);
+        for (quint64 k = lo; k < end; ++k) {
+            if (m_spiResult.transactions.at(int(k)).hasError()) return true;
+        }
+        return false;
+    };
 
-    auto firstTxIt = std::lower_bound(
-        m_spiResult.transactions.cbegin(), m_spiResult.transactions.cend(), winStartMs,
-        [](const SpiDecodedTransaction &tx, double target) { return tx.endTimeMs < target; });
-    const int startTxIdx = int(firstTxIt - m_spiResult.transactions.cbegin());
+    const quint64 startWordIdx = lowerBoundWord(winStartMs - padMs);
+    const quint64 startTxIdx = lowerBoundTxByEnd(winStartMs);
 
     for (int ti = 0; ti < busCount; ++ti) {
         const bool isMosi = tracks.at(ti).isMosi;
@@ -7211,10 +7305,10 @@ void WaveformWidget::drawSpiDecodeOverlay(QPainter &p, const QRect &r)
         p.drawLine(r.left(), yTop, r.right(), yTop);
         p.drawLine(r.left(), yTop + trackH, r.right(), yTop + trackH);
 
-        QVector<int> visWords;
+        QVector<quint64> visWords;
         visWords.reserve(142);
-        for (int i = startWordIdx; i < m_spiResult.words.size(); ++i) {
-            const auto &w = m_spiResult.words.at(i);
+        for (quint64 i = startWordIdx; i < nWords; ++i) {
+            const SpiDecodedWord w = m_spiResult.wordAt(i);
             if (w.startTimeMs > winEndMs) break;
             if (w.endTimeMs < winStartMs) continue;
             if (isMosi ? !w.hasMosi : !w.hasMiso) continue;
@@ -7225,8 +7319,8 @@ void WaveformWidget::drawSpiDecodeOverlay(QPainter &p, const QRect &r)
         bool txMode = (visWords.size() > 140);
         if (!txMode && !visWords.isEmpty()) {
             double totalPx = 0.0;
-            for (int idx : visWords) {
-                const auto &w = m_spiResult.words.at(idx);
+            for (quint64 idx : visWords) {
+                const SpiDecodedWord w = m_spiResult.wordAt(idx);
                 const double x0 = qMax(double(contentLeft), timeToX(w.startTimeMs));
                 const double x1 = qMin(double(r.right()), timeToX(w.endTimeMs));
                 totalPx += qMax(0.0, x1 - x0);
@@ -7242,22 +7336,53 @@ void WaveformWidget::drawSpiDecodeOverlay(QPainter &p, const QRect &r)
             p.setRenderHint(QPainter::Antialiasing, false);
             int lastDrawnX = -1000000;
             bool lastDrawnErr = false;
-            for (int i = startTxIdx; i < m_spiResult.transactions.size(); ++i) {
-                const auto &tx = m_spiResult.transactions.at(i);
+            const double invWidth = (r.width() > 1) ? (winSpanMs / double(r.width() - 1)) : 0.0;
+
+            for (quint64 i = startTxIdx; i < nTxs; ) {
+                const SpiDecodedTransaction tx = m_spiResult.transactionHeaderAt(i);
                 if (tx.startTimeMs > winEndMs) break;
-                if (tx.endTimeMs < winStartMs) continue;
+                if (tx.endTimeMs < winStartMs) { ++i; continue; }
                 const double rawX1 = timeToX(tx.endTimeMs);
-                if (rawX1 <= contentLeft) continue;
+                if (rawX1 <= contentLeft) { ++i; continue; }
                 const double x0 = qMax(double(contentLeft), timeToX(tx.startTimeMs));
                 const double x1 = qMin(double(r.right()), rawX1);
-                if (x1 <= x0) continue;
+                if (x1 <= x0) { ++i; continue; }
                 const int ix0 = qRound(x0);
                 const int boxW = qMax(4, qRound(x1 - x0));
-                const bool err = tx.hasError();
-                const bool sel = (m_selectedSpiWord >= tx.firstWordIdx &&
-                                  m_selectedSpiWord < tx.firstWordIdx + tx.wordCount);
-                if (!sel && ix0 < lastDrawnX + 2 && (!err || lastDrawnErr))
+                bool err = tx.hasError();
+                bool sel = (m_selectedSpiWord >= 0 &&
+                            m_selectedSpiWord >= tx.firstWordIdx &&
+                            m_selectedSpiWord < tx.firstWordIdx + tx.wordCount);
+
+                // O(W_px * log N) 像素桶二分跳跃 + 错误摘要位图保真标红
+                quint64 nextI = i + 1ULL;
+                if (nextI < nTxs && invWidth > 0.0) {
+                    const SpiDecodedTransaction nxtTx = m_spiResult.transactionHeaderAt(nextI);
+                    if (timeToX(nxtTx.startTimeMs) < double(ix0 + 2)) {
+                        const double jumpMs = winStartMs + double(ix0 + 2 - r.left()) * invWidth;
+                        const quint64 jumped = lowerBoundTxByEnd(jumpMs);
+                        if (jumped > nextI) {
+                            if (!err && anyTxErrorInRange(nextI, jumped))
+                                err = true;
+                            if (!sel && m_selectedSpiWord >= 0 &&
+                                m_selectedSpiWord >= tx.firstWordIdx) {
+                                if (jumped >= nTxs) {
+                                    sel = true;
+                                } else {
+                                    const SpiDecodedTransaction endTx = m_spiResult.transactionHeaderAt(jumped);
+                                    if (m_selectedSpiWord < endTx.firstWordIdx)
+                                        sel = true;
+                                }
+                            }
+                            nextI = jumped;
+                        }
+                    }
+                }
+
+                if (!sel && ix0 < lastDrawnX + 2 && (!err || lastDrawnErr)) {
+                    i = nextI;
                     continue;
+                }
                 lastDrawnX = ix0;
                 lastDrawnErr = err;
 
@@ -7273,15 +7398,17 @@ void WaveformWidget::drawSpiDecodeOverlay(QPainter &p, const QRect &r)
                     p.drawRect(box);
 
                 if (boxW >= 26) {
-                    const QString &summaryHex = isMosi ? tx.mosiHexText : tx.misoHexText;
+                    const QString summaryHex = m_spiResult.formatTxData(
+                        i, isMosi, SerialDisplayRadix::Hex, m_spiCfg.wordBits, 32);
                     const QString txt = fm.elidedText(summaryHex, Qt::ElideRight, boxW - 8);
                     p.setPen(err ? QColor(0xFF, 0xD6, 0xD6) : normText);
                     p.drawText(box.adjusted(4, 0, -4, 0), Qt::AlignCenter, txt);
                 }
+                i = nextI;
             }
         } else {
-            for (int idx : visWords) {
-                const auto &w = m_spiResult.words.at(idx);
+            for (quint64 idx : visWords) {
+                const SpiDecodedWord w = m_spiResult.wordAt(idx);
                 const double rawX0 = timeToX(w.startTimeMs);
                 const double rawX1 = timeToX(w.endTimeMs);
                 if (rawX1 <= contentLeft) continue;
@@ -7290,10 +7417,11 @@ void WaveformWidget::drawSpiDecodeOverlay(QPainter &p, const QRect &r)
                 if (x1 <= x0) continue;
                 const double boxW = qMax(5.0, x1 - x0);
                 const QRect hitBox(qRound(x0), yTop, qMax(5, qRound(boxW)), trackH);
-                m_spiHits.append({idx, hitBox});
+                if (idx < quint64(std::numeric_limits<int>::max()))
+                    m_spiHits.append({int(idx), hitBox});
 
                 const bool err = w.hasError();
-                const bool sel = (idx == m_selectedSpiWord);
+                const bool sel = (m_selectedSpiWord >= 0 && idx == quint64(m_selectedSpiWord));
                 p.setPen(QPen(sel ? QColor(0xFF, 0xD1, 0x66) : (err ? QColor(0xF0, 0x54, 0x54) : normBorder),
                               sel ? 2.0 : 1.0));
                 p.setBrush(err ? QColor(0x52, 0x1A, 0x20, 235) : normFill);
