@@ -65,6 +65,8 @@ public:
     quint64 sourceIndex64AtRow(int row) const;
     quint64 totalSourceCount() const;
     bool isIdentityMode() const { return m_useIdentityMap; }
+    bool isFiltered() const { return !m_useIdentityMap; }
+    const QVector<quint64> &visibleIndices() const { return m_visibleIndices; }
     bool isDisplayCapped() const;
     bool isFilterTruncated() const { return m_filterTruncated; }
 
@@ -100,6 +102,8 @@ private:
     QVector<quint64> m_visibleIndices;
 };
 
+class QMenu;
+
 class ProtocolPanel : public QWidget
 {
     Q_OBJECT
@@ -126,10 +130,25 @@ public:
 
     void setPacketView(bool packetView);
     bool isPacketView() const { return m_packetView; }
+    void setErrorsOnly(bool errorsOnly);
+    bool isErrorsOnly() const;
+    bool hasExportableData() const;
+    void showExportMenu(QWidget *anchor = nullptr);
+
     bool exportCsvToFile(const QString &filePath,
                          QString *errOut = nullptr,
                          const std::atomic_bool *cancel = nullptr,
                          const std::function<void(int percent)> &onProgress = nullptr) const;
+    bool exportFilteredCsvToFile(const QString &filePath,
+                                 QString *errOut = nullptr,
+                                 const std::atomic_bool *cancel = nullptr,
+                                 const std::function<void(int percent)> &onProgress = nullptr) const;
+    bool exportErrorsCsvToFile(const QString &filePath,
+                               QString *errOut = nullptr,
+                               const std::atomic_bool *cancel = nullptr,
+                               const std::function<void(int percent)> &onProgress = nullptr) const;
+    bool exportReportToFile(const QString &filePath,
+                            QString *errOut = nullptr) const;
 
 signals:
     void jumpToTimeRangeRequested(double startTimeMs, double endTimeMs, int frameIndex);
@@ -143,6 +162,10 @@ private:
     void updateColumnVisibility();
     void emitJumpForRow(int row);
     void exportCsv();
+    void exportFilteredCsv();
+    void exportErrorsCsv();
+    void exportReportTxt();
+    void refreshExportMenuState();
     void stepSearch(int direction);
 
     QPushButton *m_viewModeBtns[2]{}; // 0=按报文/按事务, 1=按字节/按字
@@ -154,6 +177,11 @@ private:
     QPushButton *m_searchNextBtn = nullptr;
     QLabel *m_summaryLabel = nullptr;
     QPushButton *m_exportBtn = nullptr;
+    QMenu *m_exportMenu = nullptr;
+    QAction *m_actExportAll = nullptr;
+    QAction *m_actExportFiltered = nullptr;
+    QAction *m_actExportErrors = nullptr;
+    QAction *m_actExportReport = nullptr;
     QTableView *m_table = nullptr;
     ProtocolTableModel m_model;
 

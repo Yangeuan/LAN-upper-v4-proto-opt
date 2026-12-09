@@ -1,6 +1,7 @@
 #ifndef PROTOCOL_DOCK_WIDGET_H
 #define PROTOCOL_DOCK_WIDGET_H
 
+#include "protocol_error_monitor.h"
 #include "serial_decoder.h"
 #include "spi_decoder.h"
 
@@ -12,9 +13,12 @@ class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
 class QLabel;
+class QLineEdit;
+class QListWidget;
 class QProgressBar;
 class QPushButton;
 class QResizeEvent;
+class QSpinBox;
 class QSplitter;
 class QStackedWidget;
 
@@ -44,6 +48,13 @@ public:
     void setSpiSignalInfo(double sampleRate, double measuredSclkHz, double samplesPerSclk);
     void setFullDecodeProgress(bool running, int percent, const QString &text = QString());
 
+    // 示波模式异常监控抓捕面板接口
+    ProtocolErrorMonitorConfig monitorConfig() const;
+    void setMonitorRunning(bool running);
+    void updateMonitorStats(const ProtocolErrorMonitorStats &stats);
+    void appendMonitorEvent(const ProtocolErrorEvent &event);
+    void clearMonitorEvents();
+
     ProtocolPanel *liveProtocolPanel() const { return m_liveTable; }
     ProtocolPanel *replayProtocolPanel() const { return m_replayTable; }
 
@@ -51,9 +62,11 @@ public:
     QPushButton *serialProtocolButton(int idx) const { return (idx >= 0 && idx < 4) ? m_serProtoBtns[idx] : nullptr; }
     QPushButton *serialDiffButton(int idx) const { return (idx >= 0 && idx < 2) ? m_serDiffBtns[idx] : nullptr; }
     QPushButton *serialFullDecodeButton() const { return m_serFullDecodeBtn; }
+    QPushButton *serialForceReparseButton() const { return m_serForceReparseBtn; }
     QPushButton *toggleConfigButton() const { return m_toggleCfgBtn; }
     QWidget *configScrollArea() const { return m_configScroll; }
     QWidget *replayBox() const { return m_serReplayBox; }
+    QWidget *liveMonitorBox() const { return m_liveMonitorBox; }
     QSplitter *splitter() const { return m_splitter; }
 
 signals:
@@ -61,10 +74,19 @@ signals:
     void serialAutoThresholdRequested();
     void serialAutoBaudRequested();
     void serialFullRecordDecodeRequested();
+    void serialFullRecordForceReparseRequested();
     void serialFullRecordCancelRequested();
+    void exportResultsRequested(QWidget *anchor);
 
     void spiConfigChanged(const SpiDecoderConfig &cfg);
     void spiAutoThresholdRequested();
+
+    // 示波模式异常监控抓捕信号
+    void monitorToggleRequested(bool start);
+    void monitorSimulateErrorRequested();
+    void monitorReplayEventRequested(const QString &recordDir, ProtocolBusKind busKind);
+    void monitorExportLogRequested();
+    void monitorClearEventsRequested();
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
@@ -77,6 +99,9 @@ private:
     void emitSerialConfig();
     void emitSpiConfig();
     void updateSplitterOrientation();
+    void updateMonitorVisibility();
+    void loadMonitorSettings();
+    void saveMonitorSettings() const;
 
     bool m_updating = false;
     bool m_liveMode = true;
@@ -167,9 +192,38 @@ private:
     // 串口与 SPI 共用的全记录后台解码区
     QWidget *m_serReplayBox = nullptr;
     QPushButton *m_serFullDecodeBtn = nullptr;
+    QPushButton *m_serForceReparseBtn = nullptr;
     QPushButton *m_serCancelFullBtn = nullptr;
+    QPushButton *m_serExportBtn = nullptr;
     QProgressBar *m_serFullProgress = nullptr;
     QLabel *m_serFullStatus = nullptr;
+
+    // 示波模式异常监控抓捕区（串口与 SPI 共用）
+    QWidget *m_liveMonitorBox = nullptr;
+    QPushButton *m_monToggleBtn = nullptr;
+    QPushButton *m_monSimBtn = nullptr;
+    QDoubleSpinBox *m_monPreSpin = nullptr;
+    QDoubleSpinBox *m_monPostSpin = nullptr;
+    QDoubleSpinBox *m_monCooldownSpin = nullptr;
+    QSpinBox *m_monMaxEventsSpin = nullptr;
+    QWidget *m_monSerialFilterWrap = nullptr;
+    QCheckBox *m_monParityCheck = nullptr;
+    QCheckBox *m_monFramingCheck = nullptr;
+    QCheckBox *m_monBreakCheck = nullptr;
+    QWidget *m_monSpiFilterWrap = nullptr;
+    QCheckBox *m_monIncompleteCheck = nullptr;
+    QCheckBox *m_monGlitchCheck = nullptr;
+    QLineEdit *m_monHexEdit = nullptr;
+    QCheckBox *m_monSaveAllChCheck = nullptr;
+    QLineEdit *m_monDirEdit = nullptr;
+    QPushButton *m_monBrowseDirBtn = nullptr;
+    QPushButton *m_monOpenDirBtn = nullptr;
+    QLabel *m_monStatsLabel = nullptr;
+    QListWidget *m_monEventList = nullptr;
+    QPushButton *m_monReplayBtn = nullptr;
+    QPushButton *m_monExportBtn = nullptr;
+    QPushButton *m_monClearBtn = nullptr;
+    bool m_monRunning = false;
 };
 
 #endif // PROTOCOL_DOCK_WIDGET_H

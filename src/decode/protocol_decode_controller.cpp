@@ -5,6 +5,7 @@
 #include "protocol_panel.h"
 #include "scope_dsp.h"
 #include "scope_thread_pools.h"
+#include "smb_protocol_engine.h"
 #include "voltageconverter.h"
 #include "wave_data_view.h"
 #include "waveformmodel.h"
@@ -551,6 +552,7 @@ void ProtocolDecodeController::invalidateCache()
     m_spiPinnedRecord = {};
     m_spiLastUiPush[0] = {};
     m_spiLastUiPush[1] = {};
+    m_knownDiskCacheMissKeys.clear();
 }
 
 QList<int> ProtocolDecodeController::requiredChannels(const SerialDecoderConfig &cfg) const
@@ -840,6 +842,46 @@ void ProtocolDecodeController::runSerialWindowDecode()
                 pushResultToSide(side, cfg, m_pinnedRecord.result, m_pinnedRecord.generationId, false);
                 return;
             }
+            // 级联缓存 1B：自动检测本地 .wddec 持久化缓存（跨记录切换 / 重启软件均 0 ms 秒开，绝不要求重复解析！）
+            std::array<SerialDecoder::ChannelScaling, 32> scaling{};
+            for (int ch = 0; ch < 32; ++ch) {
+                const auto &cd = model->channel(ch);
+                const double probe = cd.probe > 0 ? cd.probe : 1.0;
+                scaling[ch].scale = rec->info.channelScaleVPerLsb(ch) * probe;
+                scaling[ch].offset = rec->info.channelOffsetV(ch) * probe;
+                scaling[ch].inverted = cd.inverted;
+                scaling[ch].grounded = (cd.coupling == CouplingMode::GND);
+            }
+            const QString diskKey = SmbProtocolEngine::computeSerialCacheKey(*rec, cfg, scaling);
+            if (!m_knownDiskCacheMissKeys.contains(diskKey)) {
+                SerialDecodeResult cachedRes;
+                if (SmbProtocolEngine::tryOpenCachedSerial(*rec, cfg, scaling, plot->recordTriggerMs(), cachedRes)) {
+                    ++m_cacheHits;
+                    ++m_windowRev;
+                    m_pinnedRecord.valid = true;
+                    m_pinnedRecord.directory = rec->info.directory;
+                    m_pinnedRecord.recordId = rec->info.recordId;
+                    m_pinnedRecord.round = rec->round;
+                    m_pinnedRecord.totalPoints = rec->totalPoints;
+                    m_pinnedRecord.triggerMs = plot->recordTriggerMs();
+                    m_pinnedRecord.paramKey = paramKey;
+                    m_pinnedRecord.chScaleFingerprints = fp;
+                    m_pinnedRecord.result = cachedRes;
+                    m_pinnedRecord.generationId = ++m_nextResultGenId;
+                    if (dock) {
+                        dock->setSerialOversampleInfo(rec->info.effectiveSampleRateHz(), cfg.baudRate);
+                        dock->setFullDecodeProgress(
+                            false, 100,
+                            QStringLiteral("已自动复用历史解析缓存：%1 帧 / %2 包（0 ms 秒开）")
+                                .arg(cachedRes.frameCount()).arg(cachedRes.packetCount()));
+                    }
+                    pushResultToSide(side, cfg, cachedRes, m_pinnedRecord.generationId, true);
+                    return;
+                }
+                if (m_knownDiskCacheMissKeys.size() > 256)
+                    m_knownDiskCacheMissKeys.clear();
+                m_knownDiskCacheMissKeys.insert(diskKey);
+            }
         }
     }
 
@@ -1124,6 +1166,48 @@ void ProtocolDecodeController::runSpiWindowDecode()
                 }
                 pushSpiResultToSide(side, cfg, m_spiPinnedRecord.result, m_spiPinnedRecord.generationId, false);
                 return;
+            }
+            // 级联缓存 1B：自动检测本地 .wddec 持久化缓存（跨记录切换 / 重启软件均 0 ms 秒开）
+            std::array<SpiDecoder::ChannelScaling, 32> scaling{};
+            for (int ch = 0; ch < 32; ++ch) {
+                const auto &cd = model->channel(ch);
+                const double probe = cd.probe > 0 ? cd.probe : 1.0;
+                scaling[ch].scale = rec->info.channelScaleVPerLsb(ch) * probe;
+                scaling[ch].offset = rec->info.channelOffsetV(ch) * probe;
+                scaling[ch].inverted = cd.inverted;
+                scaling[ch].grounded = (cd.coupling == CouplingMode::GND);
+            }
+            const QString diskKey = SmbProtocolEngine::computeSpiCacheKey(*rec, cfg, scaling);
+            if (!m_knownDiskCacheMissKeys.contains(diskKey)) {
+                SpiDecodeResult cachedRes;
+                if (SmbProtocolEngine::tryOpenCachedSpi(*rec, cfg, scaling, plot->recordTriggerMs(), cachedRes)) {
+                    ++m_cacheHits;
+                    ++m_windowRev;
+                    m_spiPinnedRecord.valid = true;
+                    m_spiPinnedRecord.directory = rec->info.directory;
+                    m_spiPinnedRecord.recordId = rec->info.recordId;
+                    m_spiPinnedRecord.round = rec->round;
+                    m_spiPinnedRecord.totalPoints = rec->totalPoints;
+                    m_spiPinnedRecord.triggerMs = plot->recordTriggerMs();
+                    m_spiPinnedRecord.paramKey = paramKey;
+                    m_spiPinnedRecord.chScaleFingerprints = fp;
+                    m_spiPinnedRecord.result = cachedRes;
+                    m_spiPinnedRecord.generationId = ++m_nextResultGenId;
+                    if (dock) {
+                        dock->setSpiSignalInfo(cachedRes.sampleRate,
+                                               cachedRes.measuredSclkHz,
+                                               cachedRes.samplesPerSclk);
+                        dock->setFullDecodeProgress(
+                            false, 100,
+                            QStringLiteral("已自动复用历史解析缓存：%1 笔事务 / %2 字（0 ms 秒开）")
+                                .arg(cachedRes.transactionCount()).arg(cachedRes.wordCount()));
+                    }
+                    pushSpiResultToSide(side, cfg, cachedRes, m_spiPinnedRecord.generationId, true);
+                    return;
+                }
+                if (m_knownDiskCacheMissKeys.size() > 256)
+                    m_knownDiskCacheMissKeys.clear();
+                m_knownDiskCacheMissKeys.insert(diskKey);
             }
         }
     }
@@ -1531,7 +1615,7 @@ void ProtocolDecodeController::handleAutoBaud()
     if (m_config.enabled) scheduleDecode();
 }
 
-void ProtocolDecodeController::startFullRecordDecode()
+void ProtocolDecodeController::startFullRecordDecode(bool forceReparse)
 {
     PlotArea *rpArea = m_host.replayPlotArea ? m_host.replayPlotArea() : nullptr;
     WaveformModel *rpModel = m_host.replayModel ? m_host.replayModel() : nullptr;
@@ -1560,6 +1644,20 @@ void ProtocolDecodeController::startFullRecordDecode()
     m_windowPending = false;
     m_spiWindowPending = false;
     ++m_windowRev;
+    m_knownDiskCacheMissKeys.clear();
+
+    if (forceReparse) {
+        // 强制重解前先释放旧的外存句柄，确保 Windows 下直接覆写 .wddec 文件无冲突
+        if (m_activeBus == ProtocolBusKind::Spi) {
+            m_spiPinnedRecord = {};
+            SpiDecodeResult empty;
+            pushSpiResultToSide(1, m_spiConfig, empty, ++m_nextResultGenId, true);
+        } else {
+            m_pinnedRecord = {};
+            SerialDecodeResult empty;
+            pushResultToSide(1, m_config, empty, ++m_nextResultGenId, true);
+        }
+    }
 
     const double trigMs = plot->recordTriggerMs();
     auto cancelFlag = std::make_shared<std::atomic_bool>(false);
@@ -1612,7 +1710,7 @@ void ProtocolDecodeController::startFullRecordDecode()
             dock->setFullDecodeProgress(true, 0, QStringLiteral("正在准备全记录 SPI 解码..."));
 
         QtConcurrent::run(ScopeThreadPools::protocolDecodePool(),
-                          [self, jobId, rec, cfg, scaling, trigMs, cancelFlag, formatEtaText]() {
+                          [self, jobId, rec, cfg, scaling, trigMs, cancelFlag, formatEtaText, forceReparse]() {
             const SpiDecodeResult res = SpiDecoder::decodeSmbRecordingEx(
                 *rec, cfg, scaling, trigMs, cancelFlag.get(),
                 [self, jobId, formatEtaText](const SerialDecoder::FullDecodeProgressInfo &info) {
@@ -1651,11 +1749,12 @@ void ProtocolDecodeController::startFullRecordDecode()
                         }
                     }, Qt::QueuedConnection);
                 },
-                true);
+                true, forceReparse);
 
             if (!self) return;
             QMetaObject::invokeMethod(self, [self, jobId, res, cfg, cancelFlag]() {
                 if (!self || self->m_activeFullJob.jobId != jobId) return;
+                self->m_knownDiskCacheMissKeys.clear();
                 const ActiveFullJob doneJob = self->m_activeFullJob;
                 self->m_activeFullJob.running = false;
                 self->m_activeFullJob.record.reset();
@@ -1733,7 +1832,7 @@ void ProtocolDecodeController::startFullRecordDecode()
         dock->setFullDecodeProgress(true, 0, QStringLiteral("正在准备全记录串口解码..."));
 
     QtConcurrent::run(ScopeThreadPools::protocolDecodePool(),
-                      [self, jobId, rec, cfg, scaling, trigMs, cancelFlag, formatEtaText]() {
+                      [self, jobId, rec, cfg, scaling, trigMs, cancelFlag, formatEtaText, forceReparse]() {
         const SerialDecodeResult res = SerialDecoder::decodeSmbRecordingEx(
             *rec, cfg, scaling, trigMs, cancelFlag.get(),
             [self, jobId, formatEtaText](const SerialDecoder::FullDecodeProgressInfo &info) {
@@ -1773,11 +1872,12 @@ void ProtocolDecodeController::startFullRecordDecode()
                     }
                 }, Qt::QueuedConnection);
             },
-            true);
+            true, forceReparse);
 
         if (!self) return;
         QMetaObject::invokeMethod(self, [self, jobId, res, cfg, cancelFlag]() {
             if (!self || self->m_activeFullJob.jobId != jobId) return;
+            self->m_knownDiskCacheMissKeys.clear();
             const ActiveFullJob doneJob = self->m_activeFullJob;
             self->m_activeFullJob.running = false;
             self->m_activeFullJob.record.reset();

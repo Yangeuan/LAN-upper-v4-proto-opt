@@ -47,7 +47,9 @@ class AxisScaleFlyoutPopup;
 class MeasurePanel;
 class ParameterPanel;
 class ProtocolDecodeController;
+class ProtocolDecodeController;
 class ProtocolDockWidget;
+class ProtocolErrorMonitor;
 class ProtocolPanel;
 class RecordReplayPanel;
 class ReplayTimelineBar;
@@ -90,6 +92,7 @@ public:
     ProtocolPanel *liveProtocolPanel() const { return m_protocolPanel; }
     ProtocolPanel *replayProtocolPanel() const { return m_replayProtocolPanel; }
     ProtocolDecodeController *protocolController() const { return m_protocolController; }
+    ProtocolErrorMonitor *protocolErrorMonitor() const { return m_errorMonitor; }
     DeviceStorageController *storageController() const { return m_storageController; }
     FftPanel *liveFftPanel() const { return m_fftPanel; }
     RecordReplayPanel *recordReplayPanel() const { return m_recordPanel; }
@@ -365,6 +368,7 @@ private:
     TcpCommManager *m_comm = nullptr;
     AcquisitionController *m_acqController = nullptr;
     ProtocolDecodeController *m_protocolController = nullptr;
+    ProtocolErrorMonitor *m_errorMonitor = nullptr;
     DeviceStorageController *m_storageController = nullptr;
 
     QStackedWidget *m_stack = nullptr;

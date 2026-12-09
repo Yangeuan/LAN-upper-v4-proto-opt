@@ -5,20 +5,28 @@
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDesktopServices>
+#include <QDir>
 #include <QDoubleSpinBox>
+#include <QFileDialog>
 #include <QFormLayout>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QIntValidator>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QScrollArea>
+#include <QSettings>
 #include <QSignalBlocker>
+#include <QSpinBox>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QUrl>
 #include <QVBoxLayout>
 
 namespace {
@@ -800,17 +808,35 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
     repLay->setContentsMargins(8, 12, 8, 8);
     repLay->setSpacing(6);
     auto *repBtnRow = new QHBoxLayout();
-    repBtnRow->setSpacing(6);
+    repBtnRow->setSpacing(4);
     m_serFullDecodeBtn = new QPushButton(QStringLiteral("全记录后台解码"), replayBox);
     m_serFullDecodeBtn->setObjectName(QStringLiteral("serFullDecodeBtn"));
+    m_serFullDecodeBtn->setToolTip(QStringLiteral("优先秒开复用历史 .wddec 解析缓存；未命中时高速多线程解码并自动保存缓存"));
+    m_serForceReparseBtn = new QPushButton(QStringLiteral("重解"), replayBox);
+    m_serForceReparseBtn->setObjectName(QStringLiteral("serForceReparseBtn"));
+    m_serForceReparseBtn->setFixedWidth(44);
+    m_serForceReparseBtn->setToolTip(QStringLiteral("忽略已有 .wddec 历史缓存，重新扫描整段录波并覆盖刷新缓存"));
     m_serCancelFullBtn = new QPushButton(QStringLiteral("取消"), replayBox);
     m_serCancelFullBtn->setEnabled(false);
     m_serCancelFullBtn->setVisible(false);
     connect(m_serFullDecodeBtn, &QPushButton::clicked, this, &ProtocolDockWidget::serialFullRecordDecodeRequested);
+    connect(m_serForceReparseBtn, &QPushButton::clicked, this, &ProtocolDockWidget::serialFullRecordForceReparseRequested);
     connect(m_serCancelFullBtn, &QPushButton::clicked, this, &ProtocolDockWidget::serialFullRecordCancelRequested);
     repBtnRow->addWidget(m_serFullDecodeBtn, 1);
+    repBtnRow->addWidget(m_serForceReparseBtn);
     repBtnRow->addWidget(m_serCancelFullBtn);
     repLay->addLayout(repBtnRow);
+
+    m_serExportBtn = new QPushButton(QStringLiteral("导出解码结果 (CSV / 仅错误 / 报告)..."), replayBox);
+    m_serExportBtn->setObjectName(QStringLiteral("serDockExportBtn"));
+    m_serExportBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background:#182230; color:#C4D3E3; border:1px solid #35475E;"
+        " border-radius:2px; padding:3px 6px; font-size:11px; }"
+        "QPushButton:hover { border-color:#39A5C8; color:#EAF6FC; }"));
+    connect(m_serExportBtn, &QPushButton::clicked, this, [this]() {
+        emit exportResultsRequested(m_serExportBtn);
+    });
+    repLay->addWidget(m_serExportBtn);
 
     m_serFullProgress = new QProgressBar(replayBox);
     m_serFullProgress->setRange(0, 100);
@@ -820,12 +846,225 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
     m_serFullProgress->setVisible(false);
     repLay->addWidget(m_serFullProgress);
 
-    m_serFullStatus = new QLabel(QStringLiteral("当前视窗将自动解码；长记录可触发全段解码"), replayBox);
+    m_serFullStatus = new QLabel(QStringLiteral("已解析过的记录打开时将自动秒开复用；参数改动后可全段解码或重解"), replayBox);
     m_serFullStatus->setWordWrap(true);
     m_serFullStatus->setStyleSheet(QStringLiteral("color:#8EA2B8; font-size:11px;"));
     repLay->addWidget(m_serFullStatus);
     m_serReplayBox->setVisible(false);
     cfgRoot->addWidget(replayBox);
+
+    // ---- 4. 示波模式异常监控抓捕（7x24h 零连续落盘，命中异常自动截取前后片段） ----
+    auto *monBox = new QGroupBox(QStringLiteral("示波异常监控抓捕"), cfgPage);
+    m_liveMonitorBox = monBox;
+    auto *monLay = new QVBoxLayout(monBox);
+    monLay->setContentsMargins(8, 12, 8, 8);
+    monLay->setSpacing(5);
+
+    auto *monTopRow = new QHBoxLayout();
+    monTopRow->setSpacing(4);
+    m_monToggleBtn = new QPushButton(QStringLiteral("开始异常监控"), monBox);
+    m_monToggleBtn->setObjectName(QStringLiteral("protocolMonToggleBtn"));
+    m_monToggleBtn->setCheckable(true);
+    m_monToggleBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background:#133248; color:#E0F4FF; border:1px solid #38BDF8;"
+        " border-radius:3px; padding:4px 8px; font-size:11px; font-weight:bold; }"
+        "QPushButton:hover { background:#1A4563; }"
+        "QPushButton:checked { background:#4E1D24; border-color:#F05454; color:#FFD7DA; }"));
+    connect(m_monToggleBtn, &QPushButton::clicked, this, [this](bool checked) {
+        saveMonitorSettings();
+        // 交由主控决定实际启停（避免启动失败时按钮状态错位）
+        const QSignalBlocker b(m_monToggleBtn);
+        m_monToggleBtn->setChecked(m_monRunning);
+        emit monitorToggleRequested(checked);
+    });
+    m_monSimBtn = new QPushButton(QStringLiteral("模拟测试"), monBox);
+    m_monSimBtn->setObjectName(QStringLiteral("protocolMonSimBtn"));
+    m_monSimBtn->setFixedWidth(68);
+    m_monSimBtn->setToolTip(QStringLiteral("无下位机时一键注入含协议错误的模拟波形，自动触发截取落盘并验证回放"));
+    m_monSimBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background:#182230; color:#9FD9EE; border:1px solid #35475E;"
+        " border-radius:3px; padding:4px 6px; font-size:11px; }"
+        "QPushButton:hover { border-color:#38BDF8; color:#EAF6FC; }"));
+    connect(m_monSimBtn, &QPushButton::clicked, this, [this]() {
+        saveMonitorSettings();
+        emit monitorSimulateErrorRequested();
+    });
+    monTopRow->addWidget(m_monToggleBtn, 1);
+    monTopRow->addWidget(m_monSimBtn);
+    monLay->addLayout(monTopRow);
+
+    auto *monGrid = new QGridLayout();
+    monGrid->setContentsMargins(0, 0, 0, 0);
+    monGrid->setHorizontalSpacing(4);
+    monGrid->setVerticalSpacing(4);
+
+    m_monPreSpin = new QDoubleSpinBox(monBox);
+    m_monPreSpin->setRange(0.5, 2000.0);
+    m_monPreSpin->setDecimals(1);
+    m_monPreSpin->setSuffix(QStringLiteral(" ms"));
+    m_monPreSpin->setValue(10.0);
+
+    m_monPostSpin = new QDoubleSpinBox(monBox);
+    m_monPostSpin->setRange(0.5, 2000.0);
+    m_monPostSpin->setDecimals(1);
+    m_monPostSpin->setSuffix(QStringLiteral(" ms"));
+    m_monPostSpin->setValue(20.0);
+
+    m_monCooldownSpin = new QDoubleSpinBox(monBox);
+    m_monCooldownSpin->setRange(50.0, 60000.0);
+    m_monCooldownSpin->setDecimals(0);
+    m_monCooldownSpin->setSingleStep(100.0);
+    m_monCooldownSpin->setSuffix(QStringLiteral(" ms"));
+    m_monCooldownSpin->setValue(500.0);
+
+    m_monMaxEventsSpin = new QSpinBox(monBox);
+    m_monMaxEventsSpin->setRange(1, 5000);
+    m_monMaxEventsSpin->setSuffix(QStringLiteral(" 段"));
+    m_monMaxEventsSpin->setValue(200);
+
+    monGrid->addWidget(new QLabel(QStringLiteral("异常前"), monBox), 0, 0);
+    monGrid->addWidget(m_monPreSpin, 0, 1);
+    monGrid->addWidget(new QLabel(QStringLiteral("异常后"), monBox), 0, 2);
+    monGrid->addWidget(m_monPostSpin, 0, 3);
+    monGrid->addWidget(new QLabel(QStringLiteral("冷却期"), monBox), 1, 0);
+    monGrid->addWidget(m_monCooldownSpin, 1, 1);
+    monGrid->addWidget(new QLabel(QStringLiteral("最多存"), monBox), 1, 2);
+    monGrid->addWidget(m_monMaxEventsSpin, 1, 3);
+    monLay->addLayout(monGrid);
+
+    m_monSerialFilterWrap = new QWidget(monBox);
+    auto *serFltLay = new QHBoxLayout(m_monSerialFilterWrap);
+    serFltLay->setContentsMargins(0, 0, 0, 0);
+    serFltLay->setSpacing(6);
+    m_monParityCheck = new QCheckBox(QStringLiteral("校验错"), m_monSerialFilterWrap);
+    m_monParityCheck->setChecked(true);
+    m_monFramingCheck = new QCheckBox(QStringLiteral("帧格式错"), m_monSerialFilterWrap);
+    m_monFramingCheck->setChecked(true);
+    m_monBreakCheck = new QCheckBox(QStringLiteral("BREAK"), m_monSerialFilterWrap);
+    m_monBreakCheck->setChecked(true);
+    serFltLay->addWidget(m_monParityCheck);
+    serFltLay->addWidget(m_monFramingCheck);
+    serFltLay->addWidget(m_monBreakCheck);
+    serFltLay->addStretch(1);
+    monLay->addWidget(m_monSerialFilterWrap);
+
+    m_monSpiFilterWrap = new QWidget(monBox);
+    auto *spiFltLay = new QHBoxLayout(m_monSpiFilterWrap);
+    spiFltLay->setContentsMargins(0, 0, 0, 0);
+    spiFltLay->setSpacing(8);
+    m_monIncompleteCheck = new QCheckBox(QStringLiteral("残缺字"), m_monSpiFilterWrap);
+    m_monIncompleteCheck->setChecked(true);
+    m_monGlitchCheck = new QCheckBox(QStringLiteral("时钟毛刺"), m_monSpiFilterWrap);
+    m_monGlitchCheck->setChecked(true);
+    spiFltLay->addWidget(m_monIncompleteCheck);
+    spiFltLay->addWidget(m_monGlitchCheck);
+    spiFltLay->addStretch(1);
+    m_monSpiFilterWrap->setVisible(false);
+    monLay->addWidget(m_monSpiFilterWrap);
+
+    auto *patRow = new QHBoxLayout();
+    patRow->setSpacing(4);
+    m_monHexEdit = new QLineEdit(monBox);
+    m_monHexEdit->setPlaceholderText(QStringLiteral("特征 HEX (可选 如 EE 或 AA 55)"));
+    m_monHexEdit->setStyleSheet(QStringLiteral(
+        "QLineEdit { background:#0D131D; color:#DCE7F3; border:1px solid #35475E;"
+        " border-radius:2px; padding:1px 5px; font-size:11px; min-height:20px; }"));
+    m_monSaveAllChCheck = new QCheckBox(QStringLiteral("全通道"), monBox);
+    m_monSaveAllChCheck->setChecked(true);
+    m_monSaveAllChCheck->setToolTip(QStringLiteral("勾选时保存全部已使能通道波形；取消则仅保存协议关联通道以节省磁盘"));
+    patRow->addWidget(m_monHexEdit, 1);
+    patRow->addWidget(m_monSaveAllChCheck);
+    monLay->addLayout(patRow);
+
+    auto *dirRow = new QHBoxLayout();
+    dirRow->setSpacing(3);
+    m_monDirEdit = new QLineEdit(monBox);
+    m_monDirEdit->setReadOnly(true);
+    m_monDirEdit->setStyleSheet(QStringLiteral(
+        "QLineEdit { background:#0B111A; color:#9EB2C7; border:1px solid #26374D;"
+        " border-radius:2px; padding:1px 4px; font-size:10px; min-height:20px; }"));
+    m_monBrowseDirBtn = new QPushButton(QStringLiteral("目录"), monBox);
+    m_monBrowseDirBtn->setFixedWidth(40);
+    m_monBrowseDirBtn->setStyleSheet(QStringLiteral("padding:2px 4px; font-size:11px;"));
+    m_monOpenDirBtn = new QPushButton(QStringLiteral("打开"), monBox);
+    m_monOpenDirBtn->setFixedWidth(40);
+    m_monOpenDirBtn->setStyleSheet(QStringLiteral("padding:2px 4px; font-size:11px;"));
+    connect(m_monBrowseDirBtn, &QPushButton::clicked, this, [this]() {
+        const QString cur = m_monDirEdit ? m_monDirEdit->text().trimmed() : QString();
+        const QString chosen = QFileDialog::getExistingDirectory(
+            this, QStringLiteral("选择异常抓捕波形保存目录"),
+            cur.isEmpty() ? ProtocolErrorMonitorConfig::defaultSaveRootDir() : cur);
+        if (!chosen.isEmpty() && m_monDirEdit) {
+            m_monDirEdit->setText(QDir::toNativeSeparators(chosen));
+            saveMonitorSettings();
+        }
+    });
+    connect(m_monOpenDirBtn, &QPushButton::clicked, this, [this]() {
+        const QString p = m_monDirEdit ? m_monDirEdit->text().trimmed() : QString();
+        if (!p.isEmpty()) {
+            QDir().mkpath(p);
+            QDesktopServices::openUrl(QUrl::fromLocalFile(p));
+        }
+    });
+    dirRow->addWidget(m_monDirEdit, 1);
+    dirRow->addWidget(m_monBrowseDirBtn);
+    dirRow->addWidget(m_monOpenDirBtn);
+    monLay->addLayout(dirRow);
+
+    m_monStatsLabel = new QLabel(QStringLiteral("未启动（正常波形零落盘，命中异常自动截取前后片段）"), monBox);
+    m_monStatsLabel->setWordWrap(true);
+    m_monStatsLabel->setStyleSheet(QStringLiteral("color:#8EA2B8; font-size:11px;"));
+    monLay->addWidget(m_monStatsLabel);
+
+    m_monEventList = new QListWidget(monBox);
+    m_monEventList->setObjectName(QStringLiteral("protocolMonEventList"));
+    m_monEventList->setMaximumHeight(112);
+    m_monEventList->setStyleSheet(QStringLiteral(
+        "QListWidget { background:#0B111A; color:#DCE7F3; border:1px solid #26374D;"
+        " font-family:\"Consolas\",\"Microsoft YaHei\"; font-size:11px; }"
+        "QListWidget::item { padding:2px 4px; }"
+        "QListWidget::item:selected { background:#1B455F; color:#EAF6FC; }"));
+    connect(m_monEventList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
+        if (!item) return;
+        const QString dir = item->data(Qt::UserRole).toString();
+        const auto bus = static_cast<ProtocolBusKind>(item->data(Qt::UserRole + 1).toInt());
+        if (!dir.isEmpty()) emit monitorReplayEventRequested(dir, bus);
+    });
+    connect(m_monEventList, &QListWidget::currentRowChanged, this, [this](int row) {
+        if (m_monReplayBtn) m_monReplayBtn->setEnabled(row >= 0);
+    });
+    monLay->addWidget(m_monEventList);
+
+    auto *monActRow = new QHBoxLayout();
+    monActRow->setSpacing(4);
+    m_monReplayBtn = new QPushButton(QStringLiteral("回放选中"), monBox);
+    m_monReplayBtn->setEnabled(false);
+    m_monReplayBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background:#182230; color:#79DBFF; border:1px solid #35475E;"
+        " border-radius:2px; padding:2px 6px; font-size:11px; }"
+        "QPushButton:hover:enabled { border-color:#38BDF8; }"
+        "QPushButton:disabled { color:#5E6D80; border-color:#232F3F; }"));
+    connect(m_monReplayBtn, &QPushButton::clicked, this, [this]() {
+        if (!m_monEventList) return;
+        if (QListWidgetItem *item = m_monEventList->currentItem()) {
+            const QString dir = item->data(Qt::UserRole).toString();
+            const auto bus = static_cast<ProtocolBusKind>(item->data(Qt::UserRole + 1).toInt());
+            if (!dir.isEmpty()) emit monitorReplayEventRequested(dir, bus);
+        }
+    });
+    m_monExportBtn = new QPushButton(QStringLiteral("导出总表"), monBox);
+    m_monExportBtn->setStyleSheet(QStringLiteral("padding:2px 6px; font-size:11px;"));
+    connect(m_monExportBtn, &QPushButton::clicked, this, &ProtocolDockWidget::monitorExportLogRequested);
+    m_monClearBtn = new QPushButton(QStringLiteral("清空"), monBox);
+    m_monClearBtn->setFixedWidth(44);
+    m_monClearBtn->setStyleSheet(QStringLiteral("padding:2px 4px; font-size:11px;"));
+    connect(m_monClearBtn, &QPushButton::clicked, this, &ProtocolDockWidget::monitorClearEventsRequested);
+    monActRow->addWidget(m_monReplayBtn, 1);
+    monActRow->addWidget(m_monExportBtn);
+    monActRow->addWidget(m_monClearBtn);
+    monLay->addLayout(monActRow);
+
+    cfgRoot->addWidget(monBox);
     cfgRoot->addStretch(1);
     m_configScroll->setWidget(cfgPage);
 
@@ -840,9 +1079,11 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
     m_splitter->setSizes({306, 700});
     root->addWidget(m_splitter, 1);
 
+    loadMonitorSettings();
     updateSerialFieldVisibility();
     updateSpiFieldVisibility();
     updateCfgStackHeight();
+    updateMonitorVisibility();
     updateSummaryLabel();
 }
 
@@ -896,6 +1137,7 @@ void ProtocolDockWidget::setActiveBus(ProtocolBusKind bus)
         m_liveTable->setActiveBusMode(bus);
     if (m_replayTable)
         m_replayTable->setActiveBusMode(bus);
+    updateMonitorVisibility();
     updateSummaryLabel();
 }
 
@@ -920,6 +1162,7 @@ void ProtocolDockWidget::setLiveMode(bool live)
         if (target && m_tableStack->indexOf(target) >= 0)
             m_tableStack->setCurrentWidget(target);
     }
+    updateMonitorVisibility();
 }
 
 void ProtocolDockWidget::setRecordReplayMode(bool recordReplay)
@@ -927,6 +1170,122 @@ void ProtocolDockWidget::setRecordReplayMode(bool recordReplay)
     m_recordReplay = recordReplay;
     if (m_serReplayBox)
         m_serReplayBox->setVisible(recordReplay);
+    updateMonitorVisibility();
+}
+
+void ProtocolDockWidget::updateMonitorVisibility()
+{
+    if (m_liveMonitorBox)
+        m_liveMonitorBox->setVisible(m_liveMode && !m_recordReplay);
+    const bool isSpi = (m_activeBus == ProtocolBusKind::Spi);
+    if (m_monSerialFilterWrap) m_monSerialFilterWrap->setVisible(!isSpi);
+    if (m_monSpiFilterWrap) m_monSpiFilterWrap->setVisible(isSpi);
+}
+
+void ProtocolDockWidget::loadMonitorSettings()
+{
+    QSettings s;
+    s.beginGroup(QStringLiteral("ProtocolErrorMonitor"));
+    const QString savedDir = s.value(QStringLiteral("saveRootDir")).toString().trimmed();
+    if (m_monDirEdit) {
+        m_monDirEdit->setText(QDir::toNativeSeparators(
+            savedDir.isEmpty() ? ProtocolErrorMonitorConfig::defaultSaveRootDir() : savedDir));
+    }
+    if (m_monPreSpin) m_monPreSpin->setValue(s.value(QStringLiteral("preMs"), 10.0).toDouble());
+    if (m_monPostSpin) m_monPostSpin->setValue(s.value(QStringLiteral("postMs"), 20.0).toDouble());
+    if (m_monCooldownSpin) m_monCooldownSpin->setValue(s.value(QStringLiteral("cooldownMs"), 500.0).toDouble());
+    if (m_monMaxEventsSpin) m_monMaxEventsSpin->setValue(s.value(QStringLiteral("maxEvents"), 200).toInt());
+    if (m_monSaveAllChCheck) m_monSaveAllChCheck->setChecked(s.value(QStringLiteral("saveAllCh"), true).toBool());
+    if (m_monHexEdit) m_monHexEdit->setText(s.value(QStringLiteral("matchHex")).toString());
+    s.endGroup();
+}
+
+void ProtocolDockWidget::saveMonitorSettings() const
+{
+    QSettings s;
+    s.beginGroup(QStringLiteral("ProtocolErrorMonitor"));
+    if (m_monDirEdit) s.setValue(QStringLiteral("saveRootDir"), QDir::fromNativeSeparators(m_monDirEdit->text().trimmed()));
+    if (m_monPreSpin) s.setValue(QStringLiteral("preMs"), m_monPreSpin->value());
+    if (m_monPostSpin) s.setValue(QStringLiteral("postMs"), m_monPostSpin->value());
+    if (m_monCooldownSpin) s.setValue(QStringLiteral("cooldownMs"), m_monCooldownSpin->value());
+    if (m_monMaxEventsSpin) s.setValue(QStringLiteral("maxEvents"), m_monMaxEventsSpin->value());
+    if (m_monSaveAllChCheck) s.setValue(QStringLiteral("saveAllCh"), m_monSaveAllChCheck->isChecked());
+    if (m_monHexEdit) s.setValue(QStringLiteral("matchHex"), m_monHexEdit->text().trimmed());
+    s.endGroup();
+}
+
+ProtocolErrorMonitorConfig ProtocolDockWidget::monitorConfig() const
+{
+    ProtocolErrorMonitorConfig cfg;
+    cfg.saveRootDir = m_monDirEdit ? QDir::fromNativeSeparators(m_monDirEdit->text().trimmed()) : QString();
+    if (cfg.saveRootDir.isEmpty()) cfg.saveRootDir = ProtocolErrorMonitorConfig::defaultSaveRootDir();
+    cfg.preTriggerMs = m_monPreSpin ? m_monPreSpin->value() : 10.0;
+    cfg.postTriggerMs = m_monPostSpin ? m_monPostSpin->value() : 20.0;
+    cfg.cooldownMs = m_monCooldownSpin ? m_monCooldownSpin->value() : 500.0;
+    cfg.maxSavedEvents = m_monMaxEventsSpin ? m_monMaxEventsSpin->value() : 200;
+    cfg.catchParityErr = !m_monParityCheck || m_monParityCheck->isChecked();
+    cfg.catchFramingErr = !m_monFramingCheck || m_monFramingCheck->isChecked();
+    cfg.catchBreak = !m_monBreakCheck || m_monBreakCheck->isChecked();
+    cfg.catchIncompleteWord = !m_monIncompleteCheck || m_monIncompleteCheck->isChecked();
+    cfg.catchClkGlitch = !m_monGlitchCheck || m_monGlitchCheck->isChecked();
+    cfg.matchHexPattern = m_monHexEdit ? m_monHexEdit->text().trimmed() : QString();
+    cfg.saveAllEnabledChannels = !m_monSaveAllChCheck || m_monSaveAllChCheck->isChecked();
+    return cfg;
+}
+
+void ProtocolDockWidget::setMonitorRunning(bool running)
+{
+    m_monRunning = running;
+    if (m_monToggleBtn) {
+        const QSignalBlocker b(m_monToggleBtn);
+        m_monToggleBtn->setChecked(running);
+        m_monToggleBtn->setText(running ? QStringLiteral("停止异常监控") : QStringLiteral("开始异常监控"));
+    }
+    const bool editable = !running;
+    for (QWidget *w : {static_cast<QWidget *>(m_monPreSpin), static_cast<QWidget *>(m_monPostSpin),
+                       static_cast<QWidget *>(m_monCooldownSpin), static_cast<QWidget *>(m_monMaxEventsSpin),
+                       static_cast<QWidget *>(m_monParityCheck), static_cast<QWidget *>(m_monFramingCheck),
+                       static_cast<QWidget *>(m_monBreakCheck), static_cast<QWidget *>(m_monIncompleteCheck),
+                       static_cast<QWidget *>(m_monGlitchCheck), static_cast<QWidget *>(m_monHexEdit),
+                       static_cast<QWidget *>(m_monSaveAllChCheck), static_cast<QWidget *>(m_monBrowseDirBtn)}) {
+        if (w) w->setEnabled(editable);
+    }
+}
+
+void ProtocolDockWidget::updateMonitorStats(const ProtocolErrorMonitorStats &stats)
+{
+    if (!m_monStatsLabel) return;
+    m_monStatsLabel->setText(stats.statusText);
+    const char *color = stats.quotaReached ? "#F0AD4E"
+        : (stats.running ? (stats.savedEvents > 0 ? "#FF9E8A" : "#65C69F") : "#8EA2B8");
+    m_monStatsLabel->setStyleSheet(QStringLiteral("color:%1; font-size:11px;").arg(QLatin1String(color)));
+}
+
+void ProtocolDockWidget::appendMonitorEvent(const ProtocolErrorEvent &event)
+{
+    if (!m_monEventList) return;
+    const QString label = QStringLiteral("#%1 [%2] %3")
+        .arg(event.eventIndex)
+        .arg(event.wallTime.toString(QStringLiteral("HH:mm:ss.zzz")))
+        .arg(event.summary);
+    auto *item = new QListWidgetItem(label);
+    item->setData(Qt::UserRole, event.recordDir);
+    item->setData(Qt::UserRole + 1, int(event.busKind));
+    item->setToolTip(QStringLiteral("记录 ID: %1\n类型: %2\n点数: %3 (%4 MB)\n目录: %5\n双击或点击“回放选中”即可加载波形并自动对齐 T=0")
+        .arg(event.recordId)
+        .arg(event.errorType)
+        .arg(event.savedPoints)
+        .arg(double(event.diskBytes) / (1024.0 * 1024.0), 0, 'f', 2)
+        .arg(QDir::toNativeSeparators(event.recordDir)));
+    m_monEventList->insertItem(0, item);
+    m_monEventList->setCurrentRow(0);
+    if (m_monReplayBtn) m_monReplayBtn->setEnabled(true);
+}
+
+void ProtocolDockWidget::clearMonitorEvents()
+{
+    if (m_monEventList) m_monEventList->clear();
+    if (m_monReplayBtn) m_monReplayBtn->setEnabled(false);
 }
 
 void ProtocolDockWidget::setConfigVisible(bool visible)
@@ -1286,6 +1645,7 @@ void ProtocolDockWidget::setSpiSignalInfo(double sampleRate, double measuredSclk
 void ProtocolDockWidget::setFullDecodeProgress(bool running, int percent, const QString &text)
 {
     if (m_serFullDecodeBtn) m_serFullDecodeBtn->setEnabled(!running);
+    if (m_serForceReparseBtn) m_serForceReparseBtn->setEnabled(!running);
     if (m_serCancelFullBtn) {
         m_serCancelFullBtn->setVisible(running);
         m_serCancelFullBtn->setEnabled(running);

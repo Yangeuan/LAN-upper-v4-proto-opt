@@ -1902,10 +1902,11 @@ SerialDecodeResult decodeSmbRecordingEx(
     const std::atomic_bool *cancel,
     const std::function<void(const FullDecodeProgressInfo &info)> &onProgress,
     const std::function<void(const std::shared_ptr<const SerialDecodeStore> &store)> &onStoreReady,
-    bool usePersistentCache)
+    bool usePersistentCache,
+    bool forceReparse)
 {
     return SmbProtocolEngine::decodeSerialRecording(
-        record, cfg, scaling, triggerTimeMs, cancel, onProgress, onStoreReady, usePersistentCache);
+        record, cfg, scaling, triggerTimeMs, cancel, onProgress, onStoreReady, usePersistentCache, forceReparse);
 }
 
 void synthesizeTestWaveform(SerialProtocol protocol,

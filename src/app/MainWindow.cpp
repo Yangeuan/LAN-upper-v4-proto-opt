@@ -12,6 +12,7 @@
 #include "protocol.h"
 #include "protocol_decode_controller.h"
 #include "protocol_dock_widget.h"
+#include "protocol_error_monitor.h"
 #include "protocol_panel.h"
 #include "record_replay_dialog.h"
 #include "replay_timeline_bar.h"
@@ -1042,6 +1043,7 @@ MainWindow::MainWindow(QWidget *parent)
     });
     connect(m_protocolController, &ProtocolDecodeController::statusMessage,
             this, [this](const QString &msg, int ms) { statusBar()->showMessage(msg, ms); });
+    m_errorMonitor = new ProtocolErrorMonitor(this);
     m_storageController = new DeviceStorageController(this);
     m_storageController->setHost({
         [this]() { return m_deviceAddress; },
@@ -1340,6 +1342,7 @@ MainWindow::~MainWindow()
     m_reconfigureTimer.stop();
     m_trigWaitHoldoffTimer.stop();
     if (m_refreshTimer) m_refreshTimer->stop();
+    if (m_errorMonitor) m_errorMonitor->stop();
     if (m_protocolController) m_protocolController->shutdown();
     if (m_storageController) m_storageController->shutdown();
     if (m_measurementWorker.isRunning()) m_measurementWorker.waitForFinished();
@@ -3199,8 +3202,10 @@ void MainWindow::selectDecodeBus(DecodeBus bus, const QString &label)
     if (implemented) {
         m_protocolDockWidget->setReservedBus(QString());
         if (m_protocolController) {
-            m_protocolController->setActiveBus(
-                bus == DecodeBus::Spi ? ProtocolBusKind::Spi : ProtocolBusKind::Serial, true);
+            const ProtocolBusKind kind = (bus == DecodeBus::Spi) ? ProtocolBusKind::Spi : ProtocolBusKind::Serial;
+            m_protocolController->setActiveBus(kind, true);
+            if (m_errorMonitor && m_errorMonitor->isRunning())
+                m_errorMonitor->updateProtocolConfig(kind, m_protocolController->config(), m_protocolController->spiConfig());
         }
     } else {
         m_protocolDockWidget->setReservedBus(label);

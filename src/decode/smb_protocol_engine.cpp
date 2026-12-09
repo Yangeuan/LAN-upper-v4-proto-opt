@@ -3,6 +3,7 @@
 #include "scope_simd.h"
 
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -1495,7 +1496,8 @@ QString computeSerialCacheKey(
 {
     QCryptographicHash h(QCryptographicHash::Sha1);
     hashString(h, QStringLiteral("wddec-v2-serial"));
-    QString dirNorm = QDir::cleanPath(record.info.directory);
+    QString dirNorm = QDir::cleanPath(QDir::fromNativeSeparators(record.info.directory));
+    while (dirNorm.endsWith(QLatin1Char('/')) && dirNorm.size() > 3) dirNorm.chop(1);
 #ifdef Q_OS_WIN
     dirNorm = dirNorm.toLower();
 #endif
@@ -1504,6 +1506,7 @@ QString computeSerialCacheKey(
     hashVal(h, record.round);
     hashVal(h, record.totalPoints);
     hashVal(h, record.info.channelMask);
+    hashVal(h, record.complete);
     const double sr = record.info.effectiveSampleRateHz();
     hashVal(h, sr);
     const quint32 nSeg = quint32(record.segments.size());
@@ -1513,6 +1516,14 @@ QString computeSerialCacheKey(
         hashVal(h, seg.index);
         hashVal(h, seg.firstPoint);
         hashVal(h, seg.pointCount);
+    }
+    // 未正常写入 record.end 的记录也允许安全复用缓存：把末段文件大小与修改时间纳入指纹，文件未增长即 100% 安全命中
+    if (!record.complete && !record.segments.isEmpty()) {
+        const QFileInfo lastFi(record.segments.last().filePath);
+        const qint64 sz = lastFi.size();
+        const qint64 mt = lastFi.lastModified().toMSecsSinceEpoch();
+        hashVal(h, sz);
+        hashVal(h, mt);
     }
     // 全部影响解码结果的参数（刻意不含 radix / showBusOverlay / showDiffTrace / showThresholdLine）
     const int proto = int(cfg.protocol);
@@ -1556,7 +1567,8 @@ QString computeSpiCacheKey(
 {
     QCryptographicHash h(QCryptographicHash::Sha1);
     hashString(h, QStringLiteral("wddec-v2-spi"));
-    QString dirNorm = QDir::cleanPath(record.info.directory);
+    QString dirNorm = QDir::cleanPath(QDir::fromNativeSeparators(record.info.directory));
+    while (dirNorm.endsWith(QLatin1Char('/')) && dirNorm.size() > 3) dirNorm.chop(1);
 #ifdef Q_OS_WIN
     dirNorm = dirNorm.toLower();
 #endif
@@ -1565,6 +1577,7 @@ QString computeSpiCacheKey(
     hashVal(h, record.round);
     hashVal(h, record.totalPoints);
     hashVal(h, record.info.channelMask);
+    hashVal(h, record.complete);
     const double sr = record.info.effectiveSampleRateHz();
     hashVal(h, sr);
     const quint32 nSeg = quint32(record.segments.size());
@@ -1574,6 +1587,13 @@ QString computeSpiCacheKey(
         hashVal(h, seg.index);
         hashVal(h, seg.firstPoint);
         hashVal(h, seg.pointCount);
+    }
+    if (!record.complete && !record.segments.isEmpty()) {
+        const QFileInfo lastFi(record.segments.last().filePath);
+        const qint64 sz = lastFi.size();
+        const qint64 mt = lastFi.lastModified().toMSecsSinceEpoch();
+        hashVal(h, sz);
+        hashVal(h, mt);
     }
     // 全部影响解码结果的参数（刻意不含 radix / showBusOverlay / showThresholdLine）
     hashVal(h, cfg.sclkCh);
@@ -1610,6 +1630,64 @@ QString computeSpiCacheKey(
     return QString::fromLatin1(h.result().toHex());
 }
 
+bool tryOpenCachedSerial(
+    const SmbReplayRecording &record,
+    const SerialDecoderConfig &cfg,
+    const std::array<SerialDecoder::ChannelScaling, 32> &scaling,
+    double triggerTimeMs,
+    SerialDecodeResult &outResult,
+    QString *outCacheKey)
+{
+    const double sr = record.info.effectiveSampleRateHz();
+    if (sr <= 0.0 || cfg.baudRate <= 0 || record.segments.isEmpty())
+        return false;
+    const QString key = computeSerialCacheKey(record, cfg, scaling);
+    if (outCacheKey) *outCacheKey = key;
+    auto cached = SerialDecodeStore::tryOpenCached(key, -triggerTimeMs);
+    if (!cached) return false;
+
+    outResult = SerialDecodeResult{};
+    outResult.valid = true;
+    outResult.fromDiskCache = true;
+    outResult.sampleRate = sr;
+    outResult.samplesPerBit = sr / double(cfg.baudRate);
+    outResult.store = cached;
+    outResult.summaryNote = formatSummaryString(0.0, cached->totalSamples(), cached->skippedIdleSamples(),
+                                                false, true, 1);
+    materializeSerialLegacyVectors(outResult, cfg);
+    return true;
+}
+
+bool tryOpenCachedSpi(
+    const SmbReplayRecording &record,
+    const SpiDecoderConfig &cfg,
+    const std::array<SerialDecoder::ChannelScaling, 32> &scaling,
+    double triggerTimeMs,
+    SpiDecodeResult &outResult,
+    QString *outCacheKey)
+{
+    const double sr = record.info.effectiveSampleRateHz();
+    if (!cfg.isChannelConfigValid(32) || sr <= 0.0 || record.segments.isEmpty())
+        return false;
+    const QString key = computeSpiCacheKey(record, cfg, scaling);
+    if (outCacheKey) *outCacheKey = key;
+    auto cached = SpiDecodeStore::tryOpenCached(key, -triggerTimeMs);
+    if (!cached) return false;
+
+    outResult = SpiDecodeResult{};
+    outResult.valid = true;
+    outResult.fromDiskCache = true;
+    outResult.sampleRate = sr;
+    outResult.measuredSclkHz = cached->measuredSclkHz();
+    outResult.samplesPerSclk = cached->samplesPerSclk();
+    outResult.maxWordDurationMs = cached->maxWordDurationMs();
+    outResult.store = cached;
+    outResult.summaryNote = formatSummaryString(0.0, cached->totalSamples(), cached->skippedIdleSamples(),
+                                                false, true, 1);
+    materializeSpiLegacyVectors(outResult);
+    return true;
+}
+
 // ============================================================================
 // 串口 / RS-232 / RS-485 / RS-422 全记录引擎
 // ============================================================================
@@ -1621,7 +1699,8 @@ SerialDecodeResult decodeSerialRecording(
     const std::atomic_bool *cancel,
     const std::function<void(const SerialDecoder::FullDecodeProgressInfo &info)> &onProgress,
     const std::function<void(const std::shared_ptr<const SerialDecodeStore> &store)> &onStoreReady,
-    bool usePersistentCache)
+    bool usePersistentCache,
+    bool forceReparse)
 {
     SerialDecodeResult res;
     const double sr = record.info.effectiveSampleRateHz();
@@ -1643,11 +1722,11 @@ SerialDecodeResult decodeSerialRecording(
     }
 
     const double baseTimeMs = -triggerTimeMs;
-    const bool allowCache = usePersistentCache && record.complete;
+    const bool allowCache = usePersistentCache && !record.segments.isEmpty();
     const QString persistKey = computeSerialCacheKey(record, cfg, scaling);
 
-    // 0) 检查本地持久化 .wddec 缓存（命中 0 ms 秒开）
-    if (allowCache) {
+    // 0) 检查本地持久化 .wddec 缓存（命中 0 ms 秒开，绝不重复解析）
+    if (allowCache && !forceReparse) {
         auto cached = SerialDecodeStore::tryOpenCached(persistKey, baseTimeMs);
         if (cached) {
             res.store = cached;
@@ -2186,7 +2265,8 @@ SpiDecodeResult decodeSpiRecording(
     const std::atomic_bool *cancel,
     const std::function<void(const SerialDecoder::FullDecodeProgressInfo &info)> &onProgress,
     const std::function<void(const std::shared_ptr<const SpiDecodeStore> &store)> &onStoreReady,
-    bool usePersistentCache)
+    bool usePersistentCache,
+    bool forceReparse)
 {
     SpiDecodeResult res;
     const double sr = record.info.effectiveSampleRateHz();
@@ -2203,11 +2283,11 @@ SpiDecodeResult decodeSpiRecording(
     }
 
     const double baseTimeMs = -triggerTimeMs;
-    const bool allowCache = usePersistentCache && record.complete;
+    const bool allowCache = usePersistentCache && !record.segments.isEmpty();
     const QString persistKey = computeSpiCacheKey(record, cfg, scaling);
 
-    // 0) 检查持久化 .wddec 缓存
-    if (allowCache) {
+    // 0) 检查持久化 .wddec 缓存（命中 0 ms 秒开，绝不重复解析）
+    if (allowCache && !forceReparse) {
         auto cached = SpiDecodeStore::tryOpenCached(persistKey, baseTimeMs);
         if (cached) {
             res.store = cached;

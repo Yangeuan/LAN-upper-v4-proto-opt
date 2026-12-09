@@ -33,6 +33,22 @@ QString computeSpiCacheKey(
     const SpiDecoderConfig &cfg,
     const std::array<SerialDecoder::ChannelScaling, 32> &scaling);
 
+bool tryOpenCachedSerial(
+    const SmbReplayRecording &record,
+    const SerialDecoderConfig &cfg,
+    const std::array<SerialDecoder::ChannelScaling, 32> &scaling,
+    double triggerTimeMs,
+    SerialDecodeResult &outResult,
+    QString *outCacheKey = nullptr);
+
+bool tryOpenCachedSpi(
+    const SmbReplayRecording &record,
+    const SpiDecoderConfig &cfg,
+    const std::array<SerialDecoder::ChannelScaling, 32> &scaling,
+    double triggerTimeMs,
+    SpiDecodeResult &outResult,
+    QString *outCacheKey = nullptr);
+
 SerialDecodeResult decodeSerialRecording(
     const SmbReplayRecording &record,
     const SerialDecoderConfig &cfg,
@@ -41,7 +57,8 @@ SerialDecodeResult decodeSerialRecording(
     const std::atomic_bool *cancel = nullptr,
     const std::function<void(const SerialDecoder::FullDecodeProgressInfo &info)> &onProgress = nullptr,
     const std::function<void(const std::shared_ptr<const SerialDecodeStore> &store)> &onStoreReady = nullptr,
-    bool usePersistentCache = true);
+    bool usePersistentCache = true,
+    bool forceReparse = false);
 
 SpiDecodeResult decodeSpiRecording(
     const SmbReplayRecording &record,
@@ -51,7 +68,8 @@ SpiDecodeResult decodeSpiRecording(
     const std::atomic_bool *cancel = nullptr,
     const std::function<void(const SerialDecoder::FullDecodeProgressInfo &info)> &onProgress = nullptr,
     const std::function<void(const std::shared_ptr<const SpiDecodeStore> &store)> &onStoreReady = nullptr,
-    bool usePersistentCache = true);
+    bool usePersistentCache = true,
+    bool forceReparse = false);
 
 } // namespace SmbProtocolEngine
 

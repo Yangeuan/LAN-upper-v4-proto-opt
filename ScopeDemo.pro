@@ -102,7 +102,8 @@ HEADERS += \
     src/decode/spi_decoder.h \
     src/decode/protocol_decode_controller.h \
     src/decode/protocol_dock_widget.h \
-    src/decode/protocol_panel.h
+    src/decode/protocol_panel.h \
+    src/decode/protocol_error_monitor.h
 
 SOURCES += \
     src/decode/protocol_decode_store.cpp \
@@ -111,7 +112,8 @@ SOURCES += \
     src/decode/spi_decoder.cpp \
     src/decode/protocol_decode_controller.cpp \
     src/decode/protocol_dock_widget.cpp \
-    src/decode/protocol_panel.cpp
+    src/decode/protocol_panel.cpp \
+    src/decode/protocol_error_monitor.cpp
 
 # --- ui: 波形画布、分屏容器、参数/通道/测量/FFT 面板、快捷栏、主题与图标 ---
 HEADERS += \

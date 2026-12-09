@@ -1,10 +1,12 @@
 #include "protocol_decode_store.h"
+#include "protocol_error_monitor.h"
 #include "protocol_panel.h"
 #include "scope_simd.h"
 #include "serial_decoder.h"
 #include "smb_protocol_engine.h"
 #include "smb_record_reader.h"
 #include "spi_decoder.h"
+#include "waveformmodel.h"
 
 #include <QApplication>
 #include <QDir>
@@ -753,6 +755,455 @@ void testOpenSmbReplay500Segments(const QString &tmpRoot)
     std::printf("  openSmbReplay(500 segs): %lld ms\n", static_cast<long long>(openMs));
 }
 
+// ============================================================================
+// Test 6: Auto-Cache Reuse (Including No-record.end) & Force Reparse
+// ============================================================================
+void testAutoCacheAndForceReparse(const QString &tmpRoot)
+{
+    std::printf("[T6] Testing .wddec auto-cache reuse (incl. no record.end) & forceReparse...\n");
+
+    // 6A. Serial recording WITHOUT record.end (complete == false) must still cache & auto-hit!
+    const QString serDir = QDir(tmpRoot).filePath(QStringLiteral("7006"));
+    QDir().mkpath(serDir);
+    const quint32 sr = 1000000u;
+    SerialDecoderConfig serCfg;
+    serCfg.enabled = true;
+    serCfg.protocol = SerialProtocol::UartTtl;
+    serCfg.differential = false;
+    serCfg.chA = 0;
+    serCfg.baudRate = 115200;
+    serCfg.dataBits = 8;
+    serCfg.parity = SerialParity::Even;
+    serCfg.stopBits = 1.0;
+    serCfg.thresholdV = 1.65;
+    serCfg.hysteresisV = 0.20;
+
+    // Synthesize 40,000 samples with 4 clean bytes + 1 parity-error byte
+    const int nPts = 40000;
+    const double spb = double(sr) / double(serCfg.baudRate);
+    QVector<QVector<qint16>> chs(1);
+    chs[0].fill(voltToI16(3.3), nPts);
+    auto writeBit = [&](double &c, double len, int bit) {
+        const int i0 = qMax(0, int(std::floor(c)));
+        const int i1 = qMin(nPts, int(std::floor(c + len * spb)));
+        const qint16 v = voltToI16(bit ? 3.3 : 0.0);
+        for (int i = i0; i < i1; ++i) chs[0][i] = v;
+        c += len * spb;
+    };
+    auto writeFrame = [&](double &c, quint8 val, bool badParity) {
+        writeBit(c, 1.0, 0);
+        int ones = 0;
+        for (int b = 0; b < 8; ++b) {
+            const int bit = (val >> b) & 1;
+            ones += bit;
+            writeBit(c, 1.0, bit);
+        }
+        int p = (ones & 1);
+        if (badParity) p ^= 1;
+        writeBit(c, 1.0, p);
+        writeBit(c, 1.0, 1);
+    };
+    double cur = 1000.0;
+    writeFrame(cur, 'T', false);
+    writeFrame(cur, 'E', false);
+    writeFrame(cur, 'S', true);  // parity error
+    writeFrame(cur, 'T', false);
+
+    writeSegmentAndOvw(serDir, 7006ULL, 0u, 0ULL, sr, 0x01u, chs, true);
+    writeRecordMetaAndEnd(serDir, 7006ULL, sr, 0x01u, 1u, quint64(nPts));
+    // Intentionally remove record.end to simulate a recording without record.end
+    CHECK(QFile::remove(QDir(serDir).filePath(QStringLiteral("record.end"))));
+
+    const auto recs = listSmbRecords(serDir);
+    CHECK(recs.size() == 1);
+    if (recs.isEmpty()) return;
+    SmbReplayRecording rec = openSmbReplay(recs.first(), 0);
+    CHECK(rec.error.isEmpty());
+    CHECK(!rec.complete);
+    const auto scaling = makeDefaultScaling();
+
+    // Before first decode: cache must miss
+    SerialDecodeResult preHit;
+    CHECK(!SmbProtocolEngine::tryOpenCachedSerial(rec, serCfg, scaling, 0.0, preHit));
+
+    // First decode: cold scan & persists .wddec
+    const SerialDecodeResult cold = SerialDecoder::decodeSmbRecordingEx(
+        rec, serCfg, scaling, 0.0, nullptr, nullptr, nullptr, true, false);
+    CHECK(cold.valid);
+    CHECK(!cold.fromDiskCache);
+    CHECK(cold.frameCount() == 4ULL);
+    CHECK(cold.totalErrorFrameCount() == 1ULL);
+
+    // Reopen with non-normalized path casing/slashes -> must auto-hit cache in < 10 ms!
+    SmbReplayRecording recAltPath = rec;
+    recAltPath.info.directory = QDir::toNativeSeparators(rec.info.directory) + QStringLiteral("\\");
+    QElapsedTimer t;
+    t.start();
+    SerialDecodeResult autoHit;
+    CHECK(SmbProtocolEngine::tryOpenCachedSerial(recAltPath, serCfg, scaling, 0.0, autoHit));
+    const qint64 hitMs = t.elapsed();
+    CHECK(autoHit.valid);
+    CHECK(autoHit.fromDiskCache);
+    CHECK(autoHit.frameCount() == 4ULL);
+    CHECK(autoHit.totalErrorFrameCount() == 1ULL);
+    CHECK_MSG(hitMs < 50, QStringLiteral("tryOpenCachedSerial took %1 ms").arg(hitMs));
+
+    // Force reparse must bypass disk cache (!fromDiskCache) and rewrite valid cache
+    const SerialDecodeResult reparsed = SerialDecoder::decodeSmbRecordingEx(
+        rec, serCfg, scaling, 0.0, nullptr, nullptr, nullptr, true, true);
+    CHECK(reparsed.valid);
+    CHECK(!reparsed.fromDiskCache);
+    CHECK(reparsed.frameCount() == 4ULL);
+    CHECK(reparsed.totalErrorFrameCount() == 1ULL);
+
+    // After force reparse, auto-cache hits again cleanly
+    SerialDecodeResult postHit;
+    CHECK(SmbProtocolEngine::tryOpenCachedSerial(rec, serCfg, scaling, 0.0, postHit));
+    CHECK(postHit.valid);
+    CHECK(postHit.fromDiskCache);
+    CHECK(postHit.frameCount() == 4ULL);
+
+    // 6B. SPI auto-cache & forceReparse
+    const QString spiDir = QDir(tmpRoot).filePath(QStringLiteral("7007"));
+    QDir().mkpath(spiDir);
+    SpiDecoderConfig spiCfg;
+    spiCfg.enabled = true;
+    spiCfg.sclkCh = 0; spiCfg.mosiCh = 1; spiCfg.misoCh = 2; spiCfg.csCh = 3;
+    spiCfg.setSpiMode(0);
+    spiCfg.wordBits = 8;
+    QVector<SpiDecoder::SpiSynthTransaction> txs(1);
+    txs[0].mosiWords = {0x12u, 0x34u, 0x56u};
+    txs[0].misoWords = {0xA1u, 0xB2u, 0xC3u};
+    txs[0].truncateLastWordBits = 5;
+    QVector<double> vSclk, vMosi, vMiso, vCs;
+    SpiDecoder::synthesizeTestWaveform(spiCfg, txs, 200000.0, 2000000.0, vSclk, vMosi, vMiso, vCs);
+    QVector<QVector<qint16>> spiChs(4);
+    for (int c = 0; c < 4; ++c) spiChs[c].resize(vSclk.size());
+    for (int i = 0; i < vSclk.size(); ++i) {
+        spiChs[0][i] = voltToI16(vSclk[i]);
+        spiChs[1][i] = voltToI16(vMosi[i]);
+        spiChs[2][i] = voltToI16(vMiso[i]);
+        spiChs[3][i] = voltToI16(vCs[i]);
+    }
+    writeSegmentAndOvw(spiDir, 7007ULL, 0u, 0ULL, 2000000u, 0x0Fu, spiChs, true);
+    writeRecordMetaAndEnd(spiDir, 7007ULL, 2000000u, 0x0Fu, 1u, quint64(vSclk.size()));
+    const auto spiRecs = listSmbRecords(spiDir);
+    CHECK(spiRecs.size() == 1);
+    if (spiRecs.isEmpty()) return;
+    const SmbReplayRecording spiRec = openSmbReplay(spiRecs.first(), 0);
+    CHECK(spiRec.error.isEmpty());
+    SpiDecodeResult spiPre;
+    CHECK(!SmbProtocolEngine::tryOpenCachedSpi(spiRec, spiCfg, scaling, 0.0, spiPre));
+
+    const SpiDecodeResult spiCold = SpiDecoder::decodeSmbRecordingEx(
+        spiRec, spiCfg, scaling, 0.0, nullptr, nullptr, nullptr, true, false);
+    CHECK(spiCold.valid && !spiCold.fromDiskCache);
+    CHECK(spiCold.wordCount() == 3ULL);
+    CHECK(spiCold.totalErrorWordCount() == 1ULL);
+
+    SpiDecodeResult spiHit;
+    CHECK(SmbProtocolEngine::tryOpenCachedSpi(spiRec, spiCfg, scaling, 0.0, spiHit));
+    CHECK(spiHit.valid && spiHit.fromDiskCache);
+    CHECK(spiHit.wordCount() == 3ULL);
+    CHECK(spiHit.totalErrorWordCount() == 1ULL);
+
+    const SpiDecodeResult spiReparsed = SpiDecoder::decodeSmbRecordingEx(
+        spiRec, spiCfg, scaling, 0.0, nullptr, nullptr, nullptr, true, true);
+    CHECK(spiReparsed.valid && !spiReparsed.fromDiskCache);
+    CHECK(spiReparsed.wordCount() == 3ULL);
+    std::printf("  auto-cache hit=%lld ms (no record.end OK, forceReparse OK)\n",
+                static_cast<long long>(hitMs));
+}
+
+// ============================================================================
+// Test 7: Filtered / Errors-Only CSV & Diagnostic TXT Report Export
+// ============================================================================
+void testExportFilteredAndReport(const QString &tmpRoot)
+{
+    std::printf("[T7] Testing filtered CSV, errors-only CSV & diagnostic TXT report export...\n");
+
+    SerialDecoderConfig serCfg;
+    serCfg.enabled = true;
+    serCfg.protocol = SerialProtocol::UartTtl;
+    serCfg.baudRate = 115200;
+    serCfg.dataBits = 8;
+    serCfg.parity = SerialParity::Even;
+    serCfg.stopBits = 1.0;
+
+    SerialDecodeResult serRes;
+    serRes.valid = true;
+    serRes.sampleRate = 1000000.0;
+    serRes.samplesPerBit = 8.68;
+    for (int i = 0; i < 20; ++i) {
+        SerialDecodedFrame f;
+        f.busId = 0;
+        f.startSample = quint64(i) * 100ULL;
+        f.endSample = f.startSample + 80ULL;
+        f.startTimeMs = double(i) * 0.1;
+        f.endTimeMs = f.startTimeMs + 0.08;
+        f.value = quint16(0x41 + (i % 10));
+        if (i == 3) f.parityError = true;
+        if (i == 7) f.framingError = true;
+        if (i == 12) f.isBreak = true;
+        if (i == 18) f.parityError = true;
+        serRes.frames.append(f);
+    }
+    serRes.packets = SerialDecoder::buildPackets(serRes.frames, serCfg.baudRate, serCfg.dataBits,
+                                                 serCfg.parity, serCfg.stopBits, serCfg.packetGapChars);
+
+    ProtocolPanel panel;
+    panel.setPacketView(false); // byte view: 20 rows total, 4 error rows
+    panel.setDecodeResult(serCfg, serRes);
+    CHECK(panel.rowCount() == 20);
+
+    auto countLines = [](const QString &path) -> int {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) return -1;
+        const QByteArray raw = f.readAll();
+        return raw.split('\n').size() - (raw.endsWith('\n') ? 1 : 0);
+    };
+
+    const QString allCsv = QDir(tmpRoot).filePath(QStringLiteral("t7_ser_all.csv"));
+    const QString errCsv = QDir(tmpRoot).filePath(QStringLiteral("t7_ser_err.csv"));
+    const QString fltCsv = QDir(tmpRoot).filePath(QStringLiteral("t7_ser_flt.csv"));
+    const QString txtRpt = QDir(tmpRoot).filePath(QStringLiteral("t7_ser_report.txt"));
+
+    QString err;
+    CHECK_MSG(panel.exportCsvToFile(allCsv, &err), err);
+    CHECK(countLines(allCsv) == 21); // 1 header + 20 rows
+
+    CHECK_MSG(panel.exportErrorsCsvToFile(errCsv, &err), err);
+    CHECK(countLines(errCsv) == 5);  // 1 header + 4 error rows
+
+    panel.setErrorsOnly(true);
+    CHECK(panel.rowCount() == 4);
+    CHECK_MSG(panel.exportFilteredCsvToFile(fltCsv, &err), err);
+    CHECK(countLines(fltCsv) == 5);  // 1 header + 4 filtered rows
+
+    CHECK_MSG(panel.exportReportToFile(txtRpt, &err), err);
+    {
+        QFile rf(txtRpt);
+        CHECK(rf.open(QIODevice::ReadOnly));
+        const QByteArray raw = rf.readAll();
+        CHECK(raw.startsWith("\xEF\xBB\xBF")); // UTF-8 BOM for Win7 Notepad
+        CHECK(raw.contains("\r\n"));           // CRLF for Win7 Notepad
+        const QString text = QString::fromUtf8(raw.mid(3));
+        CHECK(text.contains(QStringLiteral("异常帧数: 4")));
+        CHECK(text.contains(QStringLiteral("校验错误 (Parity) : 2")));
+        CHECK(text.contains(QStringLiteral("帧格式错 (Framing): 1")));
+        CHECK(text.contains(QStringLiteral("总线中断 (BREAK)  : 1")));
+        // White-label check: never leak internal hardware model codes
+        CHECK(!text.contains(QStringLiteral("WD6522"), Qt::CaseInsensitive));
+        CHECK(!text.contains(QStringLiteral("WD7104"), Qt::CaseInsensitive));
+    }
+
+    // SPI errors-only & report
+    SpiDecoderConfig spiCfg;
+    spiCfg.enabled = true;
+    spiCfg.sclkCh = 0; spiCfg.mosiCh = 1; spiCfg.misoCh = 2; spiCfg.csCh = 3;
+    SpiDecodeResult spiRes;
+    spiRes.valid = true;
+    spiRes.sampleRate = 2000000.0;
+    spiRes.samplesPerSclk = 10.0;
+    for (int i = 0; i < 12; ++i) {
+        SpiDecodedWord w;
+        w.transactionId = i / 4;
+        w.startSample = quint64(i) * 100ULL;
+        w.endSample = w.startSample + 80ULL;
+        w.startTimeMs = double(i) * 0.05;
+        w.endTimeMs = w.startTimeMs + 0.04;
+        w.hasMosi = true; w.mosiValue = quint32(0x10 + i);
+        w.hasMiso = true; w.misoValue = quint32(0xA0 + i);
+        w.bitCount = (i == 5) ? 5 : 8;
+        if (i == 5) w.incompleteWord = true;
+        if (i == 9) w.clkGlitchWarning = true;
+        spiRes.words.append(w);
+    }
+    panel.setPacketView(false);
+    panel.setErrorsOnly(false);
+    panel.setSpiDecodeResult(spiCfg, spiRes);
+    CHECK(panel.rowCount() == 12);
+
+    const QString spiErrCsv = QDir(tmpRoot).filePath(QStringLiteral("t7_spi_err.csv"));
+    const QString spiTxtRpt = QDir(tmpRoot).filePath(QStringLiteral("t7_spi_report.txt"));
+    CHECK_MSG(panel.exportErrorsCsvToFile(spiErrCsv, &err), err);
+    CHECK(countLines(spiErrCsv) == 3); // 1 header + 2 error words
+    CHECK_MSG(panel.exportReportToFile(spiTxtRpt, &err), err);
+    {
+        QFile rf(spiTxtRpt);
+        CHECK(rf.open(QIODevice::ReadOnly));
+        const QString text = QString::fromUtf8(rf.readAll().mid(3));
+        CHECK(text.contains(QStringLiteral("异常字数: 2")));
+        CHECK(text.contains(QStringLiteral("残缺字 (Incomplete): 1")));
+        CHECK(text.contains(QStringLiteral("时钟毛刺 (ClkGlitch): 1")));
+    }
+    std::printf("  filtered CSV, errors-only CSV & Win7 TXT report verified OK\n");
+}
+
+// ============================================================================
+// Test 8: Live ProtocolErrorMonitor Watchdog End-to-End (Zero-Disk Clean Traffic,
+//         Pre+Post v2 Capture, openSmbReplay Round-Trip, Cooldown & Quota, SPI)
+// ============================================================================
+void testLiveProtocolErrorMonitor(const QString &tmpRoot)
+{
+    std::printf("[T8] Testing live ProtocolErrorMonitor watchdog end-to-end...\n");
+
+    const QString monRoot = QDir(tmpRoot).filePath(QStringLiteral("live_mon_captures"));
+    WaveformModel model(nullptr, 8, true);
+
+    SerialDecoderConfig serCfg;
+    serCfg.enabled = true;
+    serCfg.protocol = SerialProtocol::UartTtl;
+    serCfg.differential = false;
+    serCfg.chA = 0;
+    serCfg.baudRate = 115200;
+    serCfg.dataBits = 8;
+    serCfg.parity = SerialParity::Even;
+    serCfg.stopBits = 1.0;
+    serCfg.thresholdV = 1.65;
+    serCfg.hysteresisV = 0.20;
+
+    ProtocolErrorMonitorConfig monCfg;
+    monCfg.saveRootDir = monRoot;
+    monCfg.preTriggerMs = 5.0;
+    monCfg.postTriggerMs = 10.0;
+    monCfg.cooldownMs = 400.0;
+    monCfg.maxSavedEvents = 2;
+    monCfg.maxDiskQuotaMB = 512;
+    monCfg.catchParityErr = true;
+    monCfg.catchFramingErr = true;
+    monCfg.catchBreak = true;
+    monCfg.saveAllEnabledChannels = true;
+
+    ProtocolErrorMonitor monitor;
+    QString err;
+    CHECK_MSG(monitor.start(&model, ProtocolBusKind::Serial, serCfg, SpiDecoderConfig(), monCfg, &err), err);
+    CHECK(monitor.isRunning());
+
+    // 8A. Clean UART traffic must produce ZERO disk writes & 0 captured events
+    {
+        auto &cd = model.channelWritable(0);
+        cd.sampleRate = 1000000.0;
+        cd.rangeVpp = 5.0;
+        cd.cardRange = 0;
+        cd.probe = 1.0;
+        model.setChannelEnabled(0, true);
+        const double sc = VoltageConverter::makeK(5.0, 1.0, 0);
+        QVector<qint16> clean(30000, qint16(std::round(3.3 / sc)));
+        cd.ring->writeAt(clean.constData(), quint32(clean.size()), 0ULL);
+        model.notifyDataArrived(0x01u, 0ULL, quint64(clean.size()));
+        CHECK(monitor.waitForPendingSaves(3000));
+        CHECK(monitor.events().isEmpty());
+        CHECK(QDir(monRoot).entryList(QDir::Dirs | QDir::NoDotAndDotDot).isEmpty());
+        CHECK(!QFileInfo::exists(QDir(monRoot).filePath(QStringLiteral("error_monitor_log.csv"))));
+    }
+
+    // 8B. Inject simulated Serial error -> verify v2 recording + openSmbReplay + re-decode round-trip
+    CHECK_MSG(monitor.injectSimulatedError(&model, &err), err);
+    CHECK(monitor.waitForPendingSaves(5000));
+    CHECK(monitor.events().size() == 1);
+    if (!monitor.events().isEmpty()) {
+        const ProtocolErrorEvent ev = monitor.events().first();
+        CHECK(ev.recordId > 0);
+        CHECK(ev.savedPoints > 5000);
+        CHECK(ev.errorOffsetSample > 0 && ev.errorOffsetSample < ev.savedPoints);
+        CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("record.json"))));
+        CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("seg-00000000.bin"))));
+        CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("seg-00000000.ovw"))));
+        CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("record.end"))));
+        CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("decoded_snippet.csv"))));
+        CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("error_event.json"))));
+        CHECK(QFileInfo::exists(QDir(monRoot).filePath(QStringLiteral("error_monitor_log.csv"))));
+
+        // Verify standard Replay reader opens the captured error recording cleanly with T=0 on error!
+        const auto recs = listSmbRecords(ev.recordDir);
+        CHECK(recs.size() == 1);
+        if (!recs.isEmpty()) {
+            const SmbReplayRecording rep = openSmbReplay(recs.first(), 0);
+            CHECK_MSG(rep.error.isEmpty(), rep.error);
+            CHECK(rep.complete);
+            CHECK(rep.totalPoints == ev.savedPoints);
+            CHECK(rep.info.finite);
+            CHECK(rep.info.triggerPoint == qint64(ev.errorOffsetSample));
+
+            // Re-decode saved v2 recording using exact record scales -> must reproduce the error!
+            std::array<SerialDecoder::ChannelScaling, 32> repScaling{};
+            for (int c = 0; c < 32; ++c) {
+                repScaling[size_t(c)].scale = rep.info.channelScaleVPerLsb(c);
+                repScaling[size_t(c)].offset = rep.info.channelOffsetV(c);
+            }
+            const double trigMs = double(rep.info.triggerPoint) * 1000.0 / rep.info.effectiveSampleRateHz();
+            const SerialDecodeResult redec = SerialDecoder::decodeSmbRecordingEx(
+                rep, serCfg, repScaling, trigMs, nullptr, nullptr, nullptr, false, true);
+            CHECK(redec.valid);
+            CHECK(redec.frameCount() >= 3ULL);
+            CHECK_MSG(redec.totalErrorFrameCount() >= 1ULL,
+                      QStringLiteral("re-decoded error frames=%1").arg(redec.totalErrorFrameCount()));
+        }
+    }
+
+    // 8C. Inject 2 more errors -> maxSavedEvents == 2 must cap cleanly and set quotaReached!
+    CHECK_MSG(monitor.injectSimulatedError(&model, &err), err);
+    CHECK(monitor.waitForPendingSaves(5000));
+    CHECK(monitor.events().size() == 2);
+
+    CHECK_MSG(monitor.injectSimulatedError(&model, &err), err);
+    CHECK(monitor.waitForPendingSaves(5000));
+    CHECK(monitor.events().size() == 2);
+    CHECK(monitor.currentStats().quotaReached);
+
+    const QString exportCsv = QDir(tmpRoot).filePath(QStringLiteral("t8_mon_summary.csv"));
+    CHECK_MSG(monitor.exportSessionLogCsv(exportCsv, &err), err);
+    CHECK(QFileInfo(exportCsv).size() > 80);
+    monitor.stop();
+    CHECK(!monitor.isRunning());
+
+    // 8D. SPI live monitor end-to-end
+    const QString spiMonRoot = QDir(tmpRoot).filePath(QStringLiteral("live_mon_spi"));
+    WaveformModel spiModel(nullptr, 8, true);
+    SpiDecoderConfig spiCfg;
+    spiCfg.enabled = true;
+    spiCfg.sclkCh = 0; spiCfg.mosiCh = 1; spiCfg.misoCh = 2; spiCfg.csCh = 3;
+    spiCfg.setSpiMode(0);
+    spiCfg.wordBits = 8;
+
+    ProtocolErrorMonitorConfig spiMonCfg;
+    spiMonCfg.saveRootDir = spiMonRoot;
+    spiMonCfg.preTriggerMs = 4.0;
+    spiMonCfg.postTriggerMs = 8.0;
+    spiMonCfg.cooldownMs = 200.0;
+    spiMonCfg.maxSavedEvents = 10;
+    spiMonCfg.catchIncompleteWord = true;
+    spiMonCfg.catchClkGlitch = true;
+
+    ProtocolErrorMonitor spiMonitor;
+    CHECK_MSG(spiMonitor.start(&spiModel, ProtocolBusKind::Spi, SerialDecoderConfig(), spiCfg, spiMonCfg, &err), err);
+    CHECK_MSG(spiMonitor.injectSimulatedError(&spiModel, &err), err);
+    CHECK(spiMonitor.waitForPendingSaves(5000));
+    CHECK(spiMonitor.events().size() == 1);
+    if (!spiMonitor.events().isEmpty()) {
+        const ProtocolErrorEvent ev = spiMonitor.events().first();
+        CHECK(ev.busKind == ProtocolBusKind::Spi);
+        const auto recs = listSmbRecords(ev.recordDir);
+        CHECK(recs.size() == 1);
+        if (!recs.isEmpty()) {
+            const SmbReplayRecording rep = openSmbReplay(recs.first(), 0);
+            CHECK_MSG(rep.error.isEmpty(), rep.error);
+            std::array<SpiDecoder::ChannelScaling, 32> repScaling{};
+            for (int c = 0; c < 32; ++c) {
+                repScaling[size_t(c)].scale = rep.info.channelScaleVPerLsb(c);
+                repScaling[size_t(c)].offset = rep.info.channelOffsetV(c);
+            }
+            const SpiDecodeResult redec = SpiDecoder::decodeSmbRecordingEx(
+                rep, spiCfg, repScaling, 0.0, nullptr, nullptr, nullptr, false, true);
+            CHECK(redec.valid);
+            CHECK(redec.totalErrorWordCount() >= 1ULL);
+        }
+    }
+    spiMonitor.stop();
+    std::printf("  live error monitor (clean=0 writes, Serial+SPI capture, v2 Replay round-trip, quota) OK\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -767,6 +1218,9 @@ int main(int argc, char **argv)
     testIdlePruningAndFastCancel(tmp.path());
     testPagedStoreScaleAndUi(tmp.path());
     testOpenSmbReplay500Segments(tmp.path());
+    testAutoCacheAndForceReparse(tmp.path());
+    testExportFilteredAndReport(tmp.path());
+    testLiveProtocolErrorMonitor(tmp.path());
 
     std::printf("\n=================================================\n");
     std::printf("  protocol_engine_test: PASSED=%d  FAILED=%d\n", g_pass, g_fail);

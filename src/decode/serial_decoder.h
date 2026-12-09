@@ -131,6 +131,7 @@ public:
     void begin(int busId, const SerialDecoderConfig &cfg, double sampleRate, double baseTimeMs = 0.0);
     // 可选：启用紧凑流式回调（每批 4096 帧推送，零大内存 QVector 累积）
     void setCompactSink(CompactFrameSink sink);
+    void flushCompactSink() { flushCompactBatch(); }
     // 喂入单端 (pos) 或差分 (pos - neg) 物理电压块
     void feed(const double *pos, const double *neg, int count, quint64 firstGlobalSample,
               const std::atomic_bool *cancel = nullptr);
@@ -272,7 +273,8 @@ SerialDecodeResult decodeSmbRecordingEx(
     const std::atomic_bool *cancel = nullptr,
     const std::function<void(const FullDecodeProgressInfo &info)> &onProgress = nullptr,
     const std::function<void(const std::shared_ptr<const SerialDecodeStore> &store)> &onStoreReady = nullptr,
-    bool usePersistentCache = true);
+    bool usePersistentCache = true,
+    bool forceReparse = false);
 
 // 测试/验证辅助：合成协议物理波形（支持 UART/232/485 差分+高阻噪声+毛刺/422 双工）
 void synthesizeTestWaveform(SerialProtocol protocol,

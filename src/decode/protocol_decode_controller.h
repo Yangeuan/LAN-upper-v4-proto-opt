@@ -6,6 +6,7 @@
 
 #include <QFutureWatcher>
 #include <QObject>
+#include <QSet>
 #include <QTimer>
 #include <array>
 #include <atomic>
@@ -57,7 +58,7 @@ public:
     void runWindowDecode();
     void handleAutoThreshold();
     void handleAutoBaud();
-    void startFullRecordDecode();
+    void startFullRecordDecode(bool forceReparse = false);
     void cancelFullRecordDecode();
     void onReplayRecordChanged(const QString &directory, quint64 recordId, quint32 round);
     void applyCurrentOverlayToWidget(WaveformWidget *w, bool isLive) const;
@@ -294,6 +295,7 @@ private:
 
     quint64 m_cacheHits = 0;
     quint64 m_cacheMisses = 0;
+    QSet<QString> m_knownDiskCacheMissKeys;
 };
 
 #endif // PROTOCOL_DECODE_CONTROLLER_H

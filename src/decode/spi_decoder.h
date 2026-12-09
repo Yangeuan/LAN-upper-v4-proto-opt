@@ -165,6 +165,7 @@ public:
     // 可选：启用紧凑外存流式回调（零 QString 预拼接、零百 GB OOM）
     void setCompactSinks(CompactWordSink wordSink, CompactTxSink txSink,
                          quint64 initialGlobalWordIdx = 0, quint32 initialTxId = 0);
+    void flushCompactSink() { flushCompactBatches(); }
     // mosi / miso / cs 传 nullptr 表示该信号未启用
     void feed(const double *sclk,
               const double *mosi,
@@ -316,7 +317,8 @@ SpiDecodeResult decodeSmbRecordingEx(
     const std::atomic_bool *cancel = nullptr,
     const std::function<void(const SerialDecoder::FullDecodeProgressInfo &info)> &onProgress = nullptr,
     const std::function<void(const std::shared_ptr<const SpiDecodeStore> &store)> &onStoreReady = nullptr,
-    bool usePersistentCache = true);
+    bool usePersistentCache = true,
+    bool forceReparse = false);
 
 struct SpiSynthTransaction {
     QVector<quint32> mosiWords;

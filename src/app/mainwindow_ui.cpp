@@ -9,6 +9,7 @@
 #include "plotarea.h"
 #include "protocol_decode_controller.h"
 #include "protocol_dock_widget.h"
+#include "protocol_error_monitor.h"
 #include "protocol_panel.h"
 #include "record_replay_dialog.h"
 #include "replay_timeline_bar.h"
@@ -27,6 +28,7 @@
 #include <QDir>
 #include <QDockWidget>
 #include <QDoubleSpinBox>
+#include <QFileDialog>
 #include <QFocusEvent>
 #include <QFormLayout>
 #include <QFrame>
@@ -39,6 +41,7 @@
 #include <QLocale>
 #include <QMenu>
 #include <QMenuBar>
+#include <QMessageBox>
 #include <QPixmap>
 #include <QPushButton>
 #include <QResizeEvent>
@@ -1164,11 +1167,17 @@ void MainWindow::setupUi()
                 [this](SerialDecoderConfig cfg) {
             cfg.enabled = !m_protocolDock->isHidden() && m_reservedDecodeBus == DecodeBus::Serial;
             m_protocolController->setConfig(cfg, false);
+            if (m_errorMonitor && m_errorMonitor->isRunning())
+                m_errorMonitor->updateProtocolConfig(m_protocolController->activeBus(),
+                                                     cfg, m_protocolController->spiConfig());
         });
         connect(m_protocolDockWidget, &ProtocolDockWidget::spiConfigChanged, this,
                 [this](SpiDecoderConfig cfg) {
             cfg.enabled = !m_protocolDock->isHidden() && m_reservedDecodeBus == DecodeBus::Spi;
             m_protocolController->setSpiConfig(cfg, false);
+            if (m_errorMonitor && m_errorMonitor->isRunning())
+                m_errorMonitor->updateProtocolConfig(m_protocolController->activeBus(),
+                                                     m_protocolController->config(), cfg);
         });
         connect(m_protocolDockWidget, &ProtocolDockWidget::serialAutoThresholdRequested,
                 m_protocolController, &ProtocolDecodeController::handleAutoThreshold);
@@ -1176,10 +1185,125 @@ void MainWindow::setupUi()
                 m_protocolController, &ProtocolDecodeController::handleAutoThreshold);
         connect(m_protocolDockWidget, &ProtocolDockWidget::serialAutoBaudRequested,
                 m_protocolController, &ProtocolDecodeController::handleAutoBaud);
-        connect(m_protocolDockWidget, &ProtocolDockWidget::serialFullRecordDecodeRequested,
-                m_protocolController, &ProtocolDecodeController::startFullRecordDecode);
+        connect(m_protocolDockWidget, &ProtocolDockWidget::serialFullRecordDecodeRequested, this, [this]() {
+            if (m_protocolController) m_protocolController->startFullRecordDecode(false);
+        });
+        connect(m_protocolDockWidget, &ProtocolDockWidget::serialFullRecordForceReparseRequested, this, [this]() {
+            if (m_protocolController) m_protocolController->startFullRecordDecode(true);
+        });
         connect(m_protocolDockWidget, &ProtocolDockWidget::serialFullRecordCancelRequested,
                 m_protocolController, &ProtocolDecodeController::cancelFullRecordDecode);
+        connect(m_protocolDockWidget, &ProtocolDockWidget::exportResultsRequested, this,
+                [this](QWidget *anchor) {
+            if (ProtocolPanel *pp = currentProtocolPanel())
+                pp->showExportMenu(anchor);
+        });
+
+        if (m_errorMonitor) {
+            connect(m_errorMonitor, &ProtocolErrorMonitor::runningChanged,
+                    m_protocolDockWidget, &ProtocolDockWidget::setMonitorRunning);
+            connect(m_errorMonitor, &ProtocolErrorMonitor::statsUpdated,
+                    m_protocolDockWidget, &ProtocolDockWidget::updateMonitorStats);
+            connect(m_errorMonitor, &ProtocolErrorMonitor::eventCaptured, this,
+                    [this](const ProtocolErrorEvent &ev) {
+                if (m_protocolDockWidget) m_protocolDockWidget->appendMonitorEvent(ev);
+                statusBar()->showMessage(
+                    QStringLiteral("异常监控已抓捕 #%1：%2（已存为标准记录 %3）")
+                        .arg(ev.eventIndex).arg(ev.summary).arg(ev.recordId), 5000);
+            });
+            connect(m_errorMonitor, &ProtocolErrorMonitor::monitorError, this,
+                    [this](const QString &msg) {
+                statusBar()->showMessage(QStringLiteral("异常监控提示：%1").arg(msg), 5000);
+            });
+
+            connect(m_protocolDockWidget, &ProtocolDockWidget::monitorToggleRequested, this,
+                    [this](bool start) {
+                if (!m_errorMonitor) return;
+                if (!start) {
+                    m_errorMonitor->stop();
+                    statusBar()->showMessage(QStringLiteral("已停止示波模式协议异常监控"), 3000);
+                    return;
+                }
+                QString err;
+                const ProtocolBusKind bus = m_protocolController->activeBus();
+                const bool ok = m_errorMonitor->start(
+                    m_model, bus, m_protocolController->config(), m_protocolController->spiConfig(),
+                    m_protocolDockWidget->monitorConfig(), &err);
+                if (!ok) {
+                    QMessageBox::warning(this, QStringLiteral("无法启动异常监控"), err);
+                } else {
+                    statusBar()->showMessage(
+                        QStringLiteral("示波异常监控已启动（正常零落盘，命中异常自动保存前后波形片段）"), 4000);
+                }
+            });
+
+            connect(m_protocolDockWidget, &ProtocolDockWidget::monitorSimulateErrorRequested, this, [this]() {
+                if (!m_errorMonitor || !m_model) return;
+                const ProtocolBusKind bus = m_protocolController->activeBus();
+                if (!m_errorMonitor->isRunning()) {
+                    QString err;
+                    if (!m_errorMonitor->start(m_model, bus,
+                                               m_protocolController->config(),
+                                               m_protocolController->spiConfig(),
+                                               m_protocolDockWidget->monitorConfig(), &err)) {
+                        QMessageBox::warning(this, QStringLiteral("模拟测试启动失败"), err);
+                        return;
+                    }
+                }
+                QString err;
+                if (!m_errorMonitor->injectSimulatedError(m_model, &err)) {
+                    QMessageBox::warning(this, QStringLiteral("模拟注入失败"), err);
+                    return;
+                }
+                const quint32 reqMask = (bus == ProtocolBusKind::Spi)
+                    ? m_protocolController->spiConfig().requiredChannelMask()
+                    : m_protocolController->config().requiredChannelMask();
+                if (WaveformWidget *w = m_plotArea ? m_plotArea->activeWidget() : nullptr) {
+                    w->setChannelMask(w->channelMask() | reqMask);
+                    w->update();
+                }
+                m_protocolController->scheduleDecode();
+                statusBar()->showMessage(
+                    QStringLiteral("已向示波画布注入含协议错误的模拟波形，监控器正在自动抓取并保存..."), 4000);
+            });
+
+            connect(m_protocolDockWidget, &ProtocolDockWidget::monitorReplayEventRequested, this,
+                    [this](const QString &recordDir, ProtocolBusKind busKind) {
+                QString err;
+                if (!openStoredRecordAt(recordDir, 0, true, &err)) {
+                    QMessageBox::warning(this, QStringLiteral("无法打开异常片段"), err);
+                    return;
+                }
+                selectDecodeBus(busKind == ProtocolBusKind::Spi ? DecodeBus::Spi : DecodeBus::Serial,
+                                busKind == ProtocolBusKind::Spi ? QStringLiteral("SPI") : QStringLiteral("串口"));
+                if (m_protocolController)
+                    m_protocolController->scheduleDecode();
+                statusBar()->showMessage(
+                    QStringLiteral("已打开异常抓捕波形（T=0 已对齐异常发生时刻，可放大或全段解码核验）"), 5000);
+            });
+
+            connect(m_protocolDockWidget, &ProtocolDockWidget::monitorExportLogRequested, this, [this]() {
+                if (!m_errorMonitor) return;
+                if (m_errorMonitor->events().isEmpty()) {
+                    QMessageBox::information(this, QStringLiteral("暂无捕获事件"),
+                                             QStringLiteral("本次监控会话尚未捕获到异常事件。"));
+                    return;
+                }
+                const QString path = QFileDialog::getSaveFileName(
+                    this, QStringLiteral("导出异常监控捕获总表"),
+                    QStringLiteral("error_monitor_summary.csv"),
+                    QStringLiteral("CSV 文件 (*.csv)"));
+                if (path.isEmpty()) return;
+                QString err;
+                if (!m_errorMonitor->exportSessionLogCsv(path, &err))
+                    QMessageBox::warning(this, QStringLiteral("导出失败"), err);
+            });
+
+            connect(m_protocolDockWidget, &ProtocolDockWidget::monitorClearEventsRequested, this, [this]() {
+                if (m_errorMonitor) m_errorMonitor->clearEvents();
+                if (m_protocolDockWidget) m_protocolDockWidget->clearMonitorEvents();
+            });
+        }
     }
 
     auto bindProtoJump = [this](ProtocolPanel *pp, PlotArea *area) {
