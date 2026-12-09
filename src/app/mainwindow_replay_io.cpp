@@ -1,0 +1,1409 @@
+#include "MainWindow.h"
+
+#include "dataparser.h"
+#include "datasource.h"
+#include "parameterpanel.h"
+#include "plotarea.h"
+#include "protocol.h"
+#include "record_replay_dialog.h"
+#include "scope_dsp.h"
+#include "scope_icons.h"
+#include "scope_thread_pools.h"
+#include "smb_record_reader.h"
+#include "tdms_writer.h"
+#include "voltageconverter.h"
+#include "waveformwidget.h"
+
+#include <QComboBox>
+#include <QDateTime>
+#include <QDir>
+#include <QDockWidget>
+#include <QEventLoop>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFutureWatcher>
+#include <QLabel>
+#include <QMessageBox>
+#include <QPainter>
+#include <QProgressDialog>
+#include <QSaveFile>
+#include <QSettings>
+#include <QSignalBlocker>
+#include <QStackedWidget>
+#include <QStatusBar>
+#include <QTextStream>
+#include <QTreeWidget>
+#include <QTreeWidgetItem>
+#include <QtConcurrentRun>
+#include <QtMath>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <vector>
+
+namespace {
+double pickNiceVoltPerDiv(double maxAbs)
+{
+    if (!std::isfinite(maxAbs) || maxAbs <= 0.0) return 1.0;
+    const double rawDiv = maxAbs / 3.0;
+    const double decade = std::pow(10.0, std::floor(std::log10(rawDiv)));
+    for (double m : {1.0, 2.0, 5.0, 10.0}) {
+        const double cand = m * decade;
+        if (cand >= rawDiv * (1.0 - 1e-6))
+            return qBound(0.001, cand, 10000.0);
+    }
+    return qBound(0.001, 10.0 * decade, 10000.0);
+}
+} // namespace
+
+void MainWindow::save()
+{
+    if (m_stack->currentWidget() == m_replayPage && m_replayBrowser->currentWidget() == m_recordPanel) {
+        m_recordPanel->exportSelectedCapture();
+        return;
+    }
+    WaveformModel *model = currentModel();
+    if (!model) return;
+
+    QString path = QFileDialog::getSaveFileName(this,
+        QStringLiteral("导出原始波形"),
+        QString("scope_%1.bin").arg(QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss")),
+        QStringLiteral("波形二进制文件 (*.bin)"));
+    if (path.isEmpty()) return;
+
+    QVector<int> chs;
+    const auto &capture = model->completedCapture();
+    int sampleCount = capture.received ? capture.received : WD_RING_SAMPLES;
+    QVector<QVector<qint16>> data(model->numChannels());
+    quint64 commonStart = 0;
+    quint64 commonEnd = std::numeric_limits<quint64>::max();
+    bool indexed = false;
+    if (model == m_model && !model->completedCapture().received) {
+        for (int ch = 0; ch < model->numChannels(); ++ch) {
+            const ChannelData &cd = model->channel(ch);
+            if (!cd.offlineData && cd.ring && cd.ring->indexed()) {
+                indexed = true;
+                break;
+            }
+        }
+    }
+    for (int ch = 0; ch < model->numChannels(); ++ch) {
+        const ChannelData &cd = model->channel(ch);
+        if (indexed && cd.ring && cd.ring->indexed()) {
+            const auto spans = cd.ring->pointSpans(cd.ring->firstPoint(), cd.ring->endPoint());
+            if (spans.isEmpty()) continue;
+            commonStart = qMax(commonStart, spans.last().first);
+            commonEnd = qMin(commonEnd, spans.last().end);
+        } else if (!cd.offlineData && cd.ring && cd.ring->available() > 0) {
+            const int avail = int(cd.ring->available());
+            data[ch].resize(avail);
+            const int n = int(cd.ring->readWindowBack(data[ch].data(), quint32(avail)));
+            data[ch].resize(n);
+            if (n <= 0) continue;
+            chs.append(ch);
+            sampleCount = qMin(sampleCount, n);
+            continue;
+        } else if (cd.samples.isEmpty()) {
+            continue;
+        }
+        chs.append(ch);
+        if (!indexed || !cd.ring || !cd.ring->indexed())
+            sampleCount = qMin(sampleCount, cd.samples.size());
+    }
+    if (chs.isEmpty()) {
+        statusBar()->showMessage(QStringLiteral("无数据可保存"), 2000);
+        return;
+    }
+    if (indexed && commonEnd != std::numeric_limits<quint64>::max()) {
+        if (commonEnd <= commonStart) {
+            statusBar()->showMessage(QStringLiteral("各通道没有共同的连续样点区间"), 4000);
+            return;
+        }
+        sampleCount = int(qMin<quint64>(sampleCount, commonEnd - commonStart));
+        for (int ch : chs) {
+            const auto *ringPtr = model->channel(ch).ring.get();
+            if (!ringPtr || !ringPtr->indexed()) continue;
+            const auto spans = ringPtr->pointSpans(commonEnd - sampleCount, commonEnd);
+            data[ch].resize(sampleCount);
+            if (spans.size() != 1 || ringPtr->readPoints(data[ch].data(), spans.first()) != quint32(sampleCount)) {
+                statusBar()->showMessage(QStringLiteral("连续区间读取失败"), 4000);
+                return;
+            }
+        }
+    }
+
+    WdFileHdr hdr;
+    std::memset(&hdr, 0, sizeof(hdr));
+    hdr.magic      = WD_MAGIC_FILE;
+    hdr.version    = WD_FILE_VERSION;
+    hdr.headerSize = WD_FILE_HDR_SIZE;
+    hdr.sampCount  = static_cast<uint32_t>(sampleCount);
+    const qint64 channelBytes = qint64(sampleCount) * sizeof(qint16);
+    quint64 offset = WD_FILE_HDR_SIZE;
+    for (int ch : chs) {
+        hdr.chMask |= 1u << ch;
+        hdr.chOffset[ch] = offset;
+        offset += channelBytes;
+        hdr.sps[ch]      = model->channel(ch).sampleRate;
+        hdr.rangeVpp[ch] = model->channel(ch).rangeVpp;
+        hdr.probe[ch]    = model->channel(ch).probe;
+        hdr.rsvd[0] = model->channel(ch).cardRange;
+    }
+    if (capture.received && sampleCount == capture.received)
+        DataParser::writeWaveFileTrigger(hdr, capture.trigger);
+    else if (model == m_replayModel && m_replayFileTriggerValid)
+        DataParser::writeWaveFileTrigger(hdr, m_replayFileTrigger);
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        QMessageBox::warning(this, QStringLiteral("保存失败"),
+                             QStringLiteral("无法写入文件：%1").arg(file.errorString()));
+        return;
+    }
+    bool written = file.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr)) == sizeof(hdr);
+    for (int ch : chs) {
+        if (!written) break;
+        const ChannelData &cd = model->channel(ch);
+        const auto &source = data.at(ch).isEmpty() ? cd.samples : data.at(ch);
+        const auto *samples = source.constData() + (source.size() - sampleCount);
+        written = file.write(reinterpret_cast<const char*>(samples), channelBytes) == channelBytes;
+    }
+    if (!written || !file.commit()) {
+        QMessageBox::warning(this, QStringLiteral("保存失败"), file.errorString());
+        return;
+    }
+
+    statusBar()->showMessage(
+        QStringLiteral("已保存：%1（%2 通道，%3 点/通道）")
+            .arg(path).arg(chs.size()).arg(sampleCount), 5000);
+    appendLog(QStringLiteral("保存文件：%1").arg(path));
+}
+
+namespace {
+struct ExportChannelSnap {
+    int ch = 0;
+    QString headerName;
+    QString tdmsName;
+    QString unit = QStringLiteral("V");
+    QVector<qint16> raw;        // O(1) 隐式共享（来自 cd.samples）或环形缓冲快照
+    QVector<double> processed;  // 仅 Average/Envelope/HiRes 等存在 processedSamples 时使用
+    ChannelConditionParams cparams;
+    AcqProcessMode procMode = AcqProcessMode::Sample;
+    double sampleRate = 0.0;
+    bool hasGlobalMean = false;
+    double globalMeanCode = 0.0;
+
+    int totalPoints() const
+    {
+        return !processed.isEmpty() ? processed.size() : raw.size();
+    }
+
+    bool canExportInt16Tdms() const
+    {
+        if (!processed.isEmpty()) return false;
+        if (procMode != AcqProcessMode::Sample && procMode != AcqProcessMode::PeakDetect) return false;
+        if (cparams.coupling == CouplingMode::GND) return false;
+        if (cparams.coupling == CouplingMode::AC && !cparams.hardwareAcApplied) return false;
+        if (cparams.bwLimitHz > 0) return false;
+        return !raw.isEmpty();
+    }
+};
+
+QVector<ExportChannelSnap> snapshotChannelsForExport(const WaveformModel *model,
+                                                     const QList<int> &chs,
+                                                     double &outSampleRate,
+                                                     double &outT0Point,
+                                                     int &outCommonPoints)
+{
+    QVector<ExportChannelSnap> snaps;
+    snaps.reserve(chs.size());
+    outSampleRate = 0.0;
+    outCommonPoints = std::numeric_limits<int>::max();
+    const auto &completed = model->completedCapture();
+    outT0Point = completed.received ? completed.triggerPointExact : 0.0;
+    if (completed.received && completed.sampleRate > 0)
+        outSampleRate = double(completed.sampleRate);
+
+    for (int ch : chs) {
+        if (ch < 0 || ch >= model->numChannels()) continue;
+        const auto &cd = model->channel(ch);
+        ExportChannelSnap snap;
+        snap.ch = ch;
+        snap.headerName = QStringLiteral("%1(%2)").arg(cd.displayName(ch), cd.unit);
+        snap.tdmsName = QStringLiteral("CH%1").arg(ch);
+        snap.unit = cd.unit.isEmpty() ? QStringLiteral("V") : cd.unit;
+        snap.procMode = model->acqProcessMode();
+
+        if (completed.received && (completed.mask & (1u << ch))) {
+            snap.sampleRate = completed.sampleRate > 0 ? double(completed.sampleRate) : cd.sampleRate;
+            if (!cd.processedSamples.isEmpty()) {
+                snap.processed = cd.processedSamples;
+            } else if (!cd.samples.isEmpty()) {
+                const int avail = qMin(completed.points, cd.samples.size());
+                snap.raw = (avail == cd.samples.size()) ? cd.samples : cd.samples.mid(0, avail);
+                snap.cparams = cd.conditionParams((completed.hwAcMask & (1u << ch)) != 0, completed.sampleRate);
+                snap.cparams.rangeVpp = VoltageConverter::nominalRangeForCode(completed.channels.range_code[ch]);
+                snap.cparams.cardRange = completed.cardRange;
+                snap.hasGlobalMean = completed.hasMeanCode[ch];
+                snap.globalMeanCode = completed.meanCode[ch];
+            }
+        } else {
+            snap.sampleRate = cd.sampleRate;
+            snap.cparams = cd.conditionParams(cd.hwAcCoupled);
+            if (!cd.offlineData && cd.ring && cd.ring->available() > 0) {
+                quint32 count = cd.ring->available();
+                if (cd.ring->indexed()) {
+                    const quint64 end = cd.ring->endPoint();
+                    const auto spans = cd.ring->pointSpans(end > count ? end - count : 0, end);
+                    if (!spans.isEmpty()) count = quint32(spans.last().end - spans.last().first);
+                }
+                snap.raw.resize(int(count));
+                snap.raw.resize(int(cd.ring->readWindowBack(snap.raw.data(), count)));
+            } else if (!cd.samples.isEmpty()) {
+                snap.raw = cd.samples; // O(1) 隐式共享，零拷贝，保留完整长度（不截断尾部 1M！）
+            }
+        }
+        const int n = snap.totalPoints();
+        if (n <= 0) continue;
+        if (snap.sampleRate > 0.0 && outSampleRate <= 0.0) outSampleRate = snap.sampleRate;
+        outCommonPoints = qMin(outCommonPoints, n);
+        snaps.append(std::move(snap));
+    }
+    if (snaps.isEmpty()) outCommonPoints = 0;
+    return snaps;
+}
+
+inline void csvAppendUInt64(char *&p, quint64 v)
+{
+    static constexpr char kDig2[201] =
+        "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+        "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    char tmp[24];
+    char *e = tmp + 24;
+    while (v >= 100ULL) {
+        const unsigned idx = unsigned((v % 100ULL) * 2ULL);
+        v /= 100ULL;
+        e -= 2;
+        e[0] = kDig2[idx];
+        e[1] = kDig2[idx + 1];
+    }
+    if (v >= 10ULL) {
+        const unsigned idx = unsigned(v * 2ULL);
+        e -= 2;
+        e[0] = kDig2[idx];
+        e[1] = kDig2[idx + 1];
+    } else {
+        *--e = char('0' + v);
+    }
+    const size_t len = size_t(tmp + 24 - e);
+    std::memcpy(p, e, len);
+    p += len;
+}
+
+inline void csvAppendFixed6(char *&p, double val)
+{
+    static constexpr char kDig2[201] =
+        "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+        "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    if (!std::isfinite(val) || std::abs(val) >= 1e11) {
+        const int n = std::snprintf(p, 32, "%.6f", val);
+        if (n > 0) p += n;
+        return;
+    }
+    const qint64 scaled = llround(val * 1000000.0);
+    quint64 absS = 0;
+    if (scaled < 0) {
+        *p++ = '-';
+        absS = quint64(-scaled);
+    } else {
+        absS = quint64(scaled);
+    }
+    csvAppendUInt64(p, absS / 1000000ULL);
+    *p++ = '.';
+    const unsigned frac = unsigned(absS % 1000000ULL);
+    const unsigned p0 = (frac / 10000u) * 2u;
+    const unsigned p1 = ((frac / 100u) % 100u) * 2u;
+    const unsigned p2 = (frac % 100u) * 2u;
+    p[0] = kDig2[p0]; p[1] = kDig2[p0 + 1];
+    p[2] = kDig2[p1]; p[3] = kDig2[p1 + 1];
+    p[4] = kDig2[p2]; p[5] = kDig2[p2 + 1];
+    p += 6;
+}
+
+inline void csvAppendDoubleG7(char *&p, double val)
+{
+    if (!std::isfinite(val)) {
+        const int n = std::snprintf(p, 32, "%.7g", val);
+        if (n > 0) p += n;
+        return;
+    }
+    const double av = std::abs(val);
+    if (av == 0.0) {
+        *p++ = '0';
+        return;
+    }
+    if (av >= 1e-4 && av < 1e7) {
+        static constexpr double kPow10[11] = {
+            1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10
+        };
+        int e10 = 0;
+        if (av >= 1.0) {
+            if (av >= 1e3) e10 = (av >= 1e5) ? (av >= 1e6 ? 6 : 5) : (av >= 1e4 ? 4 : 3);
+            else           e10 = (av >= 1e2) ? 2 : (av >= 1e1 ? 1 : 0);
+        } else {
+            e10 = (av >= 1e-2) ? (av >= 1e-1 ? -1 : -2) : (av >= 1e-3 ? -3 : -4);
+        }
+        int fracDigits = 6 - e10;
+        quint64 rounded = quint64(llround(av * kPow10[fracDigits]));
+        if (rounded >= 10000000ULL) {
+            rounded /= 10ULL;
+            --fracDigits;
+            ++e10;
+        }
+        if (rounded == 0ULL) {
+            *p++ = '0';
+            return;
+        }
+        if (e10 >= 7) {
+            const int n = std::snprintf(p, 32, "%.7g", val);
+            if (n > 0) p += n;
+            return;
+        }
+        if (val < 0.0) *p++ = '-';
+        while (fracDigits > 0 && (rounded % 10ULL) == 0ULL) {
+            rounded /= 10ULL;
+            --fracDigits;
+        }
+        if (fracDigits <= 0) {
+            csvAppendUInt64(p, rounded);
+            return;
+        }
+        static constexpr quint64 kPow10U[11] = {
+            1ULL, 10ULL, 100ULL, 1000ULL, 10000ULL, 100000ULL,
+            1000000ULL, 10000000ULL, 100000000ULL, 1000000000ULL, 10000000000ULL
+        };
+        const quint64 div = kPow10U[fracDigits];
+        csvAppendUInt64(p, rounded / div);
+        *p++ = '.';
+        quint64 fr = rounded % div;
+        for (int d = fracDigits - 1; d >= 0; --d) {
+            p[d] = char('0' + (fr % 10ULL));
+            fr /= 10ULL;
+        }
+        p += fracDigits;
+        return;
+    }
+    const int n = std::snprintf(p, 32, "%.7g", val);
+    if (n > 0) p += n;
+}
+
+QString writeCsvSnapsStreamed(const QString &filePath,
+                              const QVector<ExportChannelSnap> &snaps,
+                              int lo, int hi,
+                              double sampleRate, double t0Point,
+                              const std::atomic_bool *cancel,
+                              const std::function<void(int)> &onPercent)
+{
+    if (snaps.isEmpty() || hi <= lo || sampleRate <= 0.0)
+        return QStringLiteral("无样点数据可导出");
+
+    const int numCh = snaps.size();
+    QVector<double> meanCodes(numCh, 0.0);
+    QVector<bool> needFullCond(numCh, false);
+    QVector<double> scales(numCh, 1.0);
+    QVector<double> offsets(numCh, 0.0);
+    QVector<bool> isGnd(numCh, false);
+    for (int i = 0; i < numCh; ++i) {
+        const auto &s = snaps.at(i);
+        scales[i] = ScopeDsp::effectiveScale(s.cparams);
+        offsets[i] = s.cparams.offsetV;
+        isGnd[i] = (s.cparams.coupling == CouplingMode::GND);
+        if (!s.processed.isEmpty()) continue;
+        const bool softAc = (!isGnd[i] && s.cparams.coupling == CouplingMode::AC && !s.cparams.hardwareAcApplied);
+        const bool hasFilter = (s.cparams.bwLimitHz > 0 && s.cparams.sampleRate > 0.0) ||
+                               (s.procMode == AcqProcessMode::HiRes);
+        if (hasFilter) {
+            needFullCond[i] = true;
+        } else if (softAc) {
+            if (s.hasGlobalMean) {
+                meanCodes[i] = s.globalMeanCode;
+            } else if (!s.raw.isEmpty()) {
+                qint64 sum = 0;
+                const qint16 *ptr = s.raw.constData();
+                for (int k = 0; k < s.raw.size(); ++k) sum += ptr[k];
+                meanCodes[i] = double(sum) / double(s.raw.size());
+            }
+            offsets[i] = -meanCodes[i] * scales[i];
+        }
+    }
+
+    QSaveFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly))
+        return file.errorString();
+
+    QByteArray header;
+    header.reserve(512);
+    header.append(QStringLiteral("# 加固型分布式存储示波器 CSV 导出\n").toUtf8());
+    header.append(QStringLiteral("# 采样率_Hz: %1\n").arg(sampleRate, 0, 'f', 3).toUtf8());
+    header.append(QStringLiteral("# 总点数: %1\n").arg(hi - lo).toUtf8());
+    header.append("Time_ms");
+    for (const auto &s : snaps) {
+        header.append(',');
+        header.append(s.headerName.toUtf8());
+    }
+    header.append('\n');
+    if (file.write(header) != header.size()) {
+        file.cancelWriting();
+        return file.errorString();
+    }
+
+    const double dtMs = 1000.0 / sampleRate;
+    constexpr int kChunkPts = 65536;
+    const int totalPts = hi - lo;
+    int lastPct = -1;
+
+    constexpr size_t kOutBufSize = 2 * 1024 * 1024;
+    const size_t kFlushWatermark = kOutBufSize - size_t(numCh * 32 + 128);
+    std::vector<char> outBuf(kOutBufSize);
+    char *bufStart = outBuf.data();
+    char *p = bufStart;
+
+    auto flushBuf = [&]() -> bool {
+        if (p == bufStart) return true;
+        const qint64 len = qint64(p - bufStart);
+        p = bufStart;
+        return file.write(bufStart, len) == len;
+    };
+
+    QVector<QVector<double>> chunkPhys(numCh);
+    QVector<const double *> procPtrs(numCh, nullptr);
+    QVector<const qint16 *> rawPtrs(numCh, nullptr);
+    for (int i = 0; i < numCh; ++i) {
+        if (!snaps.at(i).processed.isEmpty()) procPtrs[i] = snaps.at(i).processed.constData();
+        else if (!snaps.at(i).raw.isEmpty()) rawPtrs[i] = snaps.at(i).raw.constData();
+    }
+
+    for (int chunkStart = lo; chunkStart < hi; chunkStart += kChunkPts) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+            file.cancelWriting();
+            return QStringLiteral("已取消");
+        }
+        const int chunkEnd = qMin(hi, chunkStart + kChunkPts);
+        const int cnt = chunkEnd - chunkStart;
+
+        for (int i = 0; i < numCh; ++i) {
+            const auto &s = snaps.at(i);
+            if (!s.processed.isEmpty() || !needFullCond[i]) continue;
+            int settle = 0;
+            if (s.cparams.bwLimitHz > 0 && s.cparams.sampleRate > 0.0)
+                settle = qBound(64, int(std::ceil(3.0 * s.cparams.sampleRate / double(s.cparams.bwLimitHz))), 16384);
+            else if (s.procMode == AcqProcessMode::HiRes)
+                settle = 32;
+            const int sliceLo = qMax(0, chunkStart - settle);
+            const int sliceHi = qMin(s.raw.size(), chunkEnd + 16);
+            QVector<double> tmp = ScopeDsp::conditionSamples(
+                s.raw.constData() + sliceLo, sliceHi - sliceLo, s.cparams);
+            if (s.procMode == AcqProcessMode::HiRes)
+                tmp = ScopeDsp::applyHiRes(tmp, qBound(4, s.raw.size() / 400, 16));
+            chunkPhys[i] = tmp.mid(chunkStart - sliceLo, cnt);
+        }
+
+        const double *scPtr = scales.constData();
+        const double *offPtr = offsets.constData();
+        const bool *gndPtr = isGnd.constData();
+        const bool *condPtr = needFullCond.constData();
+
+        for (int k = 0; k < cnt; ++k) {
+            if (size_t(p - bufStart) >= kFlushWatermark) {
+                if (!flushBuf()) {
+                    file.cancelWriting();
+                    return file.errorString();
+                }
+            }
+            const int idx = chunkStart + k;
+            const double tMs = (double(idx) - t0Point) * dtMs;
+            csvAppendFixed6(p, tMs);
+            for (int i = 0; i < numCh; ++i) {
+                *p++ = ',';
+                double val = 0.0;
+                if (procPtrs[i]) {
+                    val = procPtrs[i][idx];
+                } else if (condPtr[i]) {
+                    val = chunkPhys.at(i).constData()[k];
+                } else if (!gndPtr[i] && rawPtrs[i]) {
+                    val = double(rawPtrs[i][idx]) * scPtr[i] + offPtr[i];
+                }
+                csvAppendDoubleG7(p, val);
+            }
+            *p++ = '\n';
+        }
+        if (onPercent && totalPts > 0) {
+            const int pct = qBound(0, int((qint64(chunkEnd - lo) * 100LL) / totalPts), 100);
+            if (pct != lastPct) {
+                lastPct = pct;
+                onPercent(pct);
+            }
+        }
+    }
+    if (!flushBuf() || !file.commit())
+        return file.errorString();
+    return {};
+}
+} // namespace
+
+bool MainWindow::exportCsvToFile(const QString &filePath, quint64 firstPoint, quint64 endPoint,
+                                 bool hasRange, QString *errOut)
+{
+    WaveformModel *model = currentModel();
+    WaveformWidget *plot = activePlot();
+    if (!model || !plot) {
+        if (errOut) *errOut = QStringLiteral("没有可导出的视图");
+        return false;
+    }
+
+    QList<int> chs = displayedChannelsForPlot(model, plot);
+    if (chs.isEmpty()) chs = model->enabledChannels();
+    if (chs.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("没有可导出的通道数据");
+        return false;
+    }
+
+    double sampleRate = 0.0, t0Point = 0.0;
+    int commonPoints = 0;
+    const auto snaps = snapshotChannelsForExport(model, chs, sampleRate, t0Point, commonPoints);
+    if (snaps.isEmpty() || commonPoints <= 0 || sampleRate <= 0.0) {
+        if (errOut) *errOut = QStringLiteral("无样点数据可导出");
+        return false;
+    }
+
+    int lo = 0;
+    int hi = commonPoints;
+    if (hasRange) {
+        lo = qBound(0, int(qMin<quint64>(firstPoint, quint64(commonPoints))), commonPoints);
+        hi = qBound(lo, int(qMin<quint64>(endPoint, quint64(commonPoints))), commonPoints);
+    }
+    if (hi <= lo) {
+        if (errOut) *errOut = QStringLiteral("选定区间无样点");
+        return false;
+    }
+
+    const QString err = writeCsvSnapsStreamed(filePath, snaps, lo, hi, sampleRate, t0Point, nullptr, {});
+    if (!err.isEmpty()) {
+        if (errOut) *errOut = err;
+        return false;
+    }
+    return true;
+}
+
+void MainWindow::exportTdms()
+{
+    if (m_stack->currentWidget() == m_replayPage && m_replayBrowser->currentWidget() == m_recordPanel) {
+        m_recordPanel->exportSelectionTdms();
+        return;
+    }
+    auto *model = currentModel();
+    auto channels = displayedChannelsForPlot(model, activePlot());
+    if (channels.isEmpty()) channels = model->enabledChannels();
+    if (!model || channels.isEmpty()) {
+        statusBar()->showMessage(QStringLiteral("无样点数据可导出"), 5000);
+        return;
+    }
+    const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("导出 NI TDMS"),
+                                                       "scope.tdms", "NI TDMS (*.tdms)");
+    if (path.isEmpty()) return;
+
+    double sampleRate = 0.0, t0Point = 0.0;
+    int commonCount = 0;
+    const auto snaps = snapshotChannelsForExport(model, channels, sampleRate, t0Point, commonCount);
+    if (snaps.isEmpty() || commonCount <= 0) {
+        statusBar()->showMessage(QStringLiteral("无样点数据可导出"), 5000);
+        return;
+    }
+
+    bool allInt16 = true;
+    for (const auto &s : snaps) {
+        if (!s.canExportInt16Tdms()) { allInt16 = false; break; }
+    }
+
+    auto cancel = std::make_shared<std::atomic_bool>(false);
+    QProgressDialog dlg(QStringLiteral("正在导出 NI TDMS（%1 通道，%2 点/通道）...")
+                            .arg(snaps.size()).arg(commonCount),
+                        QStringLiteral("取消"), 0, 100, this);
+    dlg.setWindowTitle(QStringLiteral("导出 NI TDMS"));
+    dlg.setWindowModality(Qt::WindowModal);
+    dlg.setMinimumDuration(200);
+    connect(&dlg, &QProgressDialog::canceled, this, [cancel]() {
+        cancel->store(true, std::memory_order_relaxed);
+    });
+
+    QPointer<QProgressDialog> dlgPtr(&dlg);
+    QFutureWatcher<QString> watcher;
+    QEventLoop loop;
+    connect(&watcher, &QFutureWatcher<QString>::finished, &loop, &QEventLoop::quit);
+
+    watcher.setFuture(QtConcurrent::run(ScopeThreadPools::backgroundIoPool(),
+        [path, snaps, commonCount, allInt16, cancel, dlgPtr]() -> QString {
+            QVector<TdmsChannelDef> defs;
+            defs.reserve(snaps.size());
+            for (const auto &s : snaps) {
+                TdmsChannelDef def;
+                def.name = s.tdmsName;
+                def.unitString = s.unit;
+                def.sampleRateHz = s.sampleRate > 0.0 ? s.sampleRate : 1000000.0;
+                if (allInt16) {
+                    def.sampleType = TdmsSampleType::Int16;
+                    def.scaleVPerLsb = ScopeDsp::effectiveScale(s.cparams);
+                    def.offsetV = s.cparams.offsetV;
+                    def.applyNiLinearScale = true;
+                } else {
+                    def.sampleType = TdmsSampleType::Float64;
+                    def.applyNiLinearScale = false;
+                }
+                defs.append(def);
+            }
+
+            TdmsWriter writer;
+            TdmsFileMeta meta;
+            meta.author = QStringLiteral("WD6522 Scope V4");
+            QString error;
+            if (!writer.open(path, meta, QStringLiteral("Waveforms"), defs, &error))
+                return error.isEmpty() ? QStringLiteral("无法创建 TDMS 文件") : error;
+
+            constexpr int kSegPts = 1024 * 1024;
+            int lastPct = -1;
+            for (int off = 0; off < commonCount; off += kSegPts) {
+                if (cancel->load(std::memory_order_relaxed)) {
+                    writer.cancel();
+                    return QStringLiteral("已取消");
+                }
+                const int cnt = qMin(kSegPts, commonCount - off);
+                if (allInt16) {
+                    QVector<const qint16 *> ptrs;
+                    ptrs.reserve(snaps.size());
+                    for (const auto &s : snaps) {
+                        const int base = s.raw.size() - commonCount + off;
+                        ptrs.append(s.raw.constData() + base);
+                    }
+                    if (!writer.writeInt16Segment(ptrs, quint64(cnt), &error)) {
+                        writer.cancel();
+                        return error.isEmpty() ? QStringLiteral("TDMS 写入失败") : error;
+                    }
+                } else {
+                    QVector<QVector<double>> chunkVecs(snaps.size());
+                    QVector<const double *> ptrs;
+                    ptrs.reserve(snaps.size());
+                    for (int i = 0; i < snaps.size(); ++i) {
+                        const auto &s = snaps.at(i);
+                        if (!s.processed.isEmpty()) {
+                            const int base = s.processed.size() - commonCount + off;
+                            ptrs.append(s.processed.constData() + base);
+                        } else {
+                            const int base = s.raw.size() - commonCount + off;
+                            int settle = 0;
+                            if (s.cparams.bwLimitHz > 0 && s.cparams.sampleRate > 0.0)
+                                settle = qBound(64, int(std::ceil(3.0 * s.cparams.sampleRate / double(s.cparams.bwLimitHz))), 16384);
+                            else if (s.procMode == AcqProcessMode::HiRes)
+                                settle = 32;
+                            const int sliceLo = qMax(0, base - settle);
+                            const int sliceHi = qMin(s.raw.size(), base + cnt + 16);
+                            QVector<double> tmp = ScopeDsp::conditionSamples(
+                                s.raw.constData() + sliceLo, sliceHi - sliceLo, s.cparams);
+                            if (s.procMode == AcqProcessMode::HiRes)
+                                tmp = ScopeDsp::applyHiRes(tmp, qBound(4, s.raw.size() / 400, 16));
+                            chunkVecs[i] = tmp.mid(base - sliceLo, cnt);
+                            ptrs.append(chunkVecs[i].constData());
+                        }
+                    }
+                    if (!writer.writeDoubleSegment(ptrs, quint64(cnt), &error)) {
+                        writer.cancel();
+                        return error.isEmpty() ? QStringLiteral("TDMS 写入失败") : error;
+                    }
+                }
+                const int pct = qBound(0, int((qint64(off + cnt) * 100LL) / commonCount), 100);
+                if (pct != lastPct && dlgPtr) {
+                    lastPct = pct;
+                    QMetaObject::invokeMethod(dlgPtr, [dlgPtr, pct]() {
+                        if (dlgPtr) dlgPtr->setValue(pct);
+                    }, Qt::QueuedConnection);
+                }
+            }
+            if (!writer.close(&error))
+                return error.isEmpty() ? QStringLiteral("TDMS 收尾失败") : error;
+            return {};
+        }));
+    loop.exec();
+    dlg.close();
+
+    const QString error = watcher.result();
+    if (error == QLatin1String("已取消")) {
+        statusBar()->showMessage(QStringLiteral("已取消 TDMS 导出"), 3000);
+        return;
+    }
+    if (!error.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("TDMS 导出失败"), error);
+        return;
+    }
+    statusBar()->showMessage(QStringLiteral("已导出 NI TDMS（%1）：%2")
+                                 .arg(allInt16 ? QStringLiteral("Int16+线性标定") : QStringLiteral("Float64"), path),
+                             5000);
+}
+
+void MainWindow::exportCsv()
+{
+    if (m_stack->currentWidget() == m_replayPage && m_replayBrowser->currentWidget() == m_recordPanel) {
+        m_recordPanel->exportSelectionCsv();
+        return;
+    }
+    WaveformModel *model = currentModel();
+    WaveformWidget *plot = activePlot();
+    if (!model || !plot) return;
+
+    QList<int> chs = displayedChannelsForPlot(model, plot);
+    if (chs.isEmpty()) chs = model->enabledChannels();
+    quint64 availablePts = 0;
+    double rate = 500000.0;
+    if (!chs.isEmpty()) {
+        const auto &cd = model->channel(chs.first());
+        rate = model->completedCapture().received ? model->completedCapture().sampleRate : cd.sampleRate;
+        availablePts = !cd.samples.isEmpty() ? quint64(cd.samples.size())
+            : (cd.ring ? quint64(cd.ring->available()) : 0);
+    }
+
+    quint64 first = 0, end = availablePts;
+    bool hasRange = false;
+    const auto rangeMode = m_measureRangeCombo
+        ? static_cast<WaveformWidget::MeasureRange>(m_measureRangeCombo->currentIndex())
+        : WaveformWidget::MeasureRange::Whole;
+    if (rangeMode == WaveformWidget::MeasureRange::Cursors || rangeMode == WaveformWidget::MeasureRange::View) {
+        const auto pr = plot->pointRange(rangeMode, availablePts, rate);
+        if (pr.end > pr.first) {
+            first = pr.first;
+            end = pr.end;
+            hasRange = true;
+        }
+    } else if (availablePts > 200000) {
+        const auto choice = QMessageBox::question(
+            this, QStringLiteral("大数据量 CSV 导出"),
+            QStringLiteral("当前共有 %1 个样点/通道，是否只导出当前视窗可见区间？（选「否」导出全部样点）")
+                .arg(availablePts),
+            QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel);
+        if (choice == QMessageBox::Cancel) return;
+        if (choice == QMessageBox::Yes) {
+            const auto pr = plot->pointRange(WaveformWidget::MeasureRange::View, availablePts, rate);
+            if (pr.end > pr.first) { first = pr.first; end = pr.end; hasRange = true; }
+        }
+    }
+
+    const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("导出 CSV 表格"),
+        QStringLiteral("scope_%1.csv").arg(QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss")),
+        QStringLiteral("CSV 文件 (*.csv)"));
+    if (path.isEmpty()) return;
+
+    double sampleRate = 0.0, t0Point = 0.0;
+    int commonPoints = 0;
+    const auto snaps = snapshotChannelsForExport(model, chs, sampleRate, t0Point, commonPoints);
+    if (snaps.isEmpty() || commonPoints <= 0 || sampleRate <= 0.0) {
+        QMessageBox::warning(this, QStringLiteral("导出失败"), QStringLiteral("无样点数据可导出"));
+        return;
+    }
+    int lo = 0;
+    int hi = commonPoints;
+    if (hasRange) {
+        lo = qBound(0, int(qMin<quint64>(first, quint64(commonPoints))), commonPoints);
+        hi = qBound(lo, int(qMin<quint64>(end, quint64(commonPoints))), commonPoints);
+    }
+    if (hi <= lo) {
+        QMessageBox::warning(this, QStringLiteral("导出失败"), QStringLiteral("选定区间无样点"));
+        return;
+    }
+
+    auto cancel = std::make_shared<std::atomic_bool>(false);
+    QProgressDialog dlg(QStringLiteral("正在流式导出 CSV（%1 通道，%2 点/通道）...")
+                            .arg(snaps.size()).arg(hi - lo),
+                        QStringLiteral("取消"), 0, 100, this);
+    dlg.setWindowTitle(QStringLiteral("导出 CSV 表格"));
+    dlg.setWindowModality(Qt::WindowModal);
+    dlg.setMinimumDuration(200);
+    connect(&dlg, &QProgressDialog::canceled, this, [cancel]() {
+        cancel->store(true, std::memory_order_relaxed);
+    });
+
+    QPointer<QProgressDialog> dlgPtr(&dlg);
+    QFutureWatcher<QString> watcher;
+    QEventLoop loop;
+    connect(&watcher, &QFutureWatcher<QString>::finished, &loop, &QEventLoop::quit);
+
+    watcher.setFuture(QtConcurrent::run(ScopeThreadPools::backgroundIoPool(),
+        [path, snaps, lo, hi, sampleRate, t0Point, cancel, dlgPtr]() -> QString {
+            return writeCsvSnapsStreamed(path, snaps, lo, hi, sampleRate, t0Point, cancel.get(),
+                [dlgPtr](int pct) {
+                    if (!dlgPtr) return;
+                    QMetaObject::invokeMethod(dlgPtr, [dlgPtr, pct]() {
+                        if (dlgPtr) dlgPtr->setValue(pct);
+                    }, Qt::QueuedConnection);
+                });
+        }));
+    loop.exec();
+    dlg.close();
+
+    const QString err = watcher.result();
+    if (err == QLatin1String("已取消")) {
+        statusBar()->showMessage(QStringLiteral("已取消 CSV 导出"), 3000);
+        return;
+    }
+    if (!err.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("导出失败"), err);
+        return;
+    }
+    statusBar()->showMessage(QStringLiteral("已导出 CSV：%1").arg(path), 5000);
+}
+
+QString MainWindow::screenshotWatermarkText() const
+{
+    const WaveformWidget *plot = activePlot();
+    const double tScaleMs = plot ? plot->timeScaleMs() : activeTimeScaleMs();
+    QString modeTag;
+    QString rateText;
+    if (m_stack && m_stack->currentWidget() == m_livePage) {
+        modeTag = m_recordingMode ? QStringLiteral("存储模式") : QStringLiteral("示波模式");
+        rateText = m_sampleRateCombo ? m_sampleRateCombo->currentText() : QStringLiteral("--");
+    } else if (m_replayBrowser && m_replayBrowser->currentWidget() == m_recordPanel) {
+        const auto *rec = plot ? plot->replayRecord() : nullptr;
+        modeTag = rec ? QStringLiteral("设备记录 #%1").arg(rec->info.recordId)
+                      : QStringLiteral("设备记录回放");
+        const double rate = (rec && rec->info.sampleRate > 0) ? double(rec->info.sampleRate) : 0.0;
+        rateText = rate > 0.0 ? ScopeDsp::formatSiValue(rate, QStringLiteral("Hz"), 4)
+                              : QStringLiteral("--");
+    } else {
+        modeTag = QStringLiteral("文件回放");
+        double rate = 0.0;
+        if (m_replayModel) {
+            const auto en = m_replayModel->enabledChannels();
+            if (!en.isEmpty()) rate = m_replayModel->channel(en.first()).sampleRate;
+        }
+        rateText = rate > 0.0 ? ScopeDsp::formatSiValue(rate, QStringLiteral("Hz"), 4)
+                              : QStringLiteral("--");
+    }
+    return QStringLiteral("加固型分布式存储示波器   |   %1   |   %2   |   采样率 %3   |   时基 %4 ms/div")
+        .arg(QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss"), modeTag, rateText)
+        .arg(tScaleMs, 0, 'g', 4);
+}
+
+QImage MainWindow::renderWaveformScreenshot() const
+{
+    QWidget *target = (m_stack->currentWidget() == m_livePage) ? m_liveCaptureBox : m_replayCaptureBox;
+    if (!target) target = currentPlotArea();
+    if (!target) return QImage();
+
+    const QPixmap snap = target->grab();
+    QImage out(snap.width(), snap.height() + 26, QImage::Format_ARGB32_Premultiplied);
+    out.fill(QColor(0x0A, 0x0E, 0x17));
+    QPainter p(&out);
+    p.drawPixmap(0, 0, snap);
+
+    p.fillRect(0, snap.height(), out.width(), 26, QColor(0x13, 0x1A, 0x26));
+    p.setPen(QColor("#2A394C"));
+    p.drawLine(0, snap.height(), out.width(), snap.height());
+    p.setPen(QColor("#9FB0C7"));
+    QFont f = p.font();
+    f.setPointSize(9);
+    p.setFont(f);
+    p.drawText(QRect(10, snap.height(), out.width() - 20, 26), Qt::AlignLeft | Qt::AlignVCenter,
+               screenshotWatermarkText());
+    return out;
+}
+
+void MainWindow::exportScreenshot()
+{
+    const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("保存波形截图"),
+        QStringLiteral("scope_%1.png").arg(QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss")),
+        QStringLiteral("PNG 图片 (*.png)"));
+    if (path.isEmpty()) return;
+    const QImage img = renderWaveformScreenshot();
+    if (img.isNull() || !img.save(path, "PNG")) {
+        QMessageBox::warning(this, QStringLiteral("保存失败"), QStringLiteral("无法写入 PNG 截图文件"));
+        return;
+    }
+    statusBar()->showMessage(QStringLiteral("已保存波形截图：%1").arg(path), 5000);
+}
+
+void MainWindow::fitReplayView()
+{
+    if (!m_replayPlotArea) return;
+    if (isScopeAll()) {
+        for (auto *w : m_replayPlotArea->widgets())
+            if (w) w->fitReplayToWindow();
+    } else if (auto *w = m_replayPlotArea->activeWidget()) {
+        w->fitReplayToWindow();
+    }
+    refreshFocusVerticalUi();
+    refreshQuickBarHorizontalUi();
+    refreshScopeSummary();
+}
+
+void MainWindow::enterReplayBrowserMode()
+{
+    if (m_stack && m_stack->currentWidget() == m_replayPage) {
+        updateAcquisitionControls();
+        return;
+    }
+    const bool hasFile = m_replayTree && m_replayTree->topLevelItemCount() > 0;
+    const bool hasRecord = m_recordPanel && m_recordPanel->hasLoadedRecords();
+    if (hasFile || hasRecord) {
+        m_stack->setCurrentWidget(m_replayPage);
+        updateAcquisitionControls();
+        return;
+    }
+    openStoredRecord();
+}
+
+void MainWindow::openReplay()
+{
+    const QString path = QFileDialog::getOpenFileName(
+        this, QStringLiteral("打开回放文件"), QString(),
+        QStringLiteral("所有支持的波形文件 (*.bin *.csv *.raw record.json);;"
+                       "波形二进制文件 (*.bin);;CSV 波形表格 (*.csv);;"
+                       "设备记录元数据 (record.json);;原始通道数据 (*.raw);;"
+                       "所有文件 (*.*)"));
+    if (!path.isEmpty()) enterReplayMode(path);
+}
+
+void MainWindow::openStoredRecord()
+{
+    const QSettings settings;
+    const QString share = settings.value(QStringLiteral("network/share"), m_sharePath).toString();
+    const QString address = settings.value(QStringLiteral("network/address"), m_deviceAddress).toString();
+    if (remoteShares().isEmpty())
+        refreshRemoteShares(address);
+    openStoredRecordAt(share.isEmpty() ? QStringLiteral("//%1/WD6522_RECORDS").arg(address) : share, 0, false);
+}
+
+void MainWindow::openLocalRecordDirectory()
+{
+    const QSettings settings;
+    const QString initial = settings.value(QStringLiteral("replay/lastDownloadDir"),
+                                           QDir::homePath()).toString();
+    const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("打开本地记录目录"), initial);
+    if (dir.isEmpty()) return;
+    openStoredRecordAt(dir, 0, true);
+}
+
+bool MainWindow::openStoredRecordAt(const QString &root, quint32 round, bool autoOpenSingle, QString *errOut)
+{
+    const QString trimmed = root.trimmed();
+    if (trimmed.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("记录目录为空");
+        return false;
+    }
+    const bool isNetworkUnc = trimmed.startsWith(QLatin1String("//")) || trimmed.startsWith(QLatin1String("\\\\"));
+    if (!isNetworkUnc && !QFileInfo(trimmed).isDir()) {
+        if (errOut) *errOut = QStringLiteral("记录目录不存在：%1").arg(trimmed);
+        return false;
+    }
+    m_recordPanel->bindPlot(m_replayPlotArea->activeWidget());
+    m_recordPanel->setMeasurementRange(m_measureRangeCombo ? m_measureRangeCombo->currentIndex() : 0);
+    m_replayBrowser->setCurrentWidget(m_recordPanel);
+    if (m_channelsDock) m_channelsDock->show();
+    m_replayParamPanel->setTriggerConfiguration(true, QStringLiteral("触发参数取自记录"));
+    m_stack->setCurrentWidget(m_replayPage);
+    updateAcquisitionControls();
+    m_recordPanel->openRoot(trimmed, autoOpenSingle, round);
+    updateMeasurements();
+    return true;
+}
+
+void MainWindow::enterReplayMode(const QString &filePath)
+{
+    QString err;
+    if (!openReplayFile(filePath, &err))
+        QMessageBox::warning(this, QStringLiteral("打开失败"), err);
+}
+
+bool MainWindow::openReplayFile(const QString &filePath, QString *errOut)
+{
+    const QFileInfo fi(filePath);
+    if (!fi.exists()) {
+        if (errOut) *errOut = QStringLiteral("文件或目录不存在：%1").arg(filePath);
+        return false;
+    }
+    if (fi.isDir())
+        return openStoredRecordAt(fi.absoluteFilePath(), 0, true, errOut);
+
+    if (fi.fileName().compare(QStringLiteral("record.json"), Qt::CaseInsensitive) == 0)
+        return openStoredRecordAt(fi.absolutePath(), 0, true, errOut);
+
+    const QString suffix = fi.suffix().toLower();
+    if (suffix == QLatin1String("csv"))
+        return enterCsvReplayMode(filePath, errOut);
+    if (suffix == QLatin1String("raw"))
+        return enterRawReplayMode(filePath, errOut);
+
+    {
+        QFile probe(filePath);
+        if (probe.open(QIODevice::ReadOnly)) {
+            const QByteArray magic = probe.read(4);
+            probe.close();
+            if (magic == QByteArrayLiteral("WD22")) {
+                const QDir dir = fi.dir();
+                if (QFileInfo::exists(dir.filePath(QStringLiteral("record.json"))))
+                    return openStoredRecordAt(fi.absolutePath(), 0, true, errOut);
+                if (dir.dirName().startsWith(QLatin1String("round-"))) {
+                    bool ok = false;
+                    const quint32 round = dir.dirName().mid(6).toUInt(&ok);
+                    QDir parent(dir);
+                    if (ok && round > 0 && parent.cdUp() &&
+                        QFileInfo::exists(parent.filePath(QStringLiteral("record.json"))))
+                        return openStoredRecordAt(parent.absolutePath(), round, true, errOut);
+                }
+                return enterSegmentReplayMode(filePath, errOut);
+            }
+        }
+    }
+
+    SmbFileDataSource src;
+    QString err;
+    if (!src.open(filePath, &err)) {
+        if (errOut) *errOut = err;
+        return false;
+    }
+    WdFileHdr hdr = src.header();
+    QVector<QVector<qint16>> samples(WD_MAX_CH);
+    for (int ch = 0; ch < WD_MAX_CH; ++ch) {
+        if (!(hdr.chMask & (1u << ch))) continue;
+        QByteArray data = src.readChannelData(ch, &err);
+        if (data.isEmpty()) {
+            if (errOut) *errOut = err;
+            return false;
+        }
+        samples[ch].resize(data.size() / 2);
+        std::memcpy(samples[ch].data(), data.constData(), data.size());
+    }
+    m_recordPanel->closeRecord();
+    m_replayBrowser->setCurrentWidget(m_fileReplayPane);
+    if (m_channelsDock) m_channelsDock->show();
+    m_replayModel->clearAllBuffers();
+    WaveFileTrigger trigger{};
+    const bool hasTrigger = DataParser::readWaveFileTrigger(hdr, trigger);
+    m_replayFileTriggerValid = hasTrigger;
+    m_replayFileTrigger = trigger;
+    m_replayParamPanel->setTriggerConfiguration(hasTrigger,
+        hasTrigger ? QStringLiteral("触发参数取自导出波形") : QString());
+    const QSignalBlocker channelsChanged(m_replayTree);
+    m_replayTree->clear();
+    std::array<QString, 32> dirChannelNames{};
+    readSmbDirectoryChannelNames(fi.absolutePath(), dirChannelNames);
+    for (int ch = 0; ch < WD_MAX_CH; ++ch) {
+        if (hdr.chMask & (1u << ch)) {
+            ChannelData &channel = m_replayModel->channelWritable(ch);
+            channel.sampleRate = hdr.sps[ch] > 0.0 ? hdr.sps[ch] : 500000.0;
+            channel.rangeVpp = hdr.rangeVpp[ch] > 0.0 ? hdr.rangeVpp[ch] : 5.0;
+            channel.probe = hdr.probe[ch] > 0.0 ? hdr.probe[ch] : 1.0;
+            channel.cardRange = hdr.rsvd[0] <= 2 ? hdr.rsvd[0] : 0;
+            channel.unit = QStringLiteral("V");
+            channel.alias = dirChannelNames[size_t(ch)];
+            channel.samples = std::move(samples[ch]);
+            channel.offlineData = true;
+        }
+        auto &channel = m_replayModel->channelWritable(ch);
+        channel.enabled = channel.visible = (hdr.chMask & (1u << ch)) != 0;
+        if (channel.enabled) {
+            auto *item = new QTreeWidgetItem(m_replayTree, {channel.displayName(ch)});
+            item->setIcon(0, ScopeIcons::colorSwatch(channel.color, 10));
+            item->setData(0, Qt::UserRole, ch);
+            item->setCheckState(0, Qt::Checked);
+        }
+    }
+    const double sampleRate = m_replayModel->channel(qCountTrailingZeroBits(hdr.chMask)).sampleRate;
+    if (m_fileReplayInfoLabel) {
+        m_fileReplayInfoLabel->setText(QStringLiteral("%1\n%2 路 · %3 · %4 点/路")
+            .arg(fi.fileName())
+            .arg(qPopulationCount(hdr.chMask))
+            .arg(ScopeDsp::formatSiValue(sampleRate, QStringLiteral("Hz"), 4))
+            .arg(hdr.sampCount));
+    }
+    if (hasTrigger) {
+        m_replayModel->setCaptureEndMs((qint64(hdr.sampCount) - trigger.point) * 1000.0 / sampleRate);
+        const double levelV = trigger.levelUv / 1000000.0;
+        m_replayModel->setTrigMode(trigger.channelTrigger ? TrigMode::Channel : TrigMode::Software);
+        if (trigger.source >= 0) m_replayModel->setTrigSource(trigger.source);
+        if (trigger.edge) m_replayModel->setTrigEdge(trigger.edge == 1 ? TrigEdge::Falling : TrigEdge::Rising);
+        m_replayModel->setTrigLevel(levelV);
+        m_replayPlotArea->applyTriggerLevel(levelV);
+        m_replayParamPanel->syncTriggerUi(static_cast<int>(m_replayModel->trigMode()), trigger.source,
+                                          static_cast<int>(m_replayModel->trigEdge()), levelV);
+    } else {
+        m_replayModel->setCaptureEndMs(0.0);
+    }
+    m_replayPlotArea->applyChannelMask(hdr.chMask);
+    for (auto *plot : m_replayPlotArea->widgets()) {
+        plot->setTriggerLevelEditable(!hasTrigger);
+        if (hasTrigger)
+            plot->setTimeScaleMs(hdr.sampCount * 100.0 / sampleRate);
+        plot->setTimeOffsetMs(0);
+    }
+    if (auto *plot = m_replayPlotArea->activeWidget())
+        plot->setFocusChannel(qCountTrailingZeroBits(hdr.chMask));
+    m_replayModel->notifyDataArrived(hdr.chMask, 0, hdr.sampCount);
+    m_stack->setCurrentWidget(m_replayPage);
+    updateAcquisitionControls();
+    refreshFocusVerticalUi();
+    refreshQuickBarHorizontalUi();
+    updateMeasurements();
+    const QString event = hasTrigger && trigger.event ? QStringLiteral(" · ") + triggerEventText(trigger.event) : QString();
+    statusBar()->showMessage(QStringLiteral("回放文件已加载：") + filePath + event, 5000);
+    return true;
+}
+
+bool MainWindow::enterCsvReplayMode(const QString &filePath, QString *errOut)
+{
+    QString err;
+    const CsvReplayData csv = loadCsvWaveform(filePath, &err);
+    if (csv.channels.isEmpty()) {
+        if (errOut) *errOut = err.isEmpty() ? QStringLiteral("CSV 文件加载失败") : err;
+        return false;
+    }
+
+    m_recordPanel->closeRecord();
+    m_replayBrowser->setCurrentWidget(m_fileReplayPane);
+    if (m_channelsDock) m_channelsDock->show();
+    m_replayModel->clearAllBuffers();
+    m_replayFileTriggerValid = false;
+    m_replayFileTrigger = {};
+    m_replayParamPanel->setTriggerConfiguration(csv.hasTrigger,
+        csv.hasTrigger ? QStringLiteral("触发零点取自 CSV 时间轴") : QString());
+
+    const QSignalBlocker channelsChanged(m_replayTree);
+    m_replayTree->clear();
+    for (int ch = 0; ch < WD_MAX_CH; ++ch) {
+        auto &cd = m_replayModel->channelWritable(ch);
+        cd.enabled = false;
+        cd.visible = false;
+        cd.alias.clear();
+        cd.unit = QStringLiteral("V");
+    }
+
+    quint32 chMask = 0;
+    int pointCount = 0;
+    for (const CsvReplayChannel &src : csv.channels) {
+        if (src.channelIndex < 0 || src.channelIndex >= WD_MAX_CH || src.values.isEmpty()) continue;
+        const int ch = src.channelIndex;
+        chMask |= (1u << ch);
+        pointCount = qMax(pointCount, src.values.size());
+
+        double maxAbs = 0.0;
+        for (double v : src.values) maxAbs = qMax(maxAbs, std::fabs(v));
+        const double nominalRange = qMax(maxAbs * 1.05, 1e-3);
+        const double k = VoltageConverter::makeK(nominalRange, 1.0, 0);
+
+        QVector<qint16> raw(src.values.size());
+        for (int i = 0; i < src.values.size(); ++i)
+            raw[i] = static_cast<qint16>(qBound(-32767.0, std::round(src.values.at(i) / k), 32767.0));
+
+        ChannelData &cd = m_replayModel->channelWritable(ch);
+        cd.sampleRate = csv.sampleRate;
+        cd.rangeVpp = nominalRange;
+        cd.probe = 1.0;
+        cd.cardRange = 0;
+        cd.unit = src.unit.isEmpty() ? QStringLiteral("V") : src.unit;
+        cd.alias = src.alias;
+        cd.displayVoltPerDiv = pickNiceVoltPerDiv(maxAbs);
+        cd.displayOffsetV = 0.0;
+        cd.samples = std::move(raw);
+        cd.offlineData = true;
+        cd.enabled = true;
+        cd.visible = true;
+
+        auto *item = new QTreeWidgetItem(m_replayTree, {cd.displayName(ch)});
+        item->setIcon(0, ScopeIcons::colorSwatch(cd.color, 10));
+        item->setData(0, Qt::UserRole, ch);
+        item->setCheckState(0, Qt::Checked);
+    }
+
+    if (!chMask || pointCount <= 0) {
+        if (errOut) *errOut = QStringLiteral("CSV 中无可用通道波形");
+        return false;
+    }
+
+    if (m_fileReplayInfoLabel) {
+        m_fileReplayInfoLabel->setText(QStringLiteral("%1 (CSV)\n%2 路 · %3 · %4 点/路")
+            .arg(QFileInfo(filePath).fileName())
+            .arg(qPopulationCount(chMask))
+            .arg(ScopeDsp::formatSiValue(csv.sampleRate, QStringLiteral("Hz"), 4))
+            .arg(pointCount));
+    }
+
+    if (csv.hasTrigger)
+        m_replayModel->setCaptureEndMs(double(pointCount - csv.triggerPoint) * 1000.0 / csv.sampleRate);
+    else
+        m_replayModel->setCaptureEndMs(0.0);
+
+    m_replayPlotArea->applyChannelMask(chMask);
+    for (auto *plot : m_replayPlotArea->widgets()) {
+        plot->setTriggerLevelEditable(!csv.hasTrigger);
+        plot->setTimeScaleMs(qBound(0.00001, pointCount * 100.0 / csv.sampleRate, 100000.0));
+        plot->setTimeOffsetMs(0.0);
+    }
+    if (auto *plot = m_replayPlotArea->activeWidget())
+        plot->setFocusChannel(qCountTrailingZeroBits(chMask));
+
+    m_replayModel->notifyDataArrived(chMask, 0, quint64(pointCount));
+    m_stack->setCurrentWidget(m_replayPage);
+    updateAcquisitionControls();
+    refreshFocusVerticalUi();
+    refreshQuickBarHorizontalUi();
+    updateMeasurements();
+    const QString truncNote = csv.truncated ? QStringLiteral("（仅加载前 1,048,576 点）") : QString();
+    statusBar()->showMessage(QStringLiteral("已加载 CSV 回放：%1（%2 路，%3 点/路）%4")
+        .arg(filePath).arg(qPopulationCount(chMask)).arg(pointCount).arg(truncNote), 5000);
+    return true;
+}
+
+bool MainWindow::enterRawReplayMode(const QString &filePath, QString *errOut)
+{
+    QString err;
+    const RawReplayData raw = loadRawWaveform(filePath, &err);
+    if (!raw.channelMask || raw.pointCount == 0) {
+        if (errOut) *errOut = err.isEmpty() ? QStringLiteral("原始数据加载失败") : err;
+        return false;
+    }
+
+    m_recordPanel->closeRecord();
+    m_replayBrowser->setCurrentWidget(m_fileReplayPane);
+    if (m_channelsDock) m_channelsDock->show();
+    m_replayModel->clearAllBuffers();
+    m_replayFileTriggerValid = false;
+    m_replayFileTrigger = {};
+    m_replayParamPanel->setTriggerConfiguration(false, QString());
+
+    const QSignalBlocker channelsChanged(m_replayTree);
+    m_replayTree->clear();
+    std::array<QString, 32> rawDirNames{};
+    readSmbDirectoryChannelNames(QFileInfo(filePath).absolutePath(), rawDirNames);
+    for (int ch = 0; ch < WD_MAX_CH; ++ch) {
+        auto &cd = m_replayModel->channelWritable(ch);
+        cd.alias = rawDirNames[size_t(ch)];
+        cd.unit = QStringLiteral("V");
+        if (raw.channelMask & (1u << ch)) {
+            cd.sampleRate = raw.sampleRate;
+            cd.rangeVpp = raw.rangeVpp[ch] > 0.0 ? raw.rangeVpp[ch] : 5.0;
+            cd.probe = 1.0;
+            cd.cardRange = raw.cardRange;
+            cd.samples = raw.channels.at(ch);
+            cd.offlineData = true;
+            cd.enabled = cd.visible = true;
+            auto *item = new QTreeWidgetItem(m_replayTree, {cd.displayName(ch)});
+            item->setIcon(0, ScopeIcons::colorSwatch(cd.color, 10));
+            item->setData(0, Qt::UserRole, ch);
+            item->setCheckState(0, Qt::Checked);
+        } else {
+            cd.enabled = cd.visible = false;
+        }
+    }
+
+    if (m_fileReplayInfoLabel) {
+        m_fileReplayInfoLabel->setText(QStringLiteral("%1 (RAW)\n%2 路 · %3 · %4 点/路")
+            .arg(QFileInfo(filePath).fileName())
+            .arg(qPopulationCount(raw.channelMask))
+            .arg(ScopeDsp::formatSiValue(raw.sampleRate, QStringLiteral("Hz"), 4))
+            .arg(raw.pointCount));
+    }
+
+    m_replayModel->setCaptureEndMs(0.0);
+    m_replayPlotArea->applyChannelMask(raw.channelMask);
+    for (auto *plot : m_replayPlotArea->widgets()) {
+        plot->setTriggerLevelEditable(true);
+        plot->setTimeScaleMs(qBound(0.00001, raw.pointCount * 100.0 / raw.sampleRate, 100000.0));
+        plot->setTimeOffsetMs(0.0);
+    }
+    if (auto *plot = m_replayPlotArea->activeWidget())
+        plot->setFocusChannel(qCountTrailingZeroBits(raw.channelMask));
+
+    m_replayModel->notifyDataArrived(raw.channelMask, 0, raw.pointCount);
+    m_stack->setCurrentWidget(m_replayPage);
+    updateAcquisitionControls();
+    refreshFocusVerticalUi();
+    refreshQuickBarHorizontalUi();
+    updateMeasurements();
+    const QString truncNote = raw.truncated ? QStringLiteral("（仅加载前 1,048,576 点）") : QString();
+    statusBar()->showMessage(QStringLiteral("已加载 RAW 回放：%1（%2 路，%3 点/路）%4")
+        .arg(filePath).arg(qPopulationCount(raw.channelMask)).arg(raw.pointCount).arg(truncNote), 5000);
+    return true;
+}
+
+bool MainWindow::enterSegmentReplayMode(const QString &filePath, QString *errOut)
+{
+    const StandaloneSegmentData seg = readStandaloneSegmentFile(filePath);
+    if (!seg.error.isEmpty() || !seg.channelMask || seg.pointCount == 0) {
+        if (errOut) *errOut = seg.error.isEmpty() ? QStringLiteral("分段文件无有效样点") : seg.error;
+        return false;
+    }
+
+    m_recordPanel->closeRecord();
+    m_replayBrowser->setCurrentWidget(m_fileReplayPane);
+    if (m_channelsDock) m_channelsDock->show();
+    m_replayModel->clearAllBuffers();
+    m_replayFileTriggerValid = false;
+    m_replayFileTrigger = {};
+    m_replayParamPanel->setTriggerConfiguration(false, QStringLiteral("无 record.json，按默认 ±5 V 量程显示"));
+
+    const QSignalBlocker channelsChanged(m_replayTree);
+    m_replayTree->clear();
+    std::array<QString, 32> segDirNames{};
+    const QString segDir = QFileInfo(filePath).absolutePath();
+    if (!readSmbDirectoryChannelNames(segDir, segDirNames))
+        readSmbDirectoryChannelNames(QDir(segDir).filePath(QStringLiteral("..")), segDirNames);
+    for (int ch = 0; ch < WD_MAX_CH; ++ch) {
+        auto &cd = m_replayModel->channelWritable(ch);
+        cd.alias = segDirNames[size_t(ch)];
+        cd.unit = QStringLiteral("V");
+        if (seg.channelMask & (1u << ch)) {
+            cd.sampleRate = seg.sampleRate;
+            cd.rangeVpp = 5.0;
+            cd.probe = 1.0;
+            cd.cardRange = 0;
+            cd.samples = seg.channels.at(ch);
+            cd.offlineData = true;
+            cd.enabled = cd.visible = true;
+            auto *item = new QTreeWidgetItem(m_replayTree, {cd.displayName(ch)});
+            item->setIcon(0, ScopeIcons::colorSwatch(cd.color, 10));
+            item->setData(0, Qt::UserRole, ch);
+            item->setCheckState(0, Qt::Checked);
+        } else {
+            cd.enabled = cd.visible = false;
+        }
+    }
+
+    if (m_fileReplayInfoLabel) {
+        m_fileReplayInfoLabel->setText(QStringLiteral("%1 (分段 BIN)\n%2 路 · %3 · %4 点/路")
+            .arg(QFileInfo(filePath).fileName())
+            .arg(qPopulationCount(seg.channelMask))
+            .arg(ScopeDsp::formatSiValue(seg.sampleRate, QStringLiteral("Hz"), 4))
+            .arg(seg.pointCount));
+    }
+
+    m_replayModel->setCaptureEndMs(0.0);
+    m_replayPlotArea->applyChannelMask(seg.channelMask);
+    for (auto *plot : m_replayPlotArea->widgets()) {
+        plot->setTriggerLevelEditable(true);
+        plot->setTimeScaleMs(qBound(0.00001, seg.pointCount * 100.0 / seg.sampleRate, 100000.0));
+        plot->setTimeOffsetMs(0.0);
+    }
+    if (auto *plot = m_replayPlotArea->activeWidget())
+        plot->setFocusChannel(qCountTrailingZeroBits(seg.channelMask));
+
+    m_replayModel->notifyDataArrived(seg.channelMask, 0, seg.pointCount);
+    m_stack->setCurrentWidget(m_replayPage);
+    updateAcquisitionControls();
+    refreshFocusVerticalUi();
+    refreshQuickBarHorizontalUi();
+    updateMeasurements();
+    const QString truncNote = seg.truncated ? QStringLiteral("（仅加载前 1,048,576 点）") : QString();
+    statusBar()->showMessage(QStringLiteral("已加载分段文件：%1（%2 路，%3 点/路）%4")
+        .arg(filePath).arg(qPopulationCount(seg.channelMask)).arg(seg.pointCount).arg(truncNote), 5000);
+    return true;
+}

@@ -1,0 +1,12 @@
+<RCC>
+    <qresource prefix="/ui">
+        <file alias="arrow_up.png">ui_assets/arrow_up.png</file>
+        <file alias="arrow_down.png">ui_assets/arrow_down.png</file>
+        <file alias="arrow_up_dim.png">ui_assets/arrow_up_dim.png</file>
+        <file alias="arrow_down_dim.png">ui_assets/arrow_down_dim.png</file>
+        <file alias="yunsuo-logo.bmp">ui_assets/yunsuo-logo.bmp</file>
+        <file alias="yunsuo_logo_dark.png">ui_assets/yunsuo_logo_dark.png</file>
+        <file alias="yunsuo_wings.png">ui_assets/yunsuo_wings.png</file>
+        <file alias="app.ico">ui_assets/app.ico</file>
+    </qresource>
+</RCC>

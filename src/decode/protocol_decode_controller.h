@@ -1,0 +1,279 @@
+#ifndef PROTOCOL_DECODE_CONTROLLER_H
+#define PROTOCOL_DECODE_CONTROLLER_H
+
+#include "serial_decoder.h"
+#include "spi_decoder.h"
+
+#include <QFutureWatcher>
+#include <QObject>
+#include <QTimer>
+#include <array>
+#include <atomic>
+#include <functional>
+#include <memory>
+
+class PlotArea;
+class ProtocolDockWidget;
+class ProtocolPanel;
+class WaveformModel;
+class WaveformWidget;
+
+class ProtocolDecodeController : public QObject
+{
+    Q_OBJECT
+public:
+    struct Host {
+        std::function<bool()> isLivePage;
+        std::function<WaveformModel *()> liveModel;
+        std::function<WaveformModel *()> replayModel;
+        std::function<WaveformModel *()> currentModel;
+        std::function<PlotArea *()> livePlotArea;
+        std::function<PlotArea *()> replayPlotArea;
+        std::function<PlotArea *()> currentPlotArea;
+        std::function<ProtocolDockWidget *()> protocolDockWidget;
+        std::function<ProtocolPanel *()> liveProtocolPanel;
+        std::function<ProtocolPanel *()> replayProtocolPanel;
+        std::function<ProtocolPanel *()> currentProtocolPanel;
+    };
+
+    explicit ProtocolDecodeController(QObject *parent = nullptr);
+    ~ProtocolDecodeController() override;
+
+    void setHost(const Host &host);
+
+    const SerialDecoderConfig &config() const { return m_config; }
+    void setConfig(const SerialDecoderConfig &cfg, bool syncPanels = true);
+
+    ProtocolBusKind activeBus() const { return m_activeBus; }
+    void setActiveBus(ProtocolBusKind bus, bool syncPanels = true);
+
+    const SpiDecoderConfig &spiConfig() const { return m_spiConfig; }
+    void setSpiConfig(const SpiDecoderConfig &cfg, bool syncPanels = true);
+
+    bool isActiveBusEnabled() const;
+    void setActiveBusEnabled(bool enabled, bool syncPanels = true);
+
+    void scheduleDecode();
+    void runWindowDecode();
+    void handleAutoThreshold();
+    void handleAutoBaud();
+    void startFullRecordDecode();
+    void cancelFullRecordDecode();
+    void applyCurrentOverlayToWidget(WaveformWidget *w, bool isLive) const;
+    void invalidateCache();
+    void shutdown();
+
+    quint64 cacheHits() const { return m_cacheHits; }
+    quint64 cacheMisses() const { return m_cacheMisses; }
+    void resetCacheStats() { m_cacheHits = 0; m_cacheMisses = 0; }
+
+signals:
+    void statusMessage(const QString &message, int timeoutMs);
+
+private:
+    struct DecodeParamKey {
+        int protocol = 0;
+        bool differential = false;
+        int chA = 0;
+        int chB = 1;
+        bool enableRx = true;
+        int rxChA = 2;
+        int rxChB = 3;
+        int baudRate = 115200;
+        int dataBits = 8;
+        int parity = 0;
+        double stopBits = 1.0;
+        int bitOrder = 0;
+        double thresholdV = 1.65;
+        double hysteresisV = 0.20;
+        bool invertLogic = false;
+        double packetGapChars = 3.5;
+
+        bool operator==(const DecodeParamKey &o) const;
+        static DecodeParamKey fromConfig(const SerialDecoderConfig &cfg);
+    };
+
+    struct DisplayOverlayKey {
+        int protocol = 0;
+        bool enabled = false;
+        bool differential = false;
+        int chA = 0;
+        int chB = 1;
+        bool enableRx = true;
+        int rxChA = 2;
+        int rxChB = 3;
+        double thresholdV = 1.65;
+        double hysteresisV = 0.20;
+        int radix = 0;
+        bool showBusOverlay = true;
+        bool showDiffTrace = true;
+        bool showThresholdLine = false;
+
+        bool operator==(const DisplayOverlayKey &o) const;
+        static DisplayOverlayKey fromConfig(const SerialDecoderConfig &cfg);
+    };
+
+    struct WindowCacheEntry {
+        bool valid = false;
+        const WaveformModel *modelPtr = nullptr;
+        quint64 dataVersion = 0;
+        bool fullStaticBuffer = false;
+        bool isRecordReplay = false;
+        const SmbReplayRecording *recPtr = nullptr;
+        quint64 firstPoint = 0;
+        quint64 endPoint = 0;
+        double baseTimeMs = 0.0;
+        double sampleRate = 0.0;
+        DecodeParamKey paramKey;
+        std::array<double, 4> chScaleFingerprints{};
+        int acqProcessMode = 0;
+        SerialDecodeResult result;
+        quint64 generationId = 0;
+    };
+
+    struct PinnedRecordCache {
+        bool valid = false;
+        const SmbReplayRecording *recPtr = nullptr;
+        QString directory;
+        quint32 round = 0;
+        double triggerMs = 0.0;
+        DecodeParamKey paramKey;
+        std::array<double, 4> chScaleFingerprints{};
+        SerialDecodeResult result;
+        quint64 generationId = 0;
+    };
+
+    struct UiPushSignature {
+        bool valid = false;
+        quint64 resultGenId = 0;
+        DisplayOverlayKey displayKey;
+    };
+
+    struct SpiDecodeParamKey {
+        int sclkCh = 0;
+        int mosiCh = 1;
+        int misoCh = 2;
+        int csCh = 3;
+        int cpol = 0;
+        int cpha = 0;
+        int wordBits = 8;
+        int bitOrder = 0;
+        bool csActiveLow = true;
+        double idleTimeoutUs = 10.0;
+        double thresholdV = 1.65;
+        double hysteresisV = 0.20;
+        bool perChannelThreshold = false;
+        double sclkThreshV = 1.65;
+        double mosiThreshV = 1.65;
+        double misoThreshV = 1.65;
+        double csThreshV = 1.65;
+
+        bool operator==(const SpiDecodeParamKey &o) const;
+        static SpiDecodeParamKey fromConfig(const SpiDecoderConfig &cfg);
+    };
+
+    struct SpiDisplayOverlayKey {
+        bool enabled = false;
+        int sclkCh = 0;
+        int mosiCh = 1;
+        int misoCh = 2;
+        int csCh = 3;
+        bool csActiveLow = true;
+        double thresholdV = 1.65;
+        double hysteresisV = 0.20;
+        bool perChannelThreshold = false;
+        double sclkThreshV = 1.65;
+        double mosiThreshV = 1.65;
+        double misoThreshV = 1.65;
+        double csThreshV = 1.65;
+        int wordBits = 8;
+        int radix = 0;
+        bool showBusOverlay = true;
+        bool showThresholdLine = false;
+
+        bool operator==(const SpiDisplayOverlayKey &o) const;
+        static SpiDisplayOverlayKey fromConfig(const SpiDecoderConfig &cfg);
+    };
+
+    struct SpiWindowCacheEntry {
+        bool valid = false;
+        const WaveformModel *modelPtr = nullptr;
+        quint64 dataVersion = 0;
+        bool fullStaticBuffer = false;
+        bool isRecordReplay = false;
+        const SmbReplayRecording *recPtr = nullptr;
+        quint64 firstPoint = 0;
+        quint64 endPoint = 0;
+        double baseTimeMs = 0.0;
+        double sampleRate = 0.0;
+        SpiDecodeParamKey paramKey;
+        std::array<double, 4> chScaleFingerprints{};
+        int acqProcessMode = 0;
+        SpiDecodeResult result;
+        quint64 generationId = 0;
+    };
+
+    struct SpiPinnedRecordCache {
+        bool valid = false;
+        const SmbReplayRecording *recPtr = nullptr;
+        QString directory;
+        quint32 round = 0;
+        double triggerMs = 0.0;
+        SpiDecodeParamKey paramKey;
+        std::array<double, 4> chScaleFingerprints{};
+        SpiDecodeResult result;
+        quint64 generationId = 0;
+    };
+
+    struct SpiUiPushSignature {
+        bool valid = false;
+        quint64 resultGenId = 0;
+        SpiDisplayOverlayKey displayKey;
+    };
+
+    void runSerialWindowDecode();
+    void runSpiWindowDecode();
+    void pushResultToSide(int sideIdx, const SerialDecoderConfig &cfg,
+                          const SerialDecodeResult &res, quint64 genId,
+                          bool forcePush = false);
+    void pushSpiResultToSide(int sideIdx, const SpiDecoderConfig &cfg,
+                             const SpiDecodeResult &res, quint64 genId,
+                             bool forcePush = false);
+    QList<int> requiredChannels(const SerialDecoderConfig &cfg) const;
+    QList<int> requiredSpiChannels(const SpiDecoderConfig &cfg) const;
+
+    Host m_host;
+    ProtocolBusKind m_activeBus = ProtocolBusKind::Serial;
+    SerialDecoderConfig m_config;
+    SpiDecoderConfig m_spiConfig;
+    QTimer m_debounceTimer;
+    QFutureWatcher<SerialDecodeResult> m_windowWatcher;
+    QFutureWatcher<SerialDecodeResult> m_fullWatcher;
+    std::shared_ptr<std::atomic_bool> m_fullCancel;
+    QFutureWatcher<SpiDecodeResult> m_spiWindowWatcher;
+    QFutureWatcher<SpiDecodeResult> m_spiFullWatcher;
+    std::shared_ptr<std::atomic_bool> m_spiFullCancel;
+    quint64 m_windowRev = 0;
+    bool m_windowInFlight = false;
+    bool m_windowPending = false;
+    bool m_spiWindowInFlight = false;
+    bool m_spiWindowPending = false;
+    quint64 m_nextResultGenId = 1;
+
+    WindowCacheEntry m_windowCache[2]; // 0 = live, 1 = replay
+    PinnedRecordCache m_pinnedRecord;
+    UiPushSignature m_lastUiPush[2];
+    std::array<double, 4> m_inFlightChFp{};
+    int m_inFlightAcqMode = 0;
+
+    SpiWindowCacheEntry m_spiWindowCache[2]; // 0 = live, 1 = replay
+    SpiPinnedRecordCache m_spiPinnedRecord;
+    SpiUiPushSignature m_spiLastUiPush[2];
+    std::array<double, 4> m_spiInFlightChFp{};
+    int m_spiInFlightAcqMode = 0;
+
+    quint64 m_cacheHits = 0;
+    quint64 m_cacheMisses = 0;
+};
+
+#endif // PROTOCOL_DECODE_CONTROLLER_H

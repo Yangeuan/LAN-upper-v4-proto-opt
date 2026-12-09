@@ -1,0 +1,1304 @@
+#include "protocol_dock_widget.h"
+#include "protocol_panel.h"
+#include "scope_dsp.h"
+
+#include <QButtonGroup>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDoubleSpinBox>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QIntValidator>
+#include <QLabel>
+#include <QLineEdit>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QResizeEvent>
+#include <QScrollArea>
+#include <QSignalBlocker>
+#include <QSplitter>
+#include <QStackedWidget>
+#include <QVBoxLayout>
+
+namespace {
+
+void populateSerial32Channels(QComboBox *combo)
+{
+    for (int ch = 0; ch < 32; ++ch)
+        combo->addItem(QStringLiteral("CH%1").arg(ch), ch);
+}
+
+void populateOptional32Channels(QComboBox *combo, const QString &disabledLabel)
+{
+    combo->addItem(disabledLabel, -1);
+    for (int ch = 0; ch < 32; ++ch)
+        combo->addItem(QStringLiteral("CH%1").arg(ch), ch);
+}
+
+QDoubleSpinBox *createThresholdSpin(QWidget *parent, double initialVal)
+{
+    auto *spin = new QDoubleSpinBox(parent);
+    spin->setRange(-25.0, 25.0);
+    spin->setDecimals(3);
+    spin->setSingleStep(0.10);
+    spin->setSuffix(QStringLiteral(" V"));
+    spin->setValue(initialVal);
+    return spin;
+}
+
+QString protoSegStyle(size_t index, size_t count, const QString &padding = QStringLiteral("2px 4px"))
+{
+    QString radius;
+    if (count > 1) {
+        if (index == 0) {
+            radius = QStringLiteral("border-top-left-radius:4px; border-bottom-left-radius:4px;"
+                                    " border-top-right-radius:0; border-bottom-right-radius:0; border-right:none;");
+        } else if (index == count - 1) {
+            radius = QStringLiteral("border-top-right-radius:4px; border-bottom-right-radius:4px;"
+                                    " border-top-left-radius:0; border-bottom-left-radius:0; border-left:none;");
+        } else {
+            radius = QStringLiteral("border-radius:0;");
+        }
+    } else {
+        radius = QStringLiteral("border-radius:4px;");
+    }
+    return QStringLiteral(
+        "QPushButton { background:#0F1722; color:#94A3B8; border:1px solid #26374D;"
+        " padding:%2; min-height:22px; font-size:11px; %1 }"
+        "QPushButton:hover:enabled { border-color:#38BDF8; color:#F1F5F9; }"
+        "QPushButton:checked { background:#133248; border-color:#38BDF8; color:#E0F4FF; font-weight:bold; }"
+        "QPushButton:disabled { color:#4E5E72; border-color:#1C2736; background:#0B111A; }")
+        .arg(radius, padding);
+}
+
+} // namespace
+
+ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
+                                       ProtocolPanel *replayTable,
+                                       QWidget *parent)
+    : QWidget(parent)
+    , m_liveTable(liveTable)
+    , m_replayTable(replayTable)
+{
+    setObjectName(QStringLiteral("protocolDockContent"));
+
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    m_busStack = new QStackedWidget(this);
+    layout->addWidget(m_busStack);
+
+    auto *serialPage = new QWidget(m_busStack);
+    auto *root = new QVBoxLayout(serialPage);
+    root->setContentsMargins(4, 4, 4, 4);
+    root->setSpacing(4);
+    m_busStack->addWidget(serialPage);
+
+    m_reservedPage = new QLabel(m_busStack);
+    m_reservedPage->setObjectName(QStringLiteral("reservedDecodePage"));
+    m_reservedPage->setAlignment(Qt::AlignCenter);
+    m_reservedPage->setWordWrap(true);
+    m_reservedPage->setMargin(12);
+    m_reservedPage->setStyleSheet(QStringLiteral("color:#9EB2C7;"));
+    m_busStack->addWidget(m_reservedPage);
+
+    // 顶部操作摘要条
+    auto *topBar = new QWidget(serialPage);
+    topBar->setFixedHeight(28);
+    auto *topLay = new QHBoxLayout(topBar);
+    topLay->setContentsMargins(2, 0, 2, 0);
+    topLay->setSpacing(8);
+
+    m_summaryLabel = new QLabel(topBar);
+    m_summaryLabel->setMinimumWidth(0);
+    m_summaryLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_summaryLabel->setStyleSheet(QStringLiteral("color:#8EA2B8; font-size:11px;"));
+    topLay->addWidget(m_summaryLabel, 1);
+
+    m_toggleCfgBtn = new QPushButton(QStringLiteral("配置参数 ◀"), topBar);
+    m_toggleCfgBtn->setObjectName(QStringLiteral("protocolToggleConfigBtn"));
+    m_toggleCfgBtn->setCheckable(true);
+    m_toggleCfgBtn->setChecked(true);
+    m_toggleCfgBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background:#182230; color:#C4D3E3; border:1px solid #35475E;"
+        " border-radius:2px; padding:3px 8px; }"
+        "QPushButton:hover { border-color:#39A5C8; color:#EAF6FC; }"
+        "QPushButton:checked { background:#142838; border-color:#39A5C8; color:#79DBFF; }"));
+    connect(m_toggleCfgBtn, &QPushButton::toggled, this, &ProtocolDockWidget::setConfigVisible);
+    topLay->addWidget(m_toggleCfgBtn);
+    root->addWidget(topBar);
+
+    // 主分栏：左/上为串口物理层与帧参数配置，右/下为解码表格
+    m_splitter = new QSplitter(Qt::Horizontal, serialPage);
+    m_splitter->setChildrenCollapsible(false);
+
+    m_configScroll = new QScrollArea(m_splitter);
+    m_configScroll->setWidgetResizable(true);
+    m_configScroll->setFrameShape(QFrame::NoFrame);
+    m_configScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_configScroll->setMinimumWidth(332);
+    m_configScroll->setMaximumWidth(410);
+    m_configScroll->setStyleSheet(QStringLiteral("QScrollArea { background:transparent; }"));
+
+    auto *cfgPage = new QWidget(m_configScroll);
+    cfgPage->setStyleSheet(QStringLiteral("QWidget { background:transparent; }"));
+    auto *cfgRoot = new QVBoxLayout(cfgPage);
+    cfgRoot->setContentsMargins(2, 2, 4, 2);
+    cfgRoot->setSpacing(6);
+
+    m_cfgStack = new QStackedWidget(cfgPage);
+    cfgRoot->addWidget(m_cfgStack);
+
+    m_serConfigBody = new QWidget(m_cfgStack);
+    auto *bodyLay = new QVBoxLayout(m_serConfigBody);
+    bodyLay->setContentsMargins(0, 0, 0, 0);
+    bodyLay->setSpacing(6);
+
+    // ---- 1. 总线与物理层 ----
+    auto *busBox = new QGroupBox(QStringLiteral("总线与物理层"), m_serConfigBody);
+    auto *busLay = new QVBoxLayout(busBox);
+    busLay->setContentsMargins(8, 12, 8, 8);
+    busLay->setSpacing(5);
+
+    auto makeBusLbl = [busBox](const QString &text) -> QLabel * {
+        auto *l = new QLabel(text, busBox);
+        l->setFixedWidth(60);
+        return l;
+    };
+
+    auto *topForm = new QFormLayout();
+    topForm->setContentsMargins(0, 0, 0, 0);
+    topForm->setSpacing(5);
+    topForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+    auto *protoRow = new QWidget(busBox);
+    auto *protoLay = new QHBoxLayout(protoRow);
+    protoLay->setContentsMargins(0, 0, 0, 0);
+    protoLay->setSpacing(0);
+    auto *protoGrp = new QButtonGroup(protoRow);
+    protoGrp->setExclusive(true);
+    const char *protoNames[4] = {"UART", "RS-232", "RS-485", "RS-422"};
+    for (int i = 0; i < 4; ++i) {
+        auto *btn = new QPushButton(QString::fromUtf8(protoNames[i]), protoRow);
+        btn->setObjectName(QStringLiteral("serProtoBtn%1").arg(i));
+        btn->setCheckable(true);
+        btn->setStyleSheet(protoSegStyle(static_cast<size_t>(i), 4));
+        m_serProtoBtns[i] = btn;
+        protoGrp->addButton(btn, i);
+        protoLay->addWidget(btn);
+    }
+    m_serProtoBtns[0]->setChecked(true);
+    connect(protoGrp, QOverload<int>::of(&QButtonGroup::buttonClicked), this, [this](int idx) {
+        m_serProtoIndex = qBound(0, idx, 3);
+        SerialDecoderConfig cfg = serialConfig();
+        cfg.applyProtocolPreset(static_cast<SerialProtocol>(m_serProtoIndex));
+        syncSerialUi(cfg);
+        emitSerialConfig();
+    });
+    topForm->addRow(makeBusLbl(QStringLiteral("协议类型")), protoRow);
+
+    m_serDiffRowLabel = makeBusLbl(QStringLiteral("接线方式"));
+    m_serDiffRow = new QWidget(busBox);
+    auto *diffLay = new QHBoxLayout(m_serDiffRow);
+    diffLay->setContentsMargins(0, 0, 0, 0);
+    diffLay->setSpacing(0);
+    auto *diffGrp = new QButtonGroup(m_serDiffRow);
+    diffGrp->setExclusive(true);
+    const char *diffNames[2] = {"单通道", "双通道 A−B"};
+    for (int i = 0; i < 2; ++i) {
+        auto *btn = new QPushButton(QString::fromUtf8(diffNames[i]), m_serDiffRow);
+        btn->setObjectName(QStringLiteral("serDiffBtn%1").arg(i));
+        btn->setCheckable(true);
+        btn->setStyleSheet(protoSegStyle(static_cast<size_t>(i), 2));
+        m_serDiffBtns[i] = btn;
+        diffGrp->addButton(btn, i);
+        diffLay->addWidget(btn);
+    }
+    if (m_serDiffBtns[0]) {
+        m_serDiffBtns[0]->setToolTip(QStringLiteral(
+            "单通道直采：正接通道(+)、负接地为单端；正接通道(+)、负接通道(−)为硬件差分直采（RS-485/422 推荐）"));
+    }
+    if (m_serDiffBtns[1]) {
+        m_serDiffBtns[1]->setToolTip(QStringLiteral(
+            "双通道软件差分：将正相 A(+) 与负相 B(−) 分别接入两路通道，由上位机相减得到 A − B 差分信号"));
+    }
+    m_serDiffBtns[0]->setChecked(true);
+    connect(diffGrp, QOverload<int>::of(&QButtonGroup::buttonClicked), this, [this](int idx) {
+        Q_UNUSED(idx);
+        updateSerialFieldVisibility();
+        updateSummaryLabel();
+        emitSerialConfig();
+    });
+    topForm->addRow(m_serDiffRowLabel, m_serDiffRow);
+
+    auto *chALabel = makeBusLbl(QStringLiteral("信号通道"));
+    chALabel->setObjectName(QStringLiteral("serChALabel"));
+    m_serChACombo = new QComboBox(busBox);
+    populateSerial32Channels(m_serChACombo);
+    connect(m_serChACombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+        emitSerialConfig();
+    });
+    topForm->addRow(chALabel, m_serChACombo);
+
+    m_serChBLabel = makeBusLbl(QStringLiteral("负相通道 B"));
+    m_serChBWrap = new QWidget(busBox);
+    auto *chBLay = new QHBoxLayout(m_serChBWrap);
+    chBLay->setContentsMargins(0, 0, 0, 0);
+    m_serChBCombo = new QComboBox(m_serChBWrap);
+    populateSerial32Channels(m_serChBCombo);
+    m_serChBCombo->setCurrentIndex(1);
+    connect(m_serChBCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+        emitSerialConfig();
+    });
+    chBLay->addWidget(m_serChBCombo);
+    topForm->addRow(m_serChBLabel, m_serChBWrap);
+    busLay->addLayout(topForm);
+
+    auto *rxContainer = new QWidget(busBox);
+    rxContainer->setObjectName(QStringLiteral("serRxContainer"));
+    auto *rxForm = new QFormLayout(rxContainer);
+    rxForm->setContentsMargins(0, 0, 0, 0);
+    rxForm->setSpacing(5);
+    rxForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+    m_serRxCheckLabel = makeBusLbl(QStringLiteral("全双工 RX"));
+    m_serRxEnableCheck = new QCheckBox(QStringLiteral("同时解码 RX 通道"), rxContainer);
+    m_serRxEnableCheck->setChecked(true);
+    connect(m_serRxEnableCheck, &QCheckBox::toggled, this, [this]() {
+        updateSerialFieldVisibility();
+        emitSerialConfig();
+    });
+    rxForm->addRow(m_serRxCheckLabel, m_serRxEnableCheck);
+
+    m_serRxChALabel = makeBusLbl(QStringLiteral("RX+(A) 通道"));
+    m_serRxChAWrap = new QWidget(rxContainer);
+    auto *rxALay = new QHBoxLayout(m_serRxChAWrap);
+    rxALay->setContentsMargins(0, 0, 0, 0);
+    m_serRxChACombo = new QComboBox(m_serRxChAWrap);
+    populateSerial32Channels(m_serRxChACombo);
+    m_serRxChACombo->setCurrentIndex(2);
+    connect(m_serRxChACombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+        emitSerialConfig();
+    });
+    rxALay->addWidget(m_serRxChACombo);
+    rxForm->addRow(m_serRxChALabel, m_serRxChAWrap);
+
+    m_serRxChBLabel = makeBusLbl(QStringLiteral("RX−(B) 通道"));
+    m_serRxChBWrap = new QWidget(rxContainer);
+    auto *rxBLay = new QHBoxLayout(m_serRxChBWrap);
+    rxBLay->setContentsMargins(0, 0, 0, 0);
+    m_serRxChBCombo = new QComboBox(m_serRxChBWrap);
+    populateSerial32Channels(m_serRxChBCombo);
+    m_serRxChBCombo->setCurrentIndex(3);
+    connect(m_serRxChBCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+        emitSerialConfig();
+    });
+    rxBLay->addWidget(m_serRxChBCombo);
+    rxForm->addRow(m_serRxChBLabel, m_serRxChBWrap);
+    busLay->addWidget(rxContainer);
+
+    auto *botForm = new QFormLayout();
+    botForm->setContentsMargins(0, 0, 0, 0);
+    botForm->setSpacing(5);
+    botForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+    auto *threshRow = new QWidget(busBox);
+    auto *threshLay = new QHBoxLayout(threshRow);
+    threshLay->setContentsMargins(0, 0, 0, 0);
+    threshLay->setSpacing(4);
+    m_serThreshSpin = new QDoubleSpinBox(threshRow);
+    m_serThreshSpin->setRange(-25.0, 25.0);
+    m_serThreshSpin->setDecimals(3);
+    m_serThreshSpin->setSingleStep(0.10);
+    m_serThreshSpin->setSuffix(QStringLiteral(" V"));
+    m_serThreshSpin->setValue(1.65);
+    connect(m_serThreshSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this]() {
+        emitSerialConfig();
+    });
+    m_serAutoThreshBtn = new QPushButton(QStringLiteral("自动阈值"), threshRow);
+    m_serAutoThreshBtn->setMinimumWidth(72);
+    m_serAutoThreshBtn->setStyleSheet(QStringLiteral("padding:2px 6px; font-size:11px;"));
+    connect(m_serAutoThreshBtn, &QPushButton::clicked, this, &ProtocolDockWidget::serialAutoThresholdRequested);
+    threshLay->addWidget(m_serThreshSpin, 1);
+    threshLay->addWidget(m_serAutoThreshBtn);
+    botForm->addRow(makeBusLbl(QStringLiteral("判决阈值")), threshRow);
+
+    m_serHystSpin = new QDoubleSpinBox(busBox);
+    m_serHystSpin->setRange(0.0, 10.0);
+    m_serHystSpin->setDecimals(3);
+    m_serHystSpin->setSingleStep(0.05);
+    m_serHystSpin->setSuffix(QStringLiteral(" V"));
+    m_serHystSpin->setValue(0.20);
+    connect(m_serHystSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this]() {
+        emitSerialConfig();
+    });
+    botForm->addRow(makeBusLbl(QStringLiteral("迟滞宽度")), m_serHystSpin);
+
+    m_serInvertCheck = new QCheckBox(QStringLiteral("逻辑反转（低电平为 1）"), busBox);
+    connect(m_serInvertCheck, &QCheckBox::toggled, this, [this]() {
+        emitSerialConfig();
+    });
+    botForm->addRow(makeBusLbl(QStringLiteral("极性设置")), m_serInvertCheck);
+    busLay->addLayout(botForm);
+
+    bodyLay->addWidget(busBox);
+
+    // ---- 2. 帧格式与显示 ----
+    auto *fmtBox = new QGroupBox(QStringLiteral("帧格式与显示"), m_serConfigBody);
+    auto *fmtForm = new QFormLayout(fmtBox);
+    fmtForm->setContentsMargins(8, 12, 8, 8);
+    fmtForm->setSpacing(5);
+    fmtForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+    auto *baudRow = new QWidget(fmtBox);
+    auto *baudLay = new QHBoxLayout(baudRow);
+    baudLay->setContentsMargins(0, 0, 0, 0);
+    baudLay->setSpacing(4);
+    m_serBaudCombo = new QComboBox(baudRow);
+    m_serBaudCombo->setEditable(true);
+    m_serBaudCombo->setInsertPolicy(QComboBox::NoInsert);
+    m_serBaudCombo->setValidator(new QIntValidator(50, 50000000, m_serBaudCombo));
+    for (int br : SerialDecoder::standardBaudRates())
+        m_serBaudCombo->addItem(QString::number(br), br);
+    m_serBaudCombo->setCurrentText(QStringLiteral("115200"));
+    connect(m_serBaudCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+        updateSummaryLabel();
+        emitSerialConfig();
+    });
+    connect(m_serBaudCombo->lineEdit(), &QLineEdit::editingFinished, this, [this]() {
+        updateSummaryLabel();
+        emitSerialConfig();
+    });
+    m_serAutoBaudBtn = new QPushButton(QStringLiteral("自动探测"), baudRow);
+    m_serAutoBaudBtn->setMinimumWidth(72);
+    m_serAutoBaudBtn->setStyleSheet(QStringLiteral("padding:2px 6px; font-size:11px;"));
+    connect(m_serAutoBaudBtn, &QPushButton::clicked, this, &ProtocolDockWidget::serialAutoBaudRequested);
+    baudLay->addWidget(m_serBaudCombo, 1);
+    baudLay->addWidget(m_serAutoBaudBtn);
+    fmtForm->addRow(QStringLiteral("波特率"), baudRow);
+
+    m_serOversampleLabel = new QLabel(QStringLiteral("等待采样数据"), fmtBox);
+    m_serOversampleLabel->setStyleSheet(QStringLiteral("color:#8EA2B8; font-size:11px;"));
+    fmtForm->addRow(QStringLiteral("过采样倍比"), m_serOversampleLabel);
+
+    auto *dpRow = new QWidget(fmtBox);
+    auto *dpLay = new QHBoxLayout(dpRow);
+    dpLay->setContentsMargins(0, 0, 0, 0);
+    dpLay->setSpacing(4);
+    m_serDataBitsCombo = new QComboBox(dpRow);
+    for (int db = 5; db <= 9; ++db)
+        m_serDataBitsCombo->addItem(QStringLiteral("%1 位").arg(db), db);
+    m_serDataBitsCombo->setCurrentIndex(3);
+    m_serParityCombo = new QComboBox(dpRow);
+    m_serParityCombo->addItem(QStringLiteral("无校验"), static_cast<int>(SerialParity::None));
+    m_serParityCombo->addItem(QStringLiteral("偶校验"), static_cast<int>(SerialParity::Even));
+    m_serParityCombo->addItem(QStringLiteral("奇校验"), static_cast<int>(SerialParity::Odd));
+    m_serParityCombo->addItem(QStringLiteral("固定 1"), static_cast<int>(SerialParity::Mark));
+    m_serParityCombo->addItem(QStringLiteral("固定 0"), static_cast<int>(SerialParity::Space));
+    connect(m_serDataBitsCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+        updateSummaryLabel();
+        emitSerialConfig();
+    });
+    connect(m_serParityCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+        updateSummaryLabel();
+        emitSerialConfig();
+    });
+    dpLay->addWidget(m_serDataBitsCombo, 1);
+    dpLay->addWidget(m_serParityCombo, 1);
+    fmtForm->addRow(QStringLiteral("数据 / 校验"), dpRow);
+
+    auto *soRow = new QWidget(fmtBox);
+    auto *soLay = new QHBoxLayout(soRow);
+    soLay->setContentsMargins(0, 0, 0, 0);
+    soLay->setSpacing(4);
+    m_serStopBitsCombo = new QComboBox(soRow);
+    m_serStopBitsCombo->addItem(QStringLiteral("1 位"), 1.0);
+    m_serStopBitsCombo->addItem(QStringLiteral("1.5 位"), 1.5);
+    m_serStopBitsCombo->addItem(QStringLiteral("2 位"), 2.0);
+    m_serOrderCombo = new QComboBox(soRow);
+    m_serOrderCombo->addItem(QStringLiteral("LSB 在前"), static_cast<int>(SerialBitOrder::LsbFirst));
+    m_serOrderCombo->addItem(QStringLiteral("MSB 在前"), static_cast<int>(SerialBitOrder::MsbFirst));
+    connect(m_serStopBitsCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+        updateSummaryLabel();
+        emitSerialConfig();
+    });
+    connect(m_serOrderCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+        emitSerialConfig();
+    });
+    soLay->addWidget(m_serStopBitsCombo, 1);
+    soLay->addWidget(m_serOrderCombo, 1);
+    fmtForm->addRow(QStringLiteral("停止 / 字节序"), soRow);
+
+    auto *radixRow = new QWidget(fmtBox);
+    auto *radixLay = new QHBoxLayout(radixRow);
+    radixLay->setContentsMargins(0, 0, 0, 0);
+    radixLay->setSpacing(0);
+    auto *radixGrp = new QButtonGroup(radixRow);
+    radixGrp->setExclusive(true);
+    const char *radixNames[4] = {"Hex", "ASCII", "Dec", "Bin"};
+    for (int i = 0; i < 4; ++i) {
+        auto *btn = new QPushButton(QString::fromUtf8(radixNames[i]), radixRow);
+        btn->setCheckable(true);
+        btn->setStyleSheet(protoSegStyle(static_cast<size_t>(i), 4));
+        m_serRadixBtns[i] = btn;
+        radixGrp->addButton(btn, i);
+        radixLay->addWidget(btn);
+    }
+    m_serRadixBtns[0]->setChecked(true);
+    connect(radixGrp, QOverload<int>::of(&QButtonGroup::buttonClicked), this, [this](int idx) {
+        m_serRadixIndex = qBound(0, idx, 3);
+        updateSummaryLabel();
+        emitSerialConfig();
+    });
+    fmtForm->addRow(QStringLiteral("显示进制"), radixRow);
+
+    m_serGapSpin = new QDoubleSpinBox(fmtBox);
+    m_serGapSpin->setRange(0.5, 50.0);
+    m_serGapSpin->setDecimals(1);
+    m_serGapSpin->setSingleStep(0.5);
+    m_serGapSpin->setSuffix(QStringLiteral(" 字符"));
+    m_serGapSpin->setValue(3.5);
+    connect(m_serGapSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this]() {
+        emitSerialConfig();
+    });
+    fmtForm->addRow(QStringLiteral("分包间隔"), m_serGapSpin);
+
+    auto *ovCol = new QWidget(fmtBox);
+    auto *ovLay = new QVBoxLayout(ovCol);
+    ovLay->setContentsMargins(0, 0, 0, 0);
+    ovLay->setSpacing(4);
+    m_serShowBusCheck = new QCheckBox(QStringLiteral("显示总线解码轨"), ovCol);
+    m_serShowBusCheck->setChecked(true);
+    m_serShowThreshCheck = new QCheckBox(QStringLiteral("显示判决阈值线"), ovCol);
+    m_serShowDiffCheck = new QCheckBox(QStringLiteral("显示差分波形 A−B"), ovCol);
+    m_serShowDiffCheck->setChecked(true);
+    connect(m_serShowBusCheck, &QCheckBox::toggled, this, [this]() { emitSerialConfig(); });
+    connect(m_serShowThreshCheck, &QCheckBox::toggled, this, [this]() { emitSerialConfig(); });
+    connect(m_serShowDiffCheck, &QCheckBox::toggled, this, [this]() { emitSerialConfig(); });
+    ovLay->addWidget(m_serShowBusCheck);
+    ovLay->addWidget(m_serShowThreshCheck);
+    ovLay->addWidget(m_serShowDiffCheck);
+    fmtForm->addRow(QStringLiteral("波形叠加"), ovCol);
+
+    bodyLay->addWidget(fmtBox);
+    m_cfgStack->addWidget(m_serConfigBody); // index 0: Serial
+
+    // ---- SPI 配置页 (m_cfgStack index 1) ----
+    m_spiConfigBody = new QWidget(m_cfgStack);
+    auto *spiBodyLay = new QVBoxLayout(m_spiConfigBody);
+    spiBodyLay->setContentsMargins(0, 0, 0, 0);
+    spiBodyLay->setSpacing(6);
+
+    auto makeSpiLbl = [](QWidget *parent, const QString &text) -> QLabel * {
+        auto *l = new QLabel(text, parent);
+        l->setFixedWidth(68);
+        return l;
+    };
+
+    // SPI 1. 通道映射
+    auto *spiMapBox = new QGroupBox(QStringLiteral("通道映射"), m_spiConfigBody);
+    auto *spiMapForm = new QFormLayout(spiMapBox);
+    spiMapForm->setContentsMargins(8, 12, 8, 8);
+    spiMapForm->setSpacing(5);
+    spiMapForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+    m_spiSclkCombo = new QComboBox(spiMapBox);
+    populateSerial32Channels(m_spiSclkCombo);
+    m_spiSclkCombo->setCurrentIndex(0);
+    connect(m_spiSclkCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+        emitSpiConfig();
+    });
+    spiMapForm->addRow(makeSpiLbl(spiMapBox, QStringLiteral("SCLK 时钟")), m_spiSclkCombo);
+
+    m_spiMosiCombo = new QComboBox(spiMapBox);
+    populateOptional32Channels(m_spiMosiCombo, QStringLiteral("禁用"));
+    m_spiMosiCombo->setCurrentIndex(m_spiMosiCombo->findData(1));
+    connect(m_spiMosiCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+        if (!m_updating) {
+            const int mosi = m_spiMosiCombo->currentData().toInt();
+            const int miso = m_spiMisoCombo ? m_spiMisoCombo->currentData().toInt() : -1;
+            if (mosi >= 0) {
+                m_lastValidMosiCh = mosi;
+            } else if (miso < 0 && m_spiMisoCombo) {
+                const int sclk = m_spiSclkCombo ? m_spiSclkCombo->currentData().toInt() : 0;
+                const int fallback = (m_lastValidMisoCh >= 0 && m_lastValidMisoCh != sclk)
+                    ? m_lastValidMisoCh : (sclk == 2 ? 1 : 2);
+                const QSignalBlocker b(m_spiMisoCombo);
+                const int idx = m_spiMisoCombo->findData(fallback);
+                if (idx >= 0) m_spiMisoCombo->setCurrentIndex(idx);
+            }
+        }
+        updateSpiFieldVisibility();
+        emitSpiConfig();
+    });
+    spiMapForm->addRow(makeSpiLbl(spiMapBox, QStringLiteral("MOSI 主发")), m_spiMosiCombo);
+
+    m_spiMisoCombo = new QComboBox(spiMapBox);
+    populateOptional32Channels(m_spiMisoCombo, QStringLiteral("禁用"));
+    m_spiMisoCombo->setCurrentIndex(m_spiMisoCombo->findData(2));
+    connect(m_spiMisoCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+        if (!m_updating) {
+            const int miso = m_spiMisoCombo->currentData().toInt();
+            const int mosi = m_spiMosiCombo ? m_spiMosiCombo->currentData().toInt() : -1;
+            if (miso >= 0) {
+                m_lastValidMisoCh = miso;
+            } else if (mosi < 0 && m_spiMosiCombo) {
+                const int sclk = m_spiSclkCombo ? m_spiSclkCombo->currentData().toInt() : 0;
+                const int fallback = (m_lastValidMosiCh >= 0 && m_lastValidMosiCh != sclk)
+                    ? m_lastValidMosiCh : (sclk == 1 ? 2 : 1);
+                const QSignalBlocker b(m_spiMosiCombo);
+                const int idx = m_spiMosiCombo->findData(fallback);
+                if (idx >= 0) m_spiMosiCombo->setCurrentIndex(idx);
+            }
+        }
+        updateSpiFieldVisibility();
+        emitSpiConfig();
+    });
+    spiMapForm->addRow(makeSpiLbl(spiMapBox, QStringLiteral("MISO 主收")), m_spiMisoCombo);
+
+    m_spiCsCombo = new QComboBox(spiMapBox);
+    populateOptional32Channels(m_spiCsCombo, QStringLiteral("无片选 (Timeout)"));
+    m_spiCsCombo->setCurrentIndex(m_spiCsCombo->findData(3));
+    connect(m_spiCsCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+        updateSpiFieldVisibility();
+        emitSpiConfig();
+    });
+    spiMapForm->addRow(makeSpiLbl(spiMapBox, QStringLiteral("CS 片选")), m_spiCsCombo);
+    spiBodyLay->addWidget(spiMapBox);
+
+    // SPI 2. 协议与帧格式
+    auto *spiFmtBox = new QGroupBox(QStringLiteral("协议与帧格式"), m_spiConfigBody);
+    auto *spiFmtForm = new QFormLayout(spiFmtBox);
+    spiFmtForm->setContentsMargins(8, 12, 8, 8);
+    spiFmtForm->setSpacing(5);
+    spiFmtForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+    auto *spiModeRow = new QWidget(spiFmtBox);
+    auto *spiModeLay = new QHBoxLayout(spiModeRow);
+    spiModeLay->setContentsMargins(0, 0, 0, 0);
+    spiModeLay->setSpacing(0);
+    auto *spiModeGrp = new QButtonGroup(spiModeRow);
+    spiModeGrp->setExclusive(true);
+    static const char *const kSpiModeTexts[4] = {
+        "Mode 0\n(0,0)", "Mode 1\n(0,1)", "Mode 2\n(1,0)", "Mode 3\n(1,1)"
+    };
+    static const char *const kSpiModeTips[4] = {
+        "Mode 0 (CPOL=0, CPHA=0)：SCLK 空闲为低电平，第 1 个边沿（上升沿）采样，下降沿切换",
+        "Mode 1 (CPOL=0, CPHA=1)：SCLK 空闲为低电平，第 2 个边沿（下降沿）采样，上升沿切换",
+        "Mode 2 (CPOL=1, CPHA=0)：SCLK 空闲为高电平，第 1 个边沿（下降沿）采样，上升沿切换",
+        "Mode 3 (CPOL=1, CPHA=1)：SCLK 空闲为高电平，第 2 个边沿（上升沿）采样，下降沿切换"
+    };
+    for (int i = 0; i < 4; ++i) {
+        auto *btn = new QPushButton(QString::fromUtf8(kSpiModeTexts[i]), spiModeRow);
+        btn->setObjectName(QStringLiteral("spiModeBtn%1").arg(i));
+        btn->setCheckable(true);
+        btn->setToolTip(QString::fromUtf8(kSpiModeTips[i]));
+        btn->setStyleSheet(protoSegStyle(static_cast<size_t>(i), 4, QStringLiteral("2px 2px")));
+        m_spiModeBtns[i] = btn;
+        spiModeGrp->addButton(btn, i);
+        spiModeLay->addWidget(btn);
+    }
+    m_spiModeBtns[0]->setChecked(true);
+    connect(spiModeGrp, QOverload<int>::of(&QButtonGroup::buttonClicked), this, [this](int idx) {
+        m_spiModeIndex = qBound(0, idx, 3);
+        emitSpiConfig();
+    });
+    spiFmtForm->addRow(makeSpiLbl(spiFmtBox, QStringLiteral("SPI 模式")), spiModeRow);
+
+    m_spiWordBitsCombo = new QComboBox(spiFmtBox);
+    m_spiWordBitsCombo->setEditable(true);
+    m_spiWordBitsCombo->setInsertPolicy(QComboBox::NoInsert);
+    m_spiWordBitsCombo->setValidator(new QIntValidator(4, 32, m_spiWordBitsCombo));
+    for (int wb : {8, 12, 16, 24, 32})
+        m_spiWordBitsCombo->addItem(QString::number(wb), wb);
+    m_spiWordBitsCombo->setCurrentText(QStringLiteral("8"));
+    connect(m_spiWordBitsCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+        emitSpiConfig();
+    });
+    connect(m_spiWordBitsCombo->lineEdit(), &QLineEdit::editingFinished, this, [this]() {
+        if (!m_updating && m_spiWordBitsCombo) {
+            bool ok = false;
+            int wb = m_spiWordBitsCombo->currentText().trimmed().toInt(&ok);
+            wb = ok ? qBound(4, wb, 32) : 8;
+            const QSignalBlocker b(m_spiWordBitsCombo);
+            m_spiWordBitsCombo->setCurrentText(QString::number(wb));
+        }
+        emitSpiConfig();
+    });
+    spiFmtForm->addRow(makeSpiLbl(spiFmtBox, QStringLiteral("字长 (bits)")), m_spiWordBitsCombo);
+
+    auto *spiOrderRow = new QWidget(spiFmtBox);
+    auto *spiOrderLay = new QHBoxLayout(spiOrderRow);
+    spiOrderLay->setContentsMargins(0, 0, 0, 0);
+    spiOrderLay->setSpacing(0);
+    auto *spiOrderGrp = new QButtonGroup(spiOrderRow);
+    spiOrderGrp->setExclusive(true);
+    static const char *const kSpiOrderNames[2] = {"LSB 在先", "MSB 在先"};
+    for (int i = 0; i < 2; ++i) {
+        auto *btn = new QPushButton(QString::fromUtf8(kSpiOrderNames[i]), spiOrderRow);
+        btn->setCheckable(true);
+        btn->setStyleSheet(protoSegStyle(static_cast<size_t>(i), 2));
+        m_spiBitOrderBtns[i] = btn;
+        spiOrderGrp->addButton(btn, i);
+        spiOrderLay->addWidget(btn);
+    }
+    m_spiBitOrderBtns[1]->setChecked(true);
+    connect(spiOrderGrp, QOverload<int>::of(&QButtonGroup::buttonClicked), this, [this](int idx) {
+        m_spiBitOrderIndex = qBound(0, idx, 1);
+        emitSpiConfig();
+    });
+    spiFmtForm->addRow(makeSpiLbl(spiFmtBox, QStringLiteral("位序")), spiOrderRow);
+
+    m_spiCsPolLabel = makeSpiLbl(spiFmtBox, QStringLiteral("CS 极性"));
+    m_spiCsPolCombo = new QComboBox(spiFmtBox);
+    m_spiCsPolCombo->addItem(QStringLiteral("低有效 (Active Low)"), true);
+    m_spiCsPolCombo->addItem(QStringLiteral("高有效 (Active High)"), false);
+    m_spiCsPolCombo->setCurrentIndex(0);
+    connect(m_spiCsPolCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+        emitSpiConfig();
+    });
+    spiFmtForm->addRow(m_spiCsPolLabel, m_spiCsPolCombo);
+
+    m_spiIdleTimeoutLabel = makeSpiLbl(spiFmtBox, QStringLiteral("空闲超时"));
+    m_spiIdleTimeoutSpin = new QDoubleSpinBox(spiFmtBox);
+    m_spiIdleTimeoutSpin->setRange(0.05, 10000.0);
+    m_spiIdleTimeoutSpin->setDecimals(2);
+    m_spiIdleTimeoutSpin->setSingleStep(0.5);
+    m_spiIdleTimeoutSpin->setSuffix(QStringLiteral(" µs"));
+    m_spiIdleTimeoutSpin->setValue(10.0);
+    connect(m_spiIdleTimeoutSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this]() {
+        emitSpiConfig();
+    });
+    spiFmtForm->addRow(m_spiIdleTimeoutLabel, m_spiIdleTimeoutSpin);
+    spiBodyLay->addWidget(spiFmtBox);
+
+    // SPI 3. 电平判决
+    auto *spiLvlBox = new QGroupBox(QStringLiteral("电平判决"), m_spiConfigBody);
+    auto *spiLvlLay = new QVBoxLayout(spiLvlBox);
+    spiLvlLay->setContentsMargins(8, 12, 8, 8);
+    spiLvlLay->setSpacing(5);
+
+    auto *spiLvlForm = new QFormLayout();
+    spiLvlForm->setContentsMargins(0, 0, 0, 0);
+    spiLvlForm->setSpacing(5);
+    spiLvlForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+    auto *spiThreshRow = new QWidget(spiLvlBox);
+    auto *spiThreshLay = new QHBoxLayout(spiThreshRow);
+    spiThreshLay->setContentsMargins(0, 0, 0, 0);
+    spiThreshLay->setSpacing(4);
+    m_spiThreshSpin = createThresholdSpin(spiThreshRow, 1.65);
+    connect(m_spiThreshSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this]() {
+        emitSpiConfig();
+    });
+    m_spiPerChHintLabel = new QLabel(QStringLiteral("各通道独立"), spiThreshRow);
+    m_spiPerChHintLabel->setStyleSheet(QStringLiteral("color:#8EA2B8; font-size:11px;"));
+    m_spiPerChHintLabel->setVisible(false);
+    m_spiAutoThreshBtn = new QPushButton(QStringLiteral("自动阈值"), spiThreshRow);
+    m_spiAutoThreshBtn->setFixedWidth(68);
+    connect(m_spiAutoThreshBtn, &QPushButton::clicked, this, &ProtocolDockWidget::spiAutoThresholdRequested);
+    spiThreshLay->addWidget(m_spiThreshSpin, 1);
+    spiThreshLay->addWidget(m_spiPerChHintLabel, 1);
+    spiThreshLay->addWidget(m_spiAutoThreshBtn);
+    spiLvlForm->addRow(makeSpiLbl(spiLvlBox, QStringLiteral("判决阈值")), spiThreshRow);
+
+    m_spiHystSpin = new QDoubleSpinBox(spiLvlBox);
+    m_spiHystSpin->setRange(0.0, 10.0);
+    m_spiHystSpin->setDecimals(3);
+    m_spiHystSpin->setSingleStep(0.05);
+    m_spiHystSpin->setSuffix(QStringLiteral(" V"));
+    m_spiHystSpin->setValue(0.20);
+    connect(m_spiHystSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this]() {
+        emitSpiConfig();
+    });
+    spiLvlForm->addRow(makeSpiLbl(spiLvlBox, QStringLiteral("迟滞宽度")), m_spiHystSpin);
+
+    m_spiPerChCheck = new QCheckBox(QStringLiteral("各通道独立阈值"), spiLvlBox);
+    connect(m_spiPerChCheck, &QCheckBox::toggled, this, [this]() {
+        updateSpiFieldVisibility();
+        emitSpiConfig();
+    });
+    spiLvlForm->addRow(makeSpiLbl(spiLvlBox, QStringLiteral("阈值模式")), m_spiPerChCheck);
+    spiLvlLay->addLayout(spiLvlForm);
+
+    m_spiPerChWrap = new QWidget(spiLvlBox);
+    auto *perChForm = new QFormLayout(m_spiPerChWrap);
+    perChForm->setContentsMargins(0, 2, 0, 0);
+    perChForm->setSpacing(5);
+    perChForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+    m_spiSclkThreshSpin = createThresholdSpin(m_spiPerChWrap, 1.65);
+    m_spiMosiThreshSpin = createThresholdSpin(m_spiPerChWrap, 1.65);
+    m_spiMisoThreshSpin = createThresholdSpin(m_spiPerChWrap, 1.65);
+    m_spiCsThreshSpin   = createThresholdSpin(m_spiPerChWrap, 1.65);
+    for (auto *sp : {m_spiSclkThreshSpin, m_spiMosiThreshSpin, m_spiMisoThreshSpin, m_spiCsThreshSpin}) {
+        connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this]() {
+            emitSpiConfig();
+        });
+    }
+    perChForm->addRow(makeSpiLbl(m_spiPerChWrap, QStringLiteral("SCLK 阈值")), m_spiSclkThreshSpin);
+    perChForm->addRow(makeSpiLbl(m_spiPerChWrap, QStringLiteral("MOSI 阈值")), m_spiMosiThreshSpin);
+    perChForm->addRow(makeSpiLbl(m_spiPerChWrap, QStringLiteral("MISO 阈值")), m_spiMisoThreshSpin);
+    perChForm->addRow(makeSpiLbl(m_spiPerChWrap, QStringLiteral("CS 阈值")), m_spiCsThreshSpin);
+    m_spiPerChWrap->setVisible(false);
+    spiLvlLay->addWidget(m_spiPerChWrap);
+    spiBodyLay->addWidget(spiLvlBox);
+
+    // SPI 4. 显示与信号质量
+    auto *spiDispBox = new QGroupBox(QStringLiteral("显示与信号质量"), m_spiConfigBody);
+    auto *spiDispForm = new QFormLayout(spiDispBox);
+    spiDispForm->setContentsMargins(8, 12, 8, 8);
+    spiDispForm->setSpacing(5);
+    spiDispForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+    auto *spiRadixRow = new QWidget(spiDispBox);
+    auto *spiRadixLay = new QHBoxLayout(spiRadixRow);
+    spiRadixLay->setContentsMargins(0, 0, 0, 0);
+    spiRadixLay->setSpacing(0);
+    auto *spiRadixGrp = new QButtonGroup(spiRadixRow);
+    spiRadixGrp->setExclusive(true);
+    for (int i = 0; i < 4; ++i) {
+        auto *btn = new QPushButton(QString::fromUtf8(radixNames[i]), spiRadixRow);
+        btn->setCheckable(true);
+        btn->setStyleSheet(protoSegStyle(static_cast<size_t>(i), 4));
+        m_spiRadixBtns[i] = btn;
+        spiRadixGrp->addButton(btn, i);
+        spiRadixLay->addWidget(btn);
+    }
+    m_spiRadixBtns[0]->setChecked(true);
+    connect(spiRadixGrp, QOverload<int>::of(&QButtonGroup::buttonClicked), this, [this](int idx) {
+        m_spiRadixIndex = qBound(0, idx, 3);
+        emitSpiConfig();
+    });
+    spiDispForm->addRow(makeSpiLbl(spiDispBox, QStringLiteral("显示进制")), spiRadixRow);
+
+    auto *spiOvCol = new QWidget(spiDispBox);
+    auto *spiOvLay = new QVBoxLayout(spiOvCol);
+    spiOvLay->setContentsMargins(0, 0, 0, 0);
+    spiOvLay->setSpacing(4);
+    m_spiShowBusCheck = new QCheckBox(QStringLiteral("在波形画布叠加 SPI 总线条带"), spiOvCol);
+    m_spiShowBusCheck->setChecked(true);
+    m_spiShowThreshCheck = new QCheckBox(QStringLiteral("显示电平判决阈值线"), spiOvCol);
+    connect(m_spiShowBusCheck, &QCheckBox::toggled, this, [this]() { emitSpiConfig(); });
+    connect(m_spiShowThreshCheck, &QCheckBox::toggled, this, [this]() { emitSpiConfig(); });
+    spiOvLay->addWidget(m_spiShowBusCheck);
+    spiOvLay->addWidget(m_spiShowThreshCheck);
+    spiDispForm->addRow(makeSpiLbl(spiDispBox, QStringLiteral("波形叠加")), spiOvCol);
+
+    m_spiSignalInfoLabel = new QLabel(QStringLiteral("等待采样数据"), spiDispBox);
+    m_spiSignalInfoLabel->setWordWrap(true);
+    m_spiSignalInfoLabel->setStyleSheet(QStringLiteral("color:#8EA2B8; font-size:11px;"));
+    spiDispForm->addRow(makeSpiLbl(spiDispBox, QStringLiteral("信号质量")), m_spiSignalInfoLabel);
+    spiBodyLay->addWidget(spiDispBox);
+
+    m_cfgStack->addWidget(m_spiConfigBody); // index 1: SPI
+
+    // ---- 3. 录波全记录后台解码（串口与 SPI 共用） ----
+    auto *replayBox = new QGroupBox(QStringLiteral("录波全记录解码"), cfgPage);
+    m_serReplayBox = replayBox;
+    auto *repLay = new QVBoxLayout(replayBox);
+    repLay->setContentsMargins(8, 12, 8, 8);
+    repLay->setSpacing(6);
+    auto *repBtnRow = new QHBoxLayout();
+    repBtnRow->setSpacing(6);
+    m_serFullDecodeBtn = new QPushButton(QStringLiteral("全记录后台解码"), replayBox);
+    m_serFullDecodeBtn->setObjectName(QStringLiteral("serFullDecodeBtn"));
+    m_serCancelFullBtn = new QPushButton(QStringLiteral("取消"), replayBox);
+    m_serCancelFullBtn->setEnabled(false);
+    m_serCancelFullBtn->setVisible(false);
+    connect(m_serFullDecodeBtn, &QPushButton::clicked, this, &ProtocolDockWidget::serialFullRecordDecodeRequested);
+    connect(m_serCancelFullBtn, &QPushButton::clicked, this, &ProtocolDockWidget::serialFullRecordCancelRequested);
+    repBtnRow->addWidget(m_serFullDecodeBtn, 1);
+    repBtnRow->addWidget(m_serCancelFullBtn);
+    repLay->addLayout(repBtnRow);
+
+    m_serFullProgress = new QProgressBar(replayBox);
+    m_serFullProgress->setRange(0, 100);
+    m_serFullProgress->setValue(0);
+    m_serFullProgress->setFixedHeight(10);
+    m_serFullProgress->setTextVisible(false);
+    m_serFullProgress->setVisible(false);
+    repLay->addWidget(m_serFullProgress);
+
+    m_serFullStatus = new QLabel(QStringLiteral("当前视窗将自动解码；长记录可触发全段解码"), replayBox);
+    m_serFullStatus->setWordWrap(true);
+    m_serFullStatus->setStyleSheet(QStringLiteral("color:#8EA2B8; font-size:11px;"));
+    repLay->addWidget(m_serFullStatus);
+    m_serReplayBox->setVisible(false);
+    cfgRoot->addWidget(replayBox);
+    cfgRoot->addStretch(1);
+    m_configScroll->setWidget(cfgPage);
+
+    m_tableStack = new QStackedWidget(m_splitter);
+    if (m_liveTable) m_tableStack->addWidget(m_liveTable);
+    if (m_replayTable) m_tableStack->addWidget(m_replayTable);
+
+    m_splitter->addWidget(m_configScroll);
+    m_splitter->addWidget(m_tableStack);
+    m_splitter->setStretchFactor(0, 0);
+    m_splitter->setStretchFactor(1, 1);
+    m_splitter->setSizes({306, 700});
+    root->addWidget(m_splitter, 1);
+
+    updateSerialFieldVisibility();
+    updateSpiFieldVisibility();
+    updateCfgStackHeight();
+    updateSummaryLabel();
+}
+
+void ProtocolDockWidget::resizeEvent(QResizeEvent *event)
+{
+    QWidget::resizeEvent(event);
+    updateSplitterOrientation();
+}
+
+void ProtocolDockWidget::updateSplitterOrientation()
+{
+    if (!m_splitter || !m_configScroll) return;
+    const bool horiz = (width() >= 580 && width() > height() * 11 / 10);
+    const Qt::Orientation target = horiz ? Qt::Horizontal : Qt::Vertical;
+    if (m_splitter->orientation() != target) {
+        m_splitter->setOrientation(target);
+        if (horiz) {
+            m_configScroll->setMinimumWidth(272);
+            m_configScroll->setMaximumWidth(356);
+            m_configScroll->setMinimumHeight(0);
+            m_configScroll->setMaximumHeight(QWIDGETSIZE_MAX);
+            m_splitter->setSizes({306, qMax(260, width() - 310)});
+        } else {
+            m_configScroll->setMinimumWidth(0);
+            m_configScroll->setMaximumWidth(QWIDGETSIZE_MAX);
+            m_configScroll->setMinimumHeight(120);
+            m_configScroll->setMaximumHeight(QWIDGETSIZE_MAX);
+            const int cfgH = qBound(150, height() * 44 / 100, 290);
+            m_splitter->setSizes({cfgH, qMax(140, height() - cfgH - 12)});
+        }
+    }
+}
+
+void ProtocolDockWidget::setReservedBus(const QString &name)
+{
+    m_reservedPage->setText(name.isEmpty() ? QString() : QStringLiteral("%1 解码尚未实现").arg(name));
+    m_busStack->setCurrentIndex(name.isEmpty() ? 0 : 1);
+}
+
+void ProtocolDockWidget::setActiveBus(ProtocolBusKind bus)
+{
+    m_activeBus = bus;
+    if (m_busStack)
+        m_busStack->setCurrentIndex(0);
+    if (m_cfgStack) {
+        const int idx = (bus == ProtocolBusKind::Spi) ? 1 : 0;
+        m_cfgStack->setCurrentIndex(idx);
+        updateCfgStackHeight();
+    }
+    if (m_liveTable)
+        m_liveTable->setActiveBusMode(bus);
+    if (m_replayTable)
+        m_replayTable->setActiveBusMode(bus);
+    updateSummaryLabel();
+}
+
+void ProtocolDockWidget::updateCfgStackHeight()
+{
+    if (!m_cfgStack) return;
+    const int cur = m_cfgStack->currentIndex();
+    for (int i = 0; i < m_cfgStack->count(); ++i) {
+        if (QWidget *w = m_cfgStack->widget(i)) {
+            w->setSizePolicy(QSizePolicy::Preferred,
+                             i == cur ? QSizePolicy::Preferred : QSizePolicy::Ignored);
+        }
+    }
+    m_cfgStack->updateGeometry();
+}
+
+void ProtocolDockWidget::setLiveMode(bool live)
+{
+    m_liveMode = live;
+    if (m_tableStack) {
+        ProtocolPanel *target = live ? m_liveTable : m_replayTable;
+        if (target && m_tableStack->indexOf(target) >= 0)
+            m_tableStack->setCurrentWidget(target);
+    }
+}
+
+void ProtocolDockWidget::setRecordReplayMode(bool recordReplay)
+{
+    m_recordReplay = recordReplay;
+    if (m_serReplayBox)
+        m_serReplayBox->setVisible(recordReplay);
+}
+
+void ProtocolDockWidget::setConfigVisible(bool visible)
+{
+    if (m_configScroll)
+        m_configScroll->setVisible(visible);
+    if (m_toggleCfgBtn) {
+        const QSignalBlocker b(m_toggleCfgBtn);
+        m_toggleCfgBtn->setChecked(visible);
+        m_toggleCfgBtn->setText(visible ? QStringLiteral("配置参数 ◀") : QStringLiteral("配置参数 ▶"));
+    }
+}
+
+void ProtocolDockWidget::updateSerialFieldVisibility()
+{
+    const SerialProtocol proto = static_cast<SerialProtocol>(qBound(0, m_serProtoIndex, 3));
+    const bool diff = m_serDiffBtns[1] && m_serDiffBtns[1]->isChecked();
+    const bool is422 = (proto == SerialProtocol::Rs422);
+    const bool rxOn = is422 && m_serRxEnableCheck && m_serRxEnableCheck->isChecked();
+
+    if (m_serConfigBody) {
+        if (auto *chALbl = m_serConfigBody->findChild<QLabel *>(QStringLiteral("serChALabel"))) {
+            if (is422) chALbl->setText(diff ? QStringLiteral("TX+(A) 通道") : QStringLiteral("TX 通道"));
+            else if (proto == SerialProtocol::Rs485) chALbl->setText(diff ? QStringLiteral("A(+) 通道") : QStringLiteral("总线通道"));
+            else chALbl->setText(diff ? QStringLiteral("信号 A(+) 通道") : QStringLiteral("信号通道"));
+        }
+    }
+    if (auto *chBLbl = qobject_cast<QLabel *>(m_serChBLabel)) {
+        chBLbl->setText(is422 ? QStringLiteral("TX−(B) 通道") : QStringLiteral("B(−) 通道"));
+    }
+
+    if (m_serChBLabel) m_serChBLabel->setVisible(diff);
+    if (m_serChBWrap) m_serChBWrap->setVisible(diff);
+
+    if (auto *rxBox = m_serConfigBody ? m_serConfigBody->findChild<QWidget *>(QStringLiteral("serRxContainer")) : nullptr)
+        rxBox->setVisible(is422);
+    if (m_serRxCheckLabel) m_serRxCheckLabel->setVisible(is422);
+    if (m_serRxEnableCheck) m_serRxEnableCheck->setVisible(is422);
+    if (m_serRxChALabel) {
+        if (auto *rxALbl = qobject_cast<QLabel *>(m_serRxChALabel))
+            rxALbl->setText(diff ? QStringLiteral("RX+(A) 通道") : QStringLiteral("RX 通道"));
+        m_serRxChALabel->setVisible(rxOn);
+    }
+    if (m_serRxChAWrap) m_serRxChAWrap->setVisible(rxOn);
+    if (m_serRxChBLabel) m_serRxChBLabel->setVisible(rxOn && diff);
+    if (m_serRxChBWrap) m_serRxChBWrap->setVisible(rxOn && diff);
+
+    if (m_serShowDiffCheck)
+        m_serShowDiffCheck->setVisible(diff);
+}
+
+void ProtocolDockWidget::updateSpiFieldVisibility()
+{
+    const int mosiCh = m_spiMosiCombo ? m_spiMosiCombo->currentData().toInt() : -1;
+    const int misoCh = m_spiMisoCombo ? m_spiMisoCombo->currentData().toInt() : -1;
+    const int csCh = m_spiCsCombo ? m_spiCsCombo->currentData().toInt() : -1;
+    const bool hasCs = (csCh >= 0);
+    const bool perCh = m_spiPerChCheck && m_spiPerChCheck->isChecked();
+
+    if (m_spiCsPolLabel) m_spiCsPolLabel->setVisible(hasCs);
+    if (m_spiCsPolCombo) m_spiCsPolCombo->setVisible(hasCs);
+    if (m_spiIdleTimeoutLabel) m_spiIdleTimeoutLabel->setVisible(!hasCs);
+    if (m_spiIdleTimeoutSpin) m_spiIdleTimeoutSpin->setVisible(!hasCs);
+
+    if (m_spiThreshSpin) m_spiThreshSpin->setVisible(!perCh);
+    if (m_spiPerChHintLabel) m_spiPerChHintLabel->setVisible(perCh);
+    if (m_spiPerChWrap) m_spiPerChWrap->setVisible(perCh);
+
+    if (m_spiSclkThreshSpin) m_spiSclkThreshSpin->setEnabled(true);
+    if (m_spiMosiThreshSpin) m_spiMosiThreshSpin->setEnabled(mosiCh >= 0);
+    if (m_spiMisoThreshSpin) m_spiMisoThreshSpin->setEnabled(misoCh >= 0);
+    if (m_spiCsThreshSpin) m_spiCsThreshSpin->setEnabled(hasCs);
+}
+
+void ProtocolDockWidget::updateSummaryLabel()
+{
+    if (!m_summaryLabel) return;
+    if (m_activeBus == ProtocolBusKind::Spi) {
+        const SpiDecoderConfig cfg = spiConfig();
+        const QString orderStr = (cfg.bitOrder == SerialBitOrder::MsbFirst)
+            ? QStringLiteral("MSB") : QStringLiteral("LSB");
+        const QString sclkStr = QStringLiteral("CH%1").arg(cfg.sclkCh);
+        const QString mosiStr = cfg.hasMosi() ? QStringLiteral("CH%1").arg(cfg.mosiCh) : QStringLiteral("禁用");
+        const QString misoStr = cfg.hasMiso() ? QStringLiteral("CH%1").arg(cfg.misoCh) : QStringLiteral("禁用");
+        const QString csStr = cfg.hasCs()
+            ? QStringLiteral("CH%1(%2)").arg(cfg.csCh).arg(cfg.csActiveLow ? QStringLiteral("L") : QStringLiteral("H"))
+            : QStringLiteral("无(Timeout)");
+        QString txt = QStringLiteral("SPI Mode %1 · %2-bit %3 · SCLK=%4 MOSI=%5 MISO=%6 CS=%7")
+            .arg(cfg.spiMode())
+            .arg(cfg.wordBits)
+            .arg(orderStr, sclkStr, mosiStr, misoStr, csStr);
+        if (!cfg.hasMosi() && !cfg.hasMiso())
+            txt += QStringLiteral(" · 请至少启用 MOSI/MISO 之一");
+        else if (cfg.hasCs() && cfg.csCh == cfg.sclkCh)
+            txt += QStringLiteral(" · CS 与 SCLK 通道冲突");
+        m_summaryLabel->setText(txt);
+        return;
+    }
+
+    const SerialDecoderConfig cfg = serialConfig();
+    static const char *const kProto[] = {"UART", "RS-232", "RS-485", "RS-422"};
+    static const char *const kPar[] = {"N", "E", "O", "M", "S"};
+    static const char *const kRad[] = {"Hex", "ASCII", "Dec", "Bin"};
+    const QString protoStr = QString::fromLatin1(kProto[qBound(0, int(cfg.protocol), 3)]);
+    const QString wiring = cfg.differential ? QStringLiteral("双通道 A−B") : QStringLiteral("单通道");
+    const QString parStr = QString::fromLatin1(kPar[qBound(0, int(cfg.parity), 4)]);
+    const QString radStr = QString::fromLatin1(kRad[qBound(0, int(cfg.radix), 3)]);
+    m_summaryLabel->setText(QStringLiteral("%1 · %2 · %3 bps · %4%5%6 · %7")
+        .arg(protoStr, wiring)
+        .arg(cfg.baudRate)
+        .arg(cfg.dataBits)
+        .arg(parStr)
+        .arg(cfg.stopBits, 0, 'g', 2)
+        .arg(radStr));
+}
+
+void ProtocolDockWidget::emitSerialConfig()
+{
+    if (m_updating) return;
+    updateSummaryLabel();
+    emit serialConfigChanged(serialConfig());
+}
+
+void ProtocolDockWidget::emitSpiConfig()
+{
+    if (m_updating) return;
+    updateSummaryLabel();
+    emit spiConfigChanged(spiConfig());
+}
+
+SerialDecoderConfig ProtocolDockWidget::serialConfig() const
+{
+    SerialDecoderConfig cfg;
+    cfg.protocol = static_cast<SerialProtocol>(qBound(0, m_serProtoIndex, 3));
+    cfg.differential = m_serDiffBtns[1] && m_serDiffBtns[1]->isChecked();
+    cfg.chA = m_serChACombo ? m_serChACombo->currentIndex() : 0;
+    cfg.chB = m_serChBCombo ? m_serChBCombo->currentIndex() : 1;
+    cfg.enableRx = m_serRxEnableCheck ? m_serRxEnableCheck->isChecked() : true;
+    cfg.rxChA = m_serRxChACombo ? m_serRxChACombo->currentIndex() : 2;
+    cfg.rxChB = m_serRxChBCombo ? m_serRxChBCombo->currentIndex() : 3;
+    if (m_serBaudCombo) {
+        bool ok = false;
+        const int typed = m_serBaudCombo->currentText().trimmed().toInt(&ok);
+        cfg.baudRate = ok && typed >= 50 ? typed : m_serBaudCombo->currentData().toInt();
+        if (cfg.baudRate < 50) cfg.baudRate = 115200;
+    }
+    if (m_serDataBitsCombo) cfg.dataBits = m_serDataBitsCombo->currentData().toInt();
+    if (cfg.dataBits < 5 || cfg.dataBits > 9) cfg.dataBits = 8;
+    if (m_serParityCombo) cfg.parity = static_cast<SerialParity>(m_serParityCombo->currentData().toInt());
+    if (m_serStopBitsCombo) cfg.stopBits = m_serStopBitsCombo->currentData().toDouble();
+    if (cfg.stopBits <= 0.0) cfg.stopBits = 1.0;
+    if (m_serOrderCombo) cfg.bitOrder = static_cast<SerialBitOrder>(m_serOrderCombo->currentData().toInt());
+    if (m_serThreshSpin) cfg.thresholdV = m_serThreshSpin->value();
+    if (m_serHystSpin) cfg.hysteresisV = m_serHystSpin->value();
+    cfg.invertLogic = m_serInvertCheck && m_serInvertCheck->isChecked();
+    cfg.packetGapChars = m_serGapSpin ? m_serGapSpin->value() : 3.5;
+    cfg.radix = static_cast<SerialDisplayRadix>(qBound(0, m_serRadixIndex, 3));
+    cfg.showBusOverlay = !m_serShowBusCheck || m_serShowBusCheck->isChecked();
+    cfg.showThresholdLine = m_serShowThreshCheck && m_serShowThreshCheck->isChecked();
+    cfg.showDiffTrace = !m_serShowDiffCheck || m_serShowDiffCheck->isChecked();
+    return cfg;
+}
+
+void ProtocolDockWidget::syncSerialUi(const SerialDecoderConfig &cfg)
+{
+    m_updating = true;
+    m_serProtoIndex = qBound(0, static_cast<int>(cfg.protocol), 3);
+    if (m_serProtoBtns[m_serProtoIndex]) m_serProtoBtns[m_serProtoIndex]->setChecked(true);
+    if (m_serDiffBtns[cfg.differential ? 1 : 0]) m_serDiffBtns[cfg.differential ? 1 : 0]->setChecked(true);
+    if (m_serChACombo) m_serChACombo->setCurrentIndex(qBound(0, cfg.chA, 31));
+    if (m_serChBCombo) m_serChBCombo->setCurrentIndex(qBound(0, cfg.chB, 31));
+    if (m_serRxEnableCheck) m_serRxEnableCheck->setChecked(cfg.enableRx);
+    if (m_serRxChACombo) m_serRxChACombo->setCurrentIndex(qBound(0, cfg.rxChA, 31));
+    if (m_serRxChBCombo) m_serRxChBCombo->setCurrentIndex(qBound(0, cfg.rxChB, 31));
+    if (m_serThreshSpin) m_serThreshSpin->setValue(cfg.thresholdV);
+    if (m_serHystSpin) m_serHystSpin->setValue(cfg.hysteresisV);
+    if (m_serInvertCheck) m_serInvertCheck->setChecked(cfg.invertLogic);
+    if (m_serBaudCombo) {
+        const int idx = m_serBaudCombo->findData(cfg.baudRate);
+        if (idx >= 0) m_serBaudCombo->setCurrentIndex(idx);
+        else m_serBaudCombo->setCurrentText(QString::number(cfg.baudRate));
+    }
+    if (m_serDataBitsCombo) {
+        const int idx = m_serDataBitsCombo->findData(cfg.dataBits);
+        if (idx >= 0) m_serDataBitsCombo->setCurrentIndex(idx);
+    }
+    if (m_serParityCombo) {
+        const int idx = m_serParityCombo->findData(static_cast<int>(cfg.parity));
+        if (idx >= 0) m_serParityCombo->setCurrentIndex(idx);
+    }
+    if (m_serStopBitsCombo) {
+        const int idx = m_serStopBitsCombo->findData(cfg.stopBits);
+        if (idx >= 0) m_serStopBitsCombo->setCurrentIndex(idx);
+    }
+    if (m_serOrderCombo) {
+        const int idx = m_serOrderCombo->findData(static_cast<int>(cfg.bitOrder));
+        if (idx >= 0) m_serOrderCombo->setCurrentIndex(idx);
+    }
+    m_serRadixIndex = qBound(0, static_cast<int>(cfg.radix), 3);
+    if (m_serRadixBtns[m_serRadixIndex]) m_serRadixBtns[m_serRadixIndex]->setChecked(true);
+    if (m_serGapSpin) m_serGapSpin->setValue(cfg.packetGapChars);
+    if (m_serShowBusCheck) m_serShowBusCheck->setChecked(cfg.showBusOverlay);
+    if (m_serShowThreshCheck) m_serShowThreshCheck->setChecked(cfg.showThresholdLine);
+    if (m_serShowDiffCheck) m_serShowDiffCheck->setChecked(cfg.showDiffTrace);
+    updateSerialFieldVisibility();
+    updateSummaryLabel();
+    m_updating = false;
+}
+
+SpiDecoderConfig ProtocolDockWidget::spiConfig() const
+{
+    SpiDecoderConfig cfg;
+    cfg.sclkCh = m_spiSclkCombo ? qBound(0, m_spiSclkCombo->currentData().toInt(), 31) : 0;
+    cfg.mosiCh = m_spiMosiCombo ? m_spiMosiCombo->currentData().toInt() : 1;
+    cfg.misoCh = m_spiMisoCombo ? m_spiMisoCombo->currentData().toInt() : 2;
+    cfg.csCh   = m_spiCsCombo   ? m_spiCsCombo->currentData().toInt()   : 3;
+    cfg.setSpiMode(qBound(0, m_spiModeIndex, 3));
+    if (m_spiWordBitsCombo) {
+        bool ok = false;
+        const int typed = m_spiWordBitsCombo->currentText().trimmed().toInt(&ok);
+        const int wb = ok ? typed : m_spiWordBitsCombo->currentData().toInt();
+        cfg.wordBits = qBound(4, wb > 0 ? wb : 8, 32);
+    }
+    cfg.bitOrder = (m_spiBitOrderIndex == 0) ? SerialBitOrder::LsbFirst : SerialBitOrder::MsbFirst;
+    cfg.csActiveLow = m_spiCsPolCombo ? m_spiCsPolCombo->currentData().toBool() : true;
+    cfg.idleTimeoutUs = m_spiIdleTimeoutSpin ? m_spiIdleTimeoutSpin->value() : 10.0;
+    cfg.thresholdV = m_spiThreshSpin ? m_spiThreshSpin->value() : 1.65;
+    cfg.hysteresisV = m_spiHystSpin ? m_spiHystSpin->value() : 0.20;
+    cfg.perChannelThreshold = m_spiPerChCheck && m_spiPerChCheck->isChecked();
+    cfg.sclkThreshV = m_spiSclkThreshSpin ? m_spiSclkThreshSpin->value() : cfg.thresholdV;
+    cfg.mosiThreshV = m_spiMosiThreshSpin ? m_spiMosiThreshSpin->value() : cfg.thresholdV;
+    cfg.misoThreshV = m_spiMisoThreshSpin ? m_spiMisoThreshSpin->value() : cfg.thresholdV;
+    cfg.csThreshV   = m_spiCsThreshSpin   ? m_spiCsThreshSpin->value()   : cfg.thresholdV;
+    cfg.radix = static_cast<SerialDisplayRadix>(qBound(0, m_spiRadixIndex, 3));
+    cfg.showBusOverlay = !m_spiShowBusCheck || m_spiShowBusCheck->isChecked();
+    cfg.showThresholdLine = m_spiShowThreshCheck && m_spiShowThreshCheck->isChecked();
+    return cfg;
+}
+
+void ProtocolDockWidget::syncSpiUi(const SpiDecoderConfig &cfg)
+{
+    m_updating = true;
+    if (m_spiSclkCombo) {
+        const int idx = m_spiSclkCombo->findData(qBound(0, cfg.sclkCh, 31));
+        m_spiSclkCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+    }
+    if (m_spiMosiCombo) {
+        const int idx = m_spiMosiCombo->findData(cfg.mosiCh >= 0 && cfg.mosiCh < 32 ? cfg.mosiCh : -1);
+        m_spiMosiCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+        if (cfg.hasMosi()) m_lastValidMosiCh = cfg.mosiCh;
+    }
+    if (m_spiMisoCombo) {
+        const int idx = m_spiMisoCombo->findData(cfg.misoCh >= 0 && cfg.misoCh < 32 ? cfg.misoCh : -1);
+        m_spiMisoCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+        if (cfg.hasMiso()) m_lastValidMisoCh = cfg.misoCh;
+    }
+    if (m_spiCsCombo) {
+        const int idx = m_spiCsCombo->findData(cfg.csCh >= 0 && cfg.csCh < 32 ? cfg.csCh : -1);
+        m_spiCsCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+    }
+
+    m_spiModeIndex = qBound(0, cfg.spiMode(), 3);
+    if (m_spiModeBtns[m_spiModeIndex])
+        m_spiModeBtns[m_spiModeIndex]->setChecked(true);
+
+    if (m_spiWordBitsCombo) {
+        const int wb = qBound(4, cfg.wordBits, 32);
+        const int idx = m_spiWordBitsCombo->findData(wb);
+        if (idx >= 0) {
+            m_spiWordBitsCombo->setCurrentIndex(idx);
+            m_spiWordBitsCombo->setEditText(QString::number(wb));
+        } else {
+            m_spiWordBitsCombo->setCurrentText(QString::number(wb));
+        }
+    }
+
+    m_spiBitOrderIndex = (cfg.bitOrder == SerialBitOrder::LsbFirst) ? 0 : 1;
+    if (m_spiBitOrderBtns[m_spiBitOrderIndex])
+        m_spiBitOrderBtns[m_spiBitOrderIndex]->setChecked(true);
+
+    if (m_spiCsPolCombo) {
+        const int idx = m_spiCsPolCombo->findData(cfg.csActiveLow);
+        m_spiCsPolCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+    }
+    if (m_spiIdleTimeoutSpin) m_spiIdleTimeoutSpin->setValue(cfg.idleTimeoutUs);
+
+    if (m_spiThreshSpin) m_spiThreshSpin->setValue(cfg.thresholdV);
+    if (m_spiHystSpin) m_spiHystSpin->setValue(cfg.hysteresisV);
+    if (m_spiPerChCheck) m_spiPerChCheck->setChecked(cfg.perChannelThreshold);
+    if (m_spiSclkThreshSpin) m_spiSclkThreshSpin->setValue(cfg.sclkThreshV);
+    if (m_spiMosiThreshSpin) m_spiMosiThreshSpin->setValue(cfg.mosiThreshV);
+    if (m_spiMisoThreshSpin) m_spiMisoThreshSpin->setValue(cfg.misoThreshV);
+    if (m_spiCsThreshSpin) m_spiCsThreshSpin->setValue(cfg.csThreshV);
+
+    m_spiRadixIndex = qBound(0, static_cast<int>(cfg.radix), 3);
+    if (m_spiRadixBtns[m_spiRadixIndex])
+        m_spiRadixBtns[m_spiRadixIndex]->setChecked(true);
+    if (m_spiShowBusCheck) m_spiShowBusCheck->setChecked(cfg.showBusOverlay);
+    if (m_spiShowThreshCheck) m_spiShowThreshCheck->setChecked(cfg.showThresholdLine);
+
+    updateSpiFieldVisibility();
+    updateSummaryLabel();
+    m_updating = false;
+}
+
+void ProtocolDockWidget::setSerialOversampleInfo(double sampleRate, int baudRate)
+{
+    if (!m_serOversampleLabel) return;
+    if (sampleRate <= 0.0 || baudRate <= 0) {
+        m_serOversampleLabel->setText(QStringLiteral("等待采样数据"));
+        m_serOversampleLabel->setStyleSheet(QStringLiteral("color:#8EA2B8; font-size:11px;"));
+        return;
+    }
+    const double ratio = sampleRate / double(baudRate);
+    const QString rateStr = ScopeDsp::formatSiValue(sampleRate, QStringLiteral("Hz"), 3);
+    if (ratio < 3.0) {
+        m_serOversampleLabel->setText(QStringLiteral("%1 · 仅 %2x/位 (建议 ≥4x)")
+            .arg(rateStr).arg(ratio, 0, 'f', 1));
+        m_serOversampleLabel->setStyleSheet(QStringLiteral("color:#F0AD4E; font-size:11px; font-weight:bold;"));
+    } else {
+        m_serOversampleLabel->setText(QStringLiteral("%1 · %2x/位")
+            .arg(rateStr).arg(ratio, 0, 'f', 1));
+        m_serOversampleLabel->setStyleSheet(QStringLiteral("color:#7FE0FF; font-size:11px;"));
+    }
+}
+
+void ProtocolDockWidget::setSpiSignalInfo(double sampleRate, double measuredSclkHz, double samplesPerSclk)
+{
+    if (!m_spiSignalInfoLabel) return;
+    if (sampleRate <= 0.0) {
+        m_spiSignalInfoLabel->setText(QStringLiteral("等待采样数据"));
+        m_spiSignalInfoLabel->setStyleSheet(QStringLiteral("color:#8EA2B8; font-size:11px;"));
+        return;
+    }
+    const QString rateStr = ScopeDsp::formatSiValue(sampleRate, QStringLiteral("Hz"), 3);
+    if (measuredSclkHz <= 0.0 || samplesPerSclk <= 0.0) {
+        m_spiSignalInfoLabel->setText(QStringLiteral("采样 %1 · 等待 SCLK 边沿").arg(rateStr));
+        m_spiSignalInfoLabel->setStyleSheet(QStringLiteral("color:#8EA2B8; font-size:11px;"));
+        return;
+    }
+    const QString sclkStr = ScopeDsp::formatSiValue(measuredSclkHz, QStringLiteral("Hz"), 3);
+    if (samplesPerSclk < 2.0) {
+        m_spiSignalInfoLabel->setText(QStringLiteral("采样 %1 · SCLK %2 · %3 点/clk (欠采样告警)")
+            .arg(rateStr, sclkStr).arg(samplesPerSclk, 0, 'f', 1));
+        m_spiSignalInfoLabel->setStyleSheet(QStringLiteral("color:#F05454; font-size:11px; font-weight:bold;"));
+    } else if (samplesPerSclk < 4.0) {
+        m_spiSignalInfoLabel->setText(QStringLiteral("采样 %1 · SCLK %2 · %3 点/clk (建议 ≥4)")
+            .arg(rateStr, sclkStr).arg(samplesPerSclk, 0, 'f', 1));
+        m_spiSignalInfoLabel->setStyleSheet(QStringLiteral("color:#F0AD4E; font-size:11px; font-weight:bold;"));
+    } else {
+        m_spiSignalInfoLabel->setText(QStringLiteral("采样 %1 · SCLK %2 · %3 点/clk")
+            .arg(rateStr, sclkStr).arg(samplesPerSclk, 0, 'f', 1));
+        m_spiSignalInfoLabel->setStyleSheet(QStringLiteral("color:#7FE0FF; font-size:11px;"));
+    }
+}
+
+void ProtocolDockWidget::setFullDecodeProgress(bool running, int percent, const QString &text)
+{
+    if (m_serFullDecodeBtn) m_serFullDecodeBtn->setEnabled(!running);
+    if (m_serCancelFullBtn) {
+        m_serCancelFullBtn->setVisible(running);
+        m_serCancelFullBtn->setEnabled(running);
+    }
+    if (m_serFullProgress) {
+        m_serFullProgress->setVisible(running);
+        m_serFullProgress->setValue(qBound(0, percent, 100));
+    }
+    if (m_serFullStatus && !text.isEmpty())
+        m_serFullStatus->setText(text);
+}
+
+void ProtocolDockWidget::setSerialFullDecodeProgress(bool running, int percent, const QString &text)
+{
+    setFullDecodeProgress(running, percent, text);
+}

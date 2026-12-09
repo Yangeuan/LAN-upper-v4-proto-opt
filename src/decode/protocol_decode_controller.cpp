@@ -1,0 +1,1706 @@
+#include "protocol_decode_controller.h"
+
+#include "plotarea.h"
+#include "protocol_dock_widget.h"
+#include "protocol_panel.h"
+#include "scope_dsp.h"
+#include "scope_thread_pools.h"
+#include "voltageconverter.h"
+#include "wave_data_view.h"
+#include "waveformmodel.h"
+#include "waveformwidget.h"
+
+#include <QPointer>
+#include <QStringList>
+#include <QVariant>
+#include <QtConcurrentRun>
+#include <cmath>
+
+namespace {
+
+bool fuzzyEq(double a, double b)
+{
+    return std::fabs(a - b) <= 1e-12 * qMax(1.0, qMax(std::fabs(a), std::fabs(b)));
+}
+
+std::array<double, 4> recordChannelFingerprintsByChannels(const WaveformModel *model,
+                                                          const SmbReplayRecording *rec,
+                                                          const int chs[4])
+{
+    std::array<double, 4> out{};
+    if (!model || !rec) return out;
+    for (int i = 0; i < 4; ++i) {
+        const int ch = chs[i];
+        if (ch < 0 || ch >= model->numChannels()) continue;
+        const auto &cd = model->channel(ch);
+        if (cd.coupling == CouplingMode::GND) {
+            out[i] = 0.0;
+        } else {
+            out[i] = rec->info.channelScaleVPerLsb(ch) * (cd.probe > 0 ? cd.probe : 1.0) * (cd.inverted ? -1.0 : 1.0);
+        }
+    }
+    return out;
+}
+
+std::array<double, 4> recordChannelFingerprints(const WaveformModel *model,
+                                                const SmbReplayRecording *rec,
+                                                const SerialDecoderConfig &cfg)
+{
+    const int chs[4] = {cfg.chA, cfg.chB, cfg.rxChA, cfg.rxChB};
+    return recordChannelFingerprintsByChannels(model, rec, chs);
+}
+
+std::array<double, 4> recordSpiChannelFingerprints(const WaveformModel *model,
+                                                   const SmbReplayRecording *rec,
+                                                   const SpiDecoderConfig &cfg)
+{
+    const int chs[4] = {cfg.sclkCh, cfg.mosiCh, cfg.misoCh, cfg.csCh};
+    return recordChannelFingerprintsByChannels(model, rec, chs);
+}
+
+std::array<double, 4> modelChannelFingerprintsByChannels(const WaveformModel *model,
+                                                         const int chs[4])
+{
+    std::array<double, 4> out{};
+    if (!model) return out;
+    const auto &completed = model->completedCapture();
+    for (int i = 0; i < 4; ++i) {
+        const int ch = chs[i];
+        if (ch < 0 || ch >= model->numChannels()) continue;
+        const auto &cd = model->channel(ch);
+        ChannelConditionParams cp = cd.conditionParams(cd.hwAcCoupled);
+        if (completed.received) {
+            cp.rangeVpp = VoltageConverter::nominalRangeForCode(completed.channels.range_code[ch]);
+            cp.cardRange = completed.cardRange;
+            cp.hardwareAcApplied = (completed.hwAcMask & (1u << ch)) != 0;
+        }
+        const double eff = (cp.coupling == CouplingMode::GND) ? 0.0 : ScopeDsp::effectiveScale(cp);
+        out[i] = eff + cp.offsetV * 1e-3 + int(cp.coupling) * 1e3 + double(cp.bwLimitHz) * 1e-6;
+    }
+    return out;
+}
+
+std::array<double, 4> modelChannelFingerprints(const WaveformModel *model,
+                                               const SerialDecoderConfig &cfg)
+{
+    const int chs[4] = {cfg.chA, cfg.chB, cfg.rxChA, cfg.rxChB};
+    return modelChannelFingerprintsByChannels(model, chs);
+}
+
+std::array<double, 4> modelSpiChannelFingerprints(const WaveformModel *model,
+                                                  const SpiDecoderConfig &cfg)
+{
+    const int chs[4] = {cfg.sclkCh, cfg.mosiCh, cfg.misoCh, cfg.csCh};
+    return modelChannelFingerprintsByChannels(model, chs);
+}
+
+SerialDecoder::RawChannelInput makeRawChannelInput(const WaveformModel *model,
+                                                   int ch,
+                                                   int limitPts,
+                                                   bool hasCompleted,
+                                                   double rate)
+{
+    SerialDecoder::RawChannelInput in;
+    const auto &cd = model->channelInfo(ch);
+    in.samples = cd.samples; // O(1) 隐式共享，绝不在 GUI 线程 mid() 深拷贝
+    in.sampleCount = qMin(cd.samples.size(), limitPts);
+    if (hasCompleted) {
+        const auto &completed = model->completedCapture();
+        in.cparams = cd.conditionParams((completed.hwAcMask & (1u << ch)) != 0, rate);
+        in.cparams.rangeVpp = VoltageConverter::nominalRangeForCode(completed.channels.range_code[ch]);
+        in.cparams.cardRange = completed.cardRange;
+    } else {
+        in.cparams = cd.conditionParams(cd.hwAcCoupled, rate);
+    }
+    return in;
+}
+
+bool extractContiguousChannelFallback(const WaveformModel *model,
+                                      int chA,
+                                      bool differential,
+                                      int chB,
+                                      QVector<double> &outSig,
+                                      double *outRate)
+{
+    if (!model || !outRate) return false;
+    if (chA < 0 || chA >= model->numChannels()) return false;
+    const auto &cdA = model->channelInfo(chA);
+    const auto &completed = model->completedCapture();
+    const bool hasCompleted = completed.received > 0 && completed.sampleRate > 0;
+    const double rate = hasCompleted ? completed.sampleRate : cdA.sampleRate;
+    if (rate <= 0.0 || cdA.samples.isEmpty()) return false;
+    if (hasCompleted && !(completed.mask & (1u << chA))) return false;
+    int total = hasCompleted ? qMin(cdA.samples.size(), completed.points) : cdA.samples.size();
+    if (differential) {
+        if (chB < 0 || chB >= model->numChannels()) return false;
+        const auto &cdB = model->channelInfo(chB);
+        if (hasCompleted && !(completed.mask & (1u << chB))) return false;
+        if (cdB.samples.isEmpty()) return false;
+        total = qMin(total, cdB.samples.size());
+    }
+    if (total < 64) return false;
+
+    constexpr int kWindow = 262144;
+    int lo = 0;
+    if (total > kWindow) {
+        const qint16 *pA = cdA.samples.constData();
+        const qint16 *pB = differential ? model->channelInfo(chB).samples.constData() : nullptr;
+        const qint64 refDiff = pB ? (qint64(pA[0]) - qint64(pB[0])) : qint64(pA[0]);
+        qint64 maxAbsDev = 0;
+        const int step = qMax(1, total / 8192);
+        for (int i = 0; i < total; i += step) {
+            const qint64 d = std::abs((pB ? (qint64(pA[i]) - qint64(pB[i])) : qint64(pA[i])) - refDiff);
+            if (d > maxAbsDev) maxAbsDev = d;
+        }
+        const qint64 trigDelta = qMax<qint64>(32, maxAbsDev / 4);
+        int firstActive = -1;
+        for (int i = 0; i < total; i += step) {
+            const qint64 d = std::abs((pB ? (qint64(pA[i]) - qint64(pB[i])) : qint64(pA[i])) - refDiff);
+            if (d >= trigDelta) { firstActive = i; break; }
+        }
+        if (firstActive >= 0)
+            lo = qBound(0, firstActive - kWindow / 8, total - kWindow);
+    }
+
+    const int cnt = qMin(kWindow, total - lo);
+    auto cond = [&](int ch) {
+        const auto &cd = model->channelInfo(ch);
+        ChannelConditionParams cp = hasCompleted
+            ? cd.conditionParams((completed.hwAcMask & (1u << ch)) != 0, rate)
+            : cd.conditionParams(cd.hwAcCoupled, rate);
+        if (hasCompleted) {
+            cp.rangeVpp = VoltageConverter::nominalRangeForCode(completed.channels.range_code[ch]);
+            cp.cardRange = completed.cardRange;
+        }
+        return ScopeDsp::conditionSamples(cd.samples.constData() + lo, cnt, cp);
+    };
+    outSig = cond(chA);
+    if (differential) {
+        const QVector<double> sigB = cond(chB);
+        if (sigB.size() == outSig.size()) {
+            for (int i = 0; i < outSig.size(); ++i)
+                outSig[i] -= sigB.at(i);
+        }
+    }
+    *outRate = rate;
+    return outSig.size() >= 64;
+}
+
+bool extractContiguousFallbackSignal(const WaveformModel *model,
+                                     const SerialDecoderConfig &cfg,
+                                     QVector<double> &outSig,
+                                     double *outRate)
+{
+    return extractContiguousChannelFallback(model, cfg.chA, cfg.differential, cfg.chB, outSig, outRate);
+}
+
+bool extractSpiChannelSignal(const WaveformModel *model,
+                             const WaveformWidget *plot,
+                             int ch,
+                             QVector<double> &outSig)
+{
+    if (!model || !plot || ch < 0 || ch >= model->numChannels())
+        return false;
+    const WaveDataView::ChannelWindow ext =
+        WaveDataView::extractChannels(model, plot, QList<int>{ch}, 64, 262144, true);
+    if (ext.ok) {
+        outSig = ext.channels.value(ch);
+        if (outSig.size() >= 64)
+            return true;
+    }
+    double fallbackRate = 0.0;
+    return extractContiguousChannelFallback(model, ch, false, -1, outSig, &fallbackRate);
+}
+
+} // namespace
+
+bool ProtocolDecodeController::DecodeParamKey::operator==(const DecodeParamKey &o) const
+{
+    return protocol == o.protocol &&
+           differential == o.differential &&
+           chA == o.chA &&
+           chB == o.chB &&
+           enableRx == o.enableRx &&
+           rxChA == o.rxChA &&
+           rxChB == o.rxChB &&
+           baudRate == o.baudRate &&
+           dataBits == o.dataBits &&
+           parity == o.parity &&
+           fuzzyEq(stopBits, o.stopBits) &&
+           bitOrder == o.bitOrder &&
+           fuzzyEq(thresholdV, o.thresholdV) &&
+           fuzzyEq(hysteresisV, o.hysteresisV) &&
+           invertLogic == o.invertLogic &&
+           fuzzyEq(packetGapChars, o.packetGapChars);
+}
+
+ProtocolDecodeController::DecodeParamKey
+ProtocolDecodeController::DecodeParamKey::fromConfig(const SerialDecoderConfig &cfg)
+{
+    DecodeParamKey k;
+    k.protocol = int(cfg.protocol);
+    k.differential = cfg.differential;
+    k.chA = cfg.chA;
+    k.chB = cfg.chB;
+    k.enableRx = cfg.enableRx;
+    k.rxChA = cfg.rxChA;
+    k.rxChB = cfg.rxChB;
+    k.baudRate = cfg.baudRate;
+    k.dataBits = cfg.dataBits;
+    k.parity = int(cfg.parity);
+    k.stopBits = cfg.stopBits;
+    k.bitOrder = int(cfg.bitOrder);
+    k.thresholdV = cfg.thresholdV;
+    k.hysteresisV = cfg.hysteresisV;
+    k.invertLogic = cfg.invertLogic;
+    k.packetGapChars = cfg.packetGapChars;
+    return k;
+}
+
+bool ProtocolDecodeController::DisplayOverlayKey::operator==(const DisplayOverlayKey &o) const
+{
+    return protocol == o.protocol &&
+           enabled == o.enabled &&
+           differential == o.differential &&
+           chA == o.chA &&
+           chB == o.chB &&
+           enableRx == o.enableRx &&
+           rxChA == o.rxChA &&
+           rxChB == o.rxChB &&
+           fuzzyEq(thresholdV, o.thresholdV) &&
+           fuzzyEq(hysteresisV, o.hysteresisV) &&
+           radix == o.radix &&
+           showBusOverlay == o.showBusOverlay &&
+           showDiffTrace == o.showDiffTrace &&
+           showThresholdLine == o.showThresholdLine;
+}
+
+ProtocolDecodeController::DisplayOverlayKey
+ProtocolDecodeController::DisplayOverlayKey::fromConfig(const SerialDecoderConfig &cfg)
+{
+    DisplayOverlayKey k;
+    k.protocol = int(cfg.protocol);
+    k.enabled = cfg.enabled;
+    k.differential = cfg.differential;
+    k.chA = cfg.chA;
+    k.chB = cfg.chB;
+    k.enableRx = cfg.enableRx;
+    k.rxChA = cfg.rxChA;
+    k.rxChB = cfg.rxChB;
+    k.thresholdV = cfg.thresholdV;
+    k.hysteresisV = cfg.hysteresisV;
+    k.radix = int(cfg.radix);
+    k.showBusOverlay = cfg.showBusOverlay;
+    k.showDiffTrace = cfg.showDiffTrace;
+    k.showThresholdLine = cfg.showThresholdLine;
+    return k;
+}
+
+bool ProtocolDecodeController::SpiDecodeParamKey::operator==(const SpiDecodeParamKey &o) const
+{
+    return sclkCh == o.sclkCh &&
+           mosiCh == o.mosiCh &&
+           misoCh == o.misoCh &&
+           csCh == o.csCh &&
+           cpol == o.cpol &&
+           cpha == o.cpha &&
+           wordBits == o.wordBits &&
+           bitOrder == o.bitOrder &&
+           csActiveLow == o.csActiveLow &&
+           fuzzyEq(idleTimeoutUs, o.idleTimeoutUs) &&
+           fuzzyEq(thresholdV, o.thresholdV) &&
+           fuzzyEq(hysteresisV, o.hysteresisV) &&
+           perChannelThreshold == o.perChannelThreshold &&
+           fuzzyEq(sclkThreshV, o.sclkThreshV) &&
+           fuzzyEq(mosiThreshV, o.mosiThreshV) &&
+           fuzzyEq(misoThreshV, o.misoThreshV) &&
+           fuzzyEq(csThreshV, o.csThreshV);
+}
+
+ProtocolDecodeController::SpiDecodeParamKey
+ProtocolDecodeController::SpiDecodeParamKey::fromConfig(const SpiDecoderConfig &cfg)
+{
+    SpiDecodeParamKey k;
+    k.sclkCh = cfg.sclkCh;
+    k.mosiCh = cfg.mosiCh;
+    k.misoCh = cfg.misoCh;
+    k.csCh = cfg.csCh;
+    k.cpol = cfg.cpol;
+    k.cpha = cfg.cpha;
+    k.wordBits = cfg.wordBits;
+    k.bitOrder = int(cfg.bitOrder);
+    k.csActiveLow = cfg.csActiveLow;
+    k.idleTimeoutUs = cfg.idleTimeoutUs;
+    k.thresholdV = cfg.thresholdV;
+    k.hysteresisV = cfg.hysteresisV;
+    k.perChannelThreshold = cfg.perChannelThreshold;
+    k.sclkThreshV = cfg.effectiveSclkThresh();
+    k.mosiThreshV = cfg.effectiveMosiThresh();
+    k.misoThreshV = cfg.effectiveMisoThresh();
+    k.csThreshV = cfg.effectiveCsThresh();
+    return k;
+}
+
+bool ProtocolDecodeController::SpiDisplayOverlayKey::operator==(const SpiDisplayOverlayKey &o) const
+{
+    return enabled == o.enabled &&
+           sclkCh == o.sclkCh &&
+           mosiCh == o.mosiCh &&
+           misoCh == o.misoCh &&
+           csCh == o.csCh &&
+           csActiveLow == o.csActiveLow &&
+           fuzzyEq(thresholdV, o.thresholdV) &&
+           fuzzyEq(hysteresisV, o.hysteresisV) &&
+           perChannelThreshold == o.perChannelThreshold &&
+           fuzzyEq(sclkThreshV, o.sclkThreshV) &&
+           fuzzyEq(mosiThreshV, o.mosiThreshV) &&
+           fuzzyEq(misoThreshV, o.misoThreshV) &&
+           fuzzyEq(csThreshV, o.csThreshV) &&
+           wordBits == o.wordBits &&
+           radix == o.radix &&
+           showBusOverlay == o.showBusOverlay &&
+           showThresholdLine == o.showThresholdLine;
+}
+
+ProtocolDecodeController::SpiDisplayOverlayKey
+ProtocolDecodeController::SpiDisplayOverlayKey::fromConfig(const SpiDecoderConfig &cfg)
+{
+    SpiDisplayOverlayKey k;
+    k.enabled = cfg.enabled;
+    k.sclkCh = cfg.sclkCh;
+    k.mosiCh = cfg.mosiCh;
+    k.misoCh = cfg.misoCh;
+    k.csCh = cfg.csCh;
+    k.csActiveLow = cfg.csActiveLow;
+    k.thresholdV = cfg.thresholdV;
+    k.hysteresisV = cfg.hysteresisV;
+    k.perChannelThreshold = cfg.perChannelThreshold;
+    k.sclkThreshV = cfg.effectiveSclkThresh();
+    k.mosiThreshV = cfg.effectiveMosiThresh();
+    k.misoThreshV = cfg.effectiveMisoThresh();
+    k.csThreshV = cfg.effectiveCsThresh();
+    k.wordBits = cfg.wordBits;
+    k.radix = int(cfg.radix);
+    k.showBusOverlay = cfg.showBusOverlay;
+    k.showThresholdLine = cfg.showThresholdLine;
+    return k;
+}
+
+ProtocolDecodeController::ProtocolDecodeController(QObject *parent)
+    : QObject(parent)
+{
+    qRegisterMetaType<SerialDecoderConfig>("SerialDecoderConfig");
+    qRegisterMetaType<SerialDecodeResult>("SerialDecodeResult");
+    qRegisterMetaType<ProtocolBusKind>("ProtocolBusKind");
+    qRegisterMetaType<SpiDecoderConfig>("SpiDecoderConfig");
+    qRegisterMetaType<SpiDecodeResult>("SpiDecodeResult");
+
+    m_debounceTimer.setSingleShot(true);
+    m_debounceTimer.setInterval(40);
+    connect(&m_debounceTimer, &QTimer::timeout, this, &ProtocolDecodeController::runWindowDecode);
+
+    connect(&m_windowWatcher, &QFutureWatcher<SerialDecodeResult>::finished, this, [this]() {
+        m_windowInFlight = false;
+        const quint64 rev = m_windowWatcher.property("rev").toULongLong();
+        const bool forLive = m_windowWatcher.property("live").toBool();
+        const SerialDecoderConfig cfg = m_windowWatcher.property("cfg").value<SerialDecoderConfig>();
+        const SerialDecodeResult res = m_windowWatcher.result();
+
+        const int side = forLive ? 0 : 1;
+        WindowCacheEntry cacheEntry;
+        cacheEntry.valid = res.valid;
+        cacheEntry.modelPtr = reinterpret_cast<const WaveformModel *>(m_windowWatcher.property("modelPtr").toULongLong());
+        cacheEntry.dataVersion = m_windowWatcher.property("dataVersion").toULongLong();
+        cacheEntry.fullStaticBuffer = m_windowWatcher.property("fullStatic").toBool();
+        cacheEntry.isRecordReplay = m_windowWatcher.property("isRecordReplay").toBool();
+        cacheEntry.recPtr = reinterpret_cast<const SmbReplayRecording *>(m_windowWatcher.property("recPtr").toULongLong());
+        cacheEntry.firstPoint = m_windowWatcher.property("firstPoint").toULongLong();
+        cacheEntry.endPoint = m_windowWatcher.property("endPoint").toULongLong();
+        cacheEntry.baseTimeMs = m_windowWatcher.property("baseTimeMs").toDouble();
+        cacheEntry.sampleRate = m_windowWatcher.property("sampleRate").toDouble();
+        cacheEntry.paramKey = DecodeParamKey::fromConfig(cfg);
+        cacheEntry.chScaleFingerprints = m_inFlightChFp;
+        cacheEntry.acqProcessMode = m_inFlightAcqMode;
+        cacheEntry.result = res;
+        cacheEntry.generationId = ++m_nextResultGenId;
+
+        WaveformModel *srcModel = forLive
+            ? (m_host.liveModel ? m_host.liveModel() : nullptr)
+            : (m_host.replayModel ? m_host.replayModel() : nullptr);
+        ProtocolPanel *pp = forLive
+            ? (m_host.liveProtocolPanel ? m_host.liveProtocolPanel() : nullptr)
+            : (m_host.replayProtocolPanel ? m_host.replayProtocolPanel() : nullptr);
+        const bool partialPreview = forLive && srcModel
+            && srcModel->capturePreview().received > 0
+            && srcModel->capturePreview().received < srcModel->capturePreview().points;
+        // 分段传输前段为空闲电平时先保留上一次非空解码表，避免画面闪烁清空
+        const bool keepPrevDuringPartial = partialPreview
+            && res.frames.isEmpty()
+            && pp
+            && !pp->result().frames.isEmpty();
+
+        if (cacheEntry.valid && !keepPrevDuringPartial)
+            m_windowCache[side] = cacheEntry;
+
+        const bool stillLive = m_host.isLivePage ? m_host.isLivePage() : forLive;
+        if (rev == m_windowRev && m_activeBus == ProtocolBusKind::Serial &&
+            forLive == stillLive && m_config.enabled && !keepPrevDuringPartial) {
+            pushResultToSide(side, m_config, res, cacheEntry.generationId, true);
+            if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr)
+                dock->setSerialOversampleInfo(res.sampleRate, cfg.baudRate);
+        }
+        if (m_windowPending) {
+            m_windowPending = false;
+            if (m_activeBus == ProtocolBusKind::Serial)
+                runWindowDecode();
+        }
+    });
+
+    connect(&m_fullWatcher, &QFutureWatcher<SerialDecodeResult>::finished, this, [this]() {
+        const SerialDecodeResult res = m_fullWatcher.result();
+        const SerialDecoderConfig cfg = m_fullWatcher.property("cfg").value<SerialDecoderConfig>();
+        const bool cancelled = m_fullCancel && m_fullCancel->load();
+        ProtocolDockWidget *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr;
+        if (cancelled) {
+            if (dock)
+                dock->setFullDecodeProgress(false, 0, QStringLiteral("全记录解码已取消"));
+            return;
+        }
+
+        const auto *recPtr = reinterpret_cast<const SmbReplayRecording *>(m_fullWatcher.property("recPtr").toULongLong());
+        const QString dir = m_fullWatcher.property("recDir").toString();
+        const quint32 round = m_fullWatcher.property("recRound").toUInt();
+        const double trigMs = m_fullWatcher.property("trigMs").toDouble();
+        WaveformModel *rpModel = m_host.replayModel ? m_host.replayModel() : nullptr;
+
+        ++m_windowRev;
+        m_pinnedRecord.valid = res.valid;
+        m_pinnedRecord.recPtr = recPtr;
+        m_pinnedRecord.directory = dir;
+        m_pinnedRecord.round = round;
+        m_pinnedRecord.triggerMs = trigMs;
+        m_pinnedRecord.paramKey = DecodeParamKey::fromConfig(cfg);
+        m_pinnedRecord.chScaleFingerprints = recordChannelFingerprints(rpModel, recPtr, cfg);
+        m_pinnedRecord.result = res;
+        m_pinnedRecord.generationId = ++m_nextResultGenId;
+
+        if (dock) {
+            dock->setFullDecodeProgress(
+                false, 100,
+                QStringLiteral("全记录解码完成：%1 帧 / %2 包")
+                    .arg(res.frames.size()).arg(res.packets.size()));
+            if (m_activeBus == ProtocolBusKind::Serial)
+                dock->setSerialOversampleInfo(res.sampleRate, cfg.baudRate);
+        }
+        if (m_activeBus == ProtocolBusKind::Serial)
+            pushResultToSide(1, m_config.enabled ? m_config : cfg, res, m_pinnedRecord.generationId, true);
+    });
+
+    connect(&m_spiWindowWatcher, &QFutureWatcher<SpiDecodeResult>::finished, this, [this]() {
+        m_spiWindowInFlight = false;
+        const quint64 rev = m_spiWindowWatcher.property("rev").toULongLong();
+        const bool forLive = m_spiWindowWatcher.property("live").toBool();
+        const SpiDecoderConfig cfg = m_spiWindowWatcher.property("cfg").value<SpiDecoderConfig>();
+        const SpiDecodeResult res = m_spiWindowWatcher.result();
+
+        const int side = forLive ? 0 : 1;
+        SpiWindowCacheEntry cacheEntry;
+        cacheEntry.valid = res.valid;
+        cacheEntry.modelPtr = reinterpret_cast<const WaveformModel *>(m_spiWindowWatcher.property("modelPtr").toULongLong());
+        cacheEntry.dataVersion = m_spiWindowWatcher.property("dataVersion").toULongLong();
+        cacheEntry.fullStaticBuffer = m_spiWindowWatcher.property("fullStatic").toBool();
+        cacheEntry.isRecordReplay = m_spiWindowWatcher.property("isRecordReplay").toBool();
+        cacheEntry.recPtr = reinterpret_cast<const SmbReplayRecording *>(m_spiWindowWatcher.property("recPtr").toULongLong());
+        cacheEntry.firstPoint = m_spiWindowWatcher.property("firstPoint").toULongLong();
+        cacheEntry.endPoint = m_spiWindowWatcher.property("endPoint").toULongLong();
+        cacheEntry.baseTimeMs = m_spiWindowWatcher.property("baseTimeMs").toDouble();
+        cacheEntry.sampleRate = m_spiWindowWatcher.property("sampleRate").toDouble();
+        cacheEntry.paramKey = SpiDecodeParamKey::fromConfig(cfg);
+        cacheEntry.chScaleFingerprints = m_spiInFlightChFp;
+        cacheEntry.acqProcessMode = m_spiInFlightAcqMode;
+        cacheEntry.result = res;
+        cacheEntry.generationId = ++m_nextResultGenId;
+
+        WaveformModel *srcModel = forLive
+            ? (m_host.liveModel ? m_host.liveModel() : nullptr)
+            : (m_host.replayModel ? m_host.replayModel() : nullptr);
+        ProtocolPanel *pp = forLive
+            ? (m_host.liveProtocolPanel ? m_host.liveProtocolPanel() : nullptr)
+            : (m_host.replayProtocolPanel ? m_host.replayProtocolPanel() : nullptr);
+        const bool partialPreview = forLive && srcModel
+            && srcModel->capturePreview().received > 0
+            && srcModel->capturePreview().received < srcModel->capturePreview().points;
+        const bool keepPrevDuringPartial = partialPreview
+            && res.words.isEmpty()
+            && pp
+            && !pp->spiResult().words.isEmpty();
+
+        if (cacheEntry.valid && !keepPrevDuringPartial)
+            m_spiWindowCache[side] = cacheEntry;
+
+        const bool stillLive = m_host.isLivePage ? m_host.isLivePage() : forLive;
+        if (rev == m_windowRev && m_activeBus == ProtocolBusKind::Spi &&
+            forLive == stillLive && m_spiConfig.enabled && !keepPrevDuringPartial) {
+            pushSpiResultToSide(side, m_spiConfig, res, cacheEntry.generationId, true);
+            if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr)
+                dock->setSpiSignalInfo(res.sampleRate, res.measuredSclkHz, res.samplesPerSclk);
+        }
+        if (m_spiWindowPending) {
+            m_spiWindowPending = false;
+            if (m_activeBus == ProtocolBusKind::Spi)
+                runWindowDecode();
+        }
+    });
+
+    connect(&m_spiFullWatcher, &QFutureWatcher<SpiDecodeResult>::finished, this, [this]() {
+        const SpiDecodeResult res = m_spiFullWatcher.result();
+        const SpiDecoderConfig cfg = m_spiFullWatcher.property("cfg").value<SpiDecoderConfig>();
+        const bool cancelled = m_spiFullCancel && m_spiFullCancel->load();
+        ProtocolDockWidget *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr;
+        if (cancelled) {
+            if (dock)
+                dock->setFullDecodeProgress(false, 0, QStringLiteral("全记录解码已取消"));
+            return;
+        }
+
+        const auto *recPtr = reinterpret_cast<const SmbReplayRecording *>(m_spiFullWatcher.property("recPtr").toULongLong());
+        const QString dir = m_spiFullWatcher.property("recDir").toString();
+        const quint32 round = m_spiFullWatcher.property("recRound").toUInt();
+        const double trigMs = m_spiFullWatcher.property("trigMs").toDouble();
+        WaveformModel *rpModel = m_host.replayModel ? m_host.replayModel() : nullptr;
+
+        ++m_windowRev;
+        m_spiPinnedRecord.valid = res.valid;
+        m_spiPinnedRecord.recPtr = recPtr;
+        m_spiPinnedRecord.directory = dir;
+        m_spiPinnedRecord.round = round;
+        m_spiPinnedRecord.triggerMs = trigMs;
+        m_spiPinnedRecord.paramKey = SpiDecodeParamKey::fromConfig(cfg);
+        m_spiPinnedRecord.chScaleFingerprints = recordSpiChannelFingerprints(rpModel, recPtr, cfg);
+        m_spiPinnedRecord.result = res;
+        m_spiPinnedRecord.generationId = ++m_nextResultGenId;
+
+        if (dock) {
+            dock->setFullDecodeProgress(
+                false, 100,
+                QStringLiteral("全记录解码完成：%1 字 / %2 笔事务")
+                    .arg(res.words.size()).arg(res.transactions.size()));
+            if (m_activeBus == ProtocolBusKind::Spi)
+                dock->setSpiSignalInfo(res.sampleRate, res.measuredSclkHz, res.samplesPerSclk);
+        }
+        if (m_activeBus == ProtocolBusKind::Spi)
+            pushSpiResultToSide(1, m_spiConfig.enabled ? m_spiConfig : cfg, res, m_spiPinnedRecord.generationId, true);
+    });
+}
+
+ProtocolDecodeController::~ProtocolDecodeController()
+{
+    shutdown();
+}
+
+void ProtocolDecodeController::setHost(const Host &host)
+{
+    m_host = host;
+}
+
+void ProtocolDecodeController::shutdown()
+{
+    m_debounceTimer.stop();
+    m_windowPending = false;
+    m_spiWindowPending = false;
+    if (m_fullCancel) m_fullCancel->store(true, std::memory_order_relaxed);
+    if (m_spiFullCancel) m_spiFullCancel->store(true, std::memory_order_relaxed);
+    if (m_windowWatcher.isRunning()) m_windowWatcher.waitForFinished();
+    if (m_spiWindowWatcher.isRunning()) m_spiWindowWatcher.waitForFinished();
+    if (m_fullWatcher.isRunning()) m_fullWatcher.waitForFinished();
+    if (m_spiFullWatcher.isRunning()) m_spiFullWatcher.waitForFinished();
+}
+
+void ProtocolDecodeController::invalidateCache()
+{
+    m_windowCache[0] = {};
+    m_windowCache[1] = {};
+    m_pinnedRecord = {};
+    m_lastUiPush[0] = {};
+    m_lastUiPush[1] = {};
+    m_spiWindowCache[0] = {};
+    m_spiWindowCache[1] = {};
+    m_spiPinnedRecord = {};
+    m_spiLastUiPush[0] = {};
+    m_spiLastUiPush[1] = {};
+}
+
+QList<int> ProtocolDecodeController::requiredChannels(const SerialDecoderConfig &cfg) const
+{
+    QList<int> chs{cfg.chA};
+    if (cfg.differential) chs.append(cfg.chB);
+    if (cfg.hasRxBus()) {
+        chs.append(cfg.rxChA);
+        if (cfg.differential) chs.append(cfg.rxChB);
+    }
+    return chs;
+}
+
+QList<int> ProtocolDecodeController::requiredSpiChannels(const SpiDecoderConfig &cfg) const
+{
+    QList<int> chs{cfg.sclkCh};
+    if (cfg.hasMosi() && !chs.contains(cfg.mosiCh)) chs.append(cfg.mosiCh);
+    if (cfg.hasMiso() && !chs.contains(cfg.misoCh)) chs.append(cfg.misoCh);
+    if (cfg.hasCs() && !chs.contains(cfg.csCh)) chs.append(cfg.csCh);
+    return chs;
+}
+
+void ProtocolDecodeController::pushResultToSide(int sideIdx, const SerialDecoderConfig &cfg,
+                                              const SerialDecodeResult &res, quint64 genId,
+                                              bool forcePush)
+{
+    const int side = (sideIdx == 1) ? 1 : 0;
+    const DisplayOverlayKey dispKey = DisplayOverlayKey::fromConfig(cfg);
+    if (!forcePush && m_lastUiPush[side].valid &&
+        m_lastUiPush[side].resultGenId == genId &&
+        m_lastUiPush[side].displayKey == dispKey) {
+        return;
+    }
+    m_lastUiPush[side].valid = true;
+    m_lastUiPush[side].resultGenId = genId;
+    m_lastUiPush[side].displayKey = dispKey;
+
+    ProtocolPanel *pp = (side == 0)
+        ? (m_host.liveProtocolPanel ? m_host.liveProtocolPanel() : nullptr)
+        : (m_host.replayProtocolPanel ? m_host.replayProtocolPanel() : nullptr);
+    PlotArea *area = (side == 0)
+        ? (m_host.livePlotArea ? m_host.livePlotArea() : nullptr)
+        : (m_host.replayPlotArea ? m_host.replayPlotArea() : nullptr);
+
+    if (pp) pp->setDecodeResult(cfg, res);
+    if (area) {
+        for (auto *w : area->widgets())
+            if (w) w->setSerialDecodeOverlay(cfg, res);
+    }
+}
+
+void ProtocolDecodeController::pushSpiResultToSide(int sideIdx, const SpiDecoderConfig &cfg,
+                                                 const SpiDecodeResult &res, quint64 genId,
+                                                 bool forcePush)
+{
+    const int side = (sideIdx == 1) ? 1 : 0;
+    const SpiDisplayOverlayKey dispKey = SpiDisplayOverlayKey::fromConfig(cfg);
+    if (!forcePush && m_spiLastUiPush[side].valid &&
+        m_spiLastUiPush[side].resultGenId == genId &&
+        m_spiLastUiPush[side].displayKey == dispKey) {
+        return;
+    }
+    m_spiLastUiPush[side].valid = true;
+    m_spiLastUiPush[side].resultGenId = genId;
+    m_spiLastUiPush[side].displayKey = dispKey;
+
+    ProtocolPanel *pp = (side == 0)
+        ? (m_host.liveProtocolPanel ? m_host.liveProtocolPanel() : nullptr)
+        : (m_host.replayProtocolPanel ? m_host.replayProtocolPanel() : nullptr);
+    PlotArea *area = (side == 0)
+        ? (m_host.livePlotArea ? m_host.livePlotArea() : nullptr)
+        : (m_host.replayPlotArea ? m_host.replayPlotArea() : nullptr);
+
+    if (pp) pp->setSpiDecodeResult(cfg, res);
+    if (area) {
+        for (auto *w : area->widgets())
+            if (w) w->setSpiDecodeOverlay(cfg, res);
+    }
+}
+
+void ProtocolDecodeController::applyCurrentOverlayToWidget(WaveformWidget *w, bool isLive) const
+{
+    if (!w) return;
+    ProtocolPanel *pp = isLive
+        ? (m_host.liveProtocolPanel ? m_host.liveProtocolPanel() : nullptr)
+        : (m_host.replayProtocolPanel ? m_host.replayProtocolPanel() : nullptr);
+    if (!pp) return;
+    if (m_activeBus == ProtocolBusKind::Spi) {
+        if (m_spiConfig.enabled)
+            w->setSpiDecodeOverlay(m_spiConfig, pp->spiResult());
+    } else {
+        if (m_config.enabled)
+            w->setSerialDecodeOverlay(m_config, pp->result());
+    }
+}
+
+void ProtocolDecodeController::setConfig(const SerialDecoderConfig &cfg, bool syncPanels)
+{
+    ++m_windowRev;
+    m_config = cfg;
+    ProtocolDockWidget *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr;
+    if (syncPanels && dock)
+        dock->syncSerialUi(cfg);
+    if (m_activeBus != ProtocolBusKind::Serial)
+        return;
+    if (cfg.enabled) {
+        scheduleDecode();
+    } else {
+        SerialDecodeResult empty;
+        const quint64 emptyGen = ++m_nextResultGenId;
+        pushResultToSide(0, cfg, empty, emptyGen, true);
+        pushResultToSide(1, cfg, empty, emptyGen, true);
+        if (dock)
+            dock->setSerialOversampleInfo(0.0, cfg.baudRate);
+    }
+}
+
+void ProtocolDecodeController::setActiveBus(ProtocolBusKind bus, bool syncPanels)
+{
+    const bool busChanged = (m_activeBus != bus);
+    ++m_windowRev;
+    m_debounceTimer.stop();
+    m_windowPending = false;
+    m_spiWindowPending = false;
+    if (busChanged && (m_fullWatcher.isRunning() || m_spiFullWatcher.isRunning()))
+        cancelFullRecordDecode();
+    m_activeBus = bus;
+
+    m_lastUiPush[0] = {};
+    m_lastUiPush[1] = {};
+    m_spiLastUiPush[0] = {};
+    m_spiLastUiPush[1] = {};
+
+    ProtocolDockWidget *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr;
+    if (syncPanels && dock) {
+        dock->setActiveBus(bus);
+        if (bus == ProtocolBusKind::Spi)
+            dock->syncSpiUi(m_spiConfig);
+        else
+            dock->syncSerialUi(m_config);
+    }
+    if (ProtocolPanel *livePp = m_host.liveProtocolPanel ? m_host.liveProtocolPanel() : nullptr)
+        livePp->setActiveBusMode(bus);
+    if (ProtocolPanel *replayPp = m_host.replayProtocolPanel ? m_host.replayProtocolPanel() : nullptr)
+        replayPp->setActiveBusMode(bus);
+
+    if (isActiveBusEnabled()) {
+        scheduleDecode();
+    } else if (bus == ProtocolBusKind::Spi) {
+        SpiDecodeResult empty;
+        const quint64 emptyGen = ++m_nextResultGenId;
+        pushSpiResultToSide(0, m_spiConfig, empty, emptyGen, true);
+        pushSpiResultToSide(1, m_spiConfig, empty, emptyGen, true);
+        if (dock)
+            dock->setSpiSignalInfo(0.0, 0.0, 0.0);
+    } else {
+        SerialDecodeResult empty;
+        const quint64 emptyGen = ++m_nextResultGenId;
+        pushResultToSide(0, m_config, empty, emptyGen, true);
+        pushResultToSide(1, m_config, empty, emptyGen, true);
+        if (dock)
+            dock->setSerialOversampleInfo(0.0, m_config.baudRate);
+    }
+}
+
+void ProtocolDecodeController::setSpiConfig(const SpiDecoderConfig &cfg, bool syncPanels)
+{
+    ++m_windowRev;
+    m_spiConfig = cfg;
+    ProtocolDockWidget *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr;
+    if (syncPanels && dock)
+        dock->syncSpiUi(cfg);
+    if (m_activeBus != ProtocolBusKind::Spi)
+        return;
+    if (cfg.enabled) {
+        scheduleDecode();
+    } else {
+        SpiDecodeResult empty;
+        const quint64 emptyGen = ++m_nextResultGenId;
+        pushSpiResultToSide(0, cfg, empty, emptyGen, true);
+        pushSpiResultToSide(1, cfg, empty, emptyGen, true);
+        if (dock)
+            dock->setSpiSignalInfo(0.0, 0.0, 0.0);
+    }
+}
+
+bool ProtocolDecodeController::isActiveBusEnabled() const
+{
+    return (m_activeBus == ProtocolBusKind::Spi) ? m_spiConfig.enabled : m_config.enabled;
+}
+
+void ProtocolDecodeController::setActiveBusEnabled(bool enabled, bool syncPanels)
+{
+    if (m_activeBus == ProtocolBusKind::Spi) {
+        SpiDecoderConfig cfg = m_spiConfig;
+        cfg.enabled = enabled;
+        setSpiConfig(cfg, syncPanels);
+    } else {
+        SerialDecoderConfig cfg = m_config;
+        cfg.enabled = enabled;
+        setConfig(cfg, syncPanels);
+    }
+}
+
+void ProtocolDecodeController::scheduleDecode()
+{
+    if (!isActiveBusEnabled()) return;
+    if (!m_debounceTimer.isActive())
+        m_debounceTimer.start();
+}
+
+void ProtocolDecodeController::runWindowDecode()
+{
+    if (m_activeBus == ProtocolBusKind::Spi)
+        runSpiWindowDecode();
+    else
+        runSerialWindowDecode();
+}
+
+void ProtocolDecodeController::runSerialWindowDecode()
+{
+    if (!m_config.enabled) return;
+    if (m_windowInFlight) {
+        m_windowPending = true;
+        return;
+    }
+
+    WaveformModel *model = m_host.currentModel ? m_host.currentModel() : nullptr;
+    PlotArea *area = m_host.currentPlotArea ? m_host.currentPlotArea() : nullptr;
+    WaveformWidget *plot = area ? area->activeWidget() : nullptr;
+    ProtocolDockWidget *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr;
+    ProtocolPanel *pp = m_host.currentProtocolPanel ? m_host.currentProtocolPanel() : nullptr;
+    if (!model || !plot || !pp) return;
+
+    const bool isLive = m_host.liveModel ? (model == m_host.liveModel()) : true;
+    const int side = isLive ? 0 : 1;
+    const SerialDecoderConfig cfg = m_config;
+    const DecodeParamKey paramKey = DecodeParamKey::fromConfig(cfg);
+
+    auto validCh = [model](int ch) { return ch >= 0 && ch < model->numChannels(); };
+    bool cfgValid = validCh(cfg.chA);
+    if (cfg.differential && (!validCh(cfg.chB) || cfg.chA == cfg.chB)) cfgValid = false;
+    if (cfg.hasRxBus()) {
+        if (!validCh(cfg.rxChA)) cfgValid = false;
+        if (cfg.differential && (!validCh(cfg.rxChB) || cfg.rxChA == cfg.rxChB)) cfgValid = false;
+    }
+    if (!cfgValid) {
+        SerialDecodeResult empty;
+        pushResultToSide(side, cfg, empty, ++m_nextResultGenId, true);
+        return;
+    }
+
+    // 分段接收未完时若前轮已有非空解码结果，先冻结显示等待整帧传完，彻底消除预览闪烁/缺尾
+    if (!plot->isRecordReplay() &&
+        model->capturePreview().received > 0 &&
+        model->capturePreview().received < model->capturePreview().points &&
+        !pp->result().frames.isEmpty()) {
+        return;
+    }
+
+    // 级联缓存 1：SMB 长记录已钉住全记录解码结果 -> 平移缩放或切显示进制均 O(1) 命中
+    if (plot->isRecordReplay()) {
+        if (const auto rec = plot->replayRecordShared()) {
+            const auto fp = recordChannelFingerprints(model, rec.get(), cfg);
+            if (m_pinnedRecord.valid &&
+                m_pinnedRecord.recPtr == rec.get() &&
+                m_pinnedRecord.directory == rec->info.directory &&
+                m_pinnedRecord.round == rec->round &&
+                fuzzyEq(m_pinnedRecord.triggerMs, plot->recordTriggerMs()) &&
+                m_pinnedRecord.paramKey == paramKey &&
+                m_pinnedRecord.chScaleFingerprints == fp) {
+                ++m_cacheHits;
+                ++m_windowRev;
+                if (dock) dock->setSerialOversampleInfo(double(rec->info.sampleRate), cfg.baudRate);
+                pushResultToSide(side, cfg, m_pinnedRecord.result, m_pinnedRecord.generationId, false);
+                return;
+            }
+        }
+    }
+
+    const auto chFp = modelChannelFingerprints(model, cfg);
+    const int procMode = int(model->acqProcessMode());
+
+    // 级联缓存 2A：整段静态捕获/离线文件已全量解码 -> 直接零提数 0ms 命中
+    WindowCacheEntry &cache = m_windowCache[side];
+    if (cache.valid &&
+        cache.fullStaticBuffer &&
+        !plot->isRecordReplay() &&
+        !model->capturePreview().received &&
+        cache.modelPtr == model &&
+        cache.dataVersion == model->dataVersion() &&
+        cache.paramKey == paramKey &&
+        cache.chScaleFingerprints == chFp &&
+        cache.acqProcessMode == procMode) {
+        ++m_cacheHits;
+        ++m_windowRev;
+        if (dock) dock->setSerialOversampleInfo(cache.sampleRate, cfg.baudRate);
+        pushResultToSide(side, cfg, cache.result, cache.generationId, false);
+        return;
+    }
+
+    // 级联缓存 2A-Miss：静态定长捕获或离线文件无条件对整段缓冲分块流式解码（不受屏幕缩放与 262,144 上限截断）
+    if (!plot->isRecordReplay() && !model->capturePreview().received) {
+        const auto &completed = model->completedCapture();
+        const bool hasCompleted = (completed.received > 0 && completed.sampleRate > 0);
+        auto isStaticCh = [&](int ch) -> bool {
+            if (!validCh(ch)) return false;
+            const auto &cd = model->channelInfo(ch);
+            if (hasCompleted)
+                return (completed.mask & (1u << ch)) != 0 && !cd.samples.isEmpty();
+            return (cd.offlineData || !cd.ring) && !cd.samples.isEmpty();
+        };
+        const bool txStatic = isStaticCh(cfg.chA) && (!cfg.differential || isStaticCh(cfg.chB));
+        const double rate = hasCompleted ? completed.sampleRate : model->channelInfo(cfg.chA).sampleRate;
+        if (txStatic && rate > 0.0) {
+            int totalPts = model->channelInfo(cfg.chA).samples.size();
+            if (hasCompleted) totalPts = qMin(totalPts, completed.points);
+            if (cfg.differential) totalPts = qMin(totalPts, model->channelInfo(cfg.chB).samples.size());
+            if (totalPts >= 8) {
+                const double baseTimeMs = hasCompleted
+                    ? (-completed.triggerPointExact * 1000.0 / rate)
+                    : (model->captureEndMs() - double(totalPts) * 1000.0 / rate);
+                if (dock) dock->setSerialOversampleInfo(rate, cfg.baudRate);
+
+                ++m_cacheMisses;
+                m_windowInFlight = true;
+                m_windowPending = false;
+                const quint64 rev = ++m_windowRev;
+                m_inFlightChFp = chFp;
+                m_inFlightAcqMode = procMode;
+
+                m_windowWatcher.setProperty("rev", QVariant::fromValue(rev));
+                m_windowWatcher.setProperty("live", isLive);
+                m_windowWatcher.setProperty("cfg", QVariant::fromValue(cfg));
+                m_windowWatcher.setProperty("modelPtr", QVariant::fromValue(quint64(reinterpret_cast<quintptr>(model))));
+                m_windowWatcher.setProperty("dataVersion", QVariant::fromValue(model->dataVersion()));
+                m_windowWatcher.setProperty("fullStatic", true);
+                m_windowWatcher.setProperty("isRecordReplay", false);
+                m_windowWatcher.setProperty("recPtr", QVariant::fromValue(quint64(0)));
+                m_windowWatcher.setProperty("firstPoint", QVariant::fromValue(quint64(0)));
+                m_windowWatcher.setProperty("endPoint", QVariant::fromValue(quint64(totalPts)));
+                m_windowWatcher.setProperty("baseTimeMs", baseTimeMs);
+                m_windowWatcher.setProperty("sampleRate", rate);
+
+                const bool rxAvail = cfg.hasRxBus() &&
+                    isStaticCh(cfg.rxChA) &&
+                    (!cfg.differential || isStaticCh(cfg.rxChB)) &&
+                    model->channelInfo(cfg.rxChA).samples.size() >= 4 &&
+                    (!cfg.differential || model->channelInfo(cfg.rxChB).samples.size() == model->channelInfo(cfg.rxChA).samples.size());
+
+                QVector<double> procA, procB, procRxA, procRxB;
+                bool useProc = false;
+                if (model->acqProcessMode() != AcqProcessMode::Sample) {
+                    useProc = model->getProcessedSeries(cfg.chA, procA) && procA.size() >= totalPts;
+                    if (useProc && procA.size() > totalPts) procA.resize(totalPts);
+                    if (useProc && cfg.differential) {
+                        useProc = model->getProcessedSeries(cfg.chB, procB) && procB.size() >= totalPts;
+                        if (useProc && procB.size() > totalPts) procB.resize(totalPts);
+                    }
+                    if (useProc && rxAvail) {
+                        const int rxPts = hasCompleted
+                            ? qMin(model->channelInfo(cfg.rxChA).samples.size(), completed.points)
+                            : model->channelInfo(cfg.rxChA).samples.size();
+                        if (rxPts >= 4 && model->getProcessedSeries(cfg.rxChA, procRxA) && procRxA.size() >= rxPts) {
+                            if (procRxA.size() > rxPts) procRxA.resize(rxPts);
+                            if (cfg.differential) {
+                                if (!model->getProcessedSeries(cfg.rxChB, procRxB) || procRxB.size() < rxPts)
+                                    procRxA.clear();
+                                else if (procRxB.size() > rxPts)
+                                    procRxB.resize(rxPts);
+                            }
+                        } else {
+                            procRxA.clear();
+                        }
+                    }
+                }
+
+                if (useProc) {
+                    m_windowWatcher.setFuture(QtConcurrent::run(
+                        ScopeThreadPools::computePool(),
+                        [cfg, rate, baseTimeMs, procA, procB, procRxA, procRxB]() {
+                            return SerialDecoder::decodeBuffer(cfg, rate, baseTimeMs, procA, procB, procRxA, procRxB);
+                        }));
+                } else {
+                    SerialDecoder::RawChannelInput rawA = makeRawChannelInput(model, cfg.chA, totalPts, hasCompleted, rate);
+                    SerialDecoder::RawChannelInput rawB;
+                    if (cfg.differential) rawB = makeRawChannelInput(model, cfg.chB, totalPts, hasCompleted, rate);
+                    SerialDecoder::RawChannelInput rawRxA, rawRxB;
+                    if (rxAvail) {
+                        const int rxPts = hasCompleted
+                            ? qMin(model->channelInfo(cfg.rxChA).samples.size(), completed.points)
+                            : model->channelInfo(cfg.rxChA).samples.size();
+                        if (rxPts >= 4) {
+                            rawRxA = makeRawChannelInput(model, cfg.rxChA, rxPts, hasCompleted, rate);
+                            if (cfg.differential) rawRxB = makeRawChannelInput(model, cfg.rxChB, rxPts, hasCompleted, rate);
+                        }
+                    }
+                    m_windowWatcher.setFuture(QtConcurrent::run(
+                        ScopeThreadPools::computePool(),
+                        [cfg, rate, baseTimeMs, rawA, rawB, rawRxA, rawRxB]() {
+                            return SerialDecoder::decodeRawCapture(cfg, rate, baseTimeMs, rawA, rawB, rawRxA, rawRxB);
+                        }));
+                }
+                return;
+            }
+        }
+    }
+
+    const int padSamples = qMax(16, int(std::ceil(qMax(1000.0, model->channelInfo(cfg.chA).sampleRate)
+                                                  * 40.0 / qMax(50, cfg.baudRate))));
+    const QList<int> reqChs = requiredChannels(cfg);
+    WaveDataView::ChannelWindow ext =
+        WaveDataView::extractChannels(model, plot, reqChs, padSamples, 1048576, true);
+    if (!ext.ok && !ext.overviewTooCoarse && cfg.hasRxBus()) {
+        QList<int> txOnly{cfg.chA};
+        if (cfg.differential) txOnly.append(cfg.chB);
+        const WaveDataView::ChannelWindow txExt =
+            WaveDataView::extractChannels(model, plot, txOnly, padSamples, 1048576, true);
+        if (txExt.ok || txExt.overviewTooCoarse)
+            ext = txExt;
+    }
+
+    if (dock) dock->setSerialOversampleInfo(ext.sampleRate, cfg.baudRate);
+
+    if (ext.overviewTooCoarse) {
+        SerialDecodeResult res;
+        res.valid = true;
+        res.overviewTooCoarse = true;
+        res.sampleRate = ext.sampleRate;
+        res.summaryNote = QStringLiteral("概览降采样区间，未解码");
+        pushResultToSide(side, cfg, res, ++m_nextResultGenId, true);
+        return;
+    }
+    if (!ext.ok) {
+        if (model->capturePreview().received > 0 &&
+            model->capturePreview().received < model->capturePreview().points) {
+            return;
+        }
+        SerialDecodeResult res;
+        res.sampleRate = ext.sampleRate;
+        pushResultToSide(side, cfg, res, ++m_nextResultGenId, true);
+        return;
+    }
+
+    // 级联缓存 2B：窗口切片未发生变化
+    if (cache.valid &&
+        cache.modelPtr == model &&
+        cache.dataVersion == model->dataVersion() &&
+        cache.isRecordReplay == ext.isRecordReplay &&
+        cache.recPtr == plot->replayRecord() &&
+        cache.firstPoint == ext.firstPoint &&
+        cache.endPoint == ext.endPoint &&
+        fuzzyEq(cache.baseTimeMs, ext.baseTimeMs) &&
+        fuzzyEq(cache.sampleRate, ext.sampleRate) &&
+        cache.paramKey == paramKey &&
+        cache.chScaleFingerprints == chFp &&
+        cache.acqProcessMode == procMode) {
+        ++m_cacheHits;
+        ++m_windowRev;
+        pushResultToSide(side, cfg, cache.result, cache.generationId, false);
+        return;
+    }
+
+    ++m_cacheMisses;
+    m_windowInFlight = true;
+    m_windowPending = false;
+    const quint64 rev = ++m_windowRev;
+    m_inFlightChFp = chFp;
+    m_inFlightAcqMode = procMode;
+
+    m_windowWatcher.setProperty("rev", QVariant::fromValue(rev));
+    m_windowWatcher.setProperty("live", isLive);
+    m_windowWatcher.setProperty("cfg", QVariant::fromValue(cfg));
+    m_windowWatcher.setProperty("modelPtr", QVariant::fromValue(quint64(reinterpret_cast<quintptr>(model))));
+    m_windowWatcher.setProperty("dataVersion", QVariant::fromValue(model->dataVersion()));
+    m_windowWatcher.setProperty("fullStatic", ext.fullStaticBuffer);
+    m_windowWatcher.setProperty("isRecordReplay", ext.isRecordReplay);
+    m_windowWatcher.setProperty("recPtr", QVariant::fromValue(quint64(reinterpret_cast<quintptr>(plot->replayRecord()))));
+    m_windowWatcher.setProperty("firstPoint", QVariant::fromValue(ext.firstPoint));
+    m_windowWatcher.setProperty("endPoint", QVariant::fromValue(ext.endPoint));
+    m_windowWatcher.setProperty("baseTimeMs", ext.baseTimeMs);
+    m_windowWatcher.setProperty("sampleRate", ext.sampleRate);
+
+    const QVector<double> chA = ext.channels.value(cfg.chA);
+    const QVector<double> chB = cfg.differential ? ext.channels.value(cfg.chB) : QVector<double>();
+    const QVector<double> rxA = cfg.hasRxBus() ? ext.channels.value(cfg.rxChA) : QVector<double>();
+    const QVector<double> rxB = (cfg.hasRxBus() && cfg.differential) ? ext.channels.value(cfg.rxChB) : QVector<double>();
+    const double rate = ext.sampleRate;
+    const double baseMs = ext.baseTimeMs;
+
+    m_windowWatcher.setFuture(QtConcurrent::run(ScopeThreadPools::computePool(),
+                                                [cfg, rate, baseMs, chA, chB, rxA, rxB]() {
+        return SerialDecoder::decodeBuffer(cfg, rate, baseMs, chA, chB, rxA, rxB);
+    }));
+}
+
+void ProtocolDecodeController::runSpiWindowDecode()
+{
+    if (!m_spiConfig.enabled) return;
+    if (m_spiWindowInFlight) {
+        m_spiWindowPending = true;
+        return;
+    }
+
+    WaveformModel *model = m_host.currentModel ? m_host.currentModel() : nullptr;
+    PlotArea *area = m_host.currentPlotArea ? m_host.currentPlotArea() : nullptr;
+    WaveformWidget *plot = area ? area->activeWidget() : nullptr;
+    ProtocolDockWidget *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr;
+    ProtocolPanel *pp = m_host.currentProtocolPanel ? m_host.currentProtocolPanel() : nullptr;
+    if (!model || !plot || !pp) return;
+
+    const bool isLive = m_host.liveModel ? (model == m_host.liveModel()) : true;
+    const int side = isLive ? 0 : 1;
+    const SpiDecoderConfig cfg = m_spiConfig;
+    const SpiDecodeParamKey paramKey = SpiDecodeParamKey::fromConfig(cfg);
+
+    if (!cfg.isChannelConfigValid(model->numChannels()) || cfg.wordBits < 4 || cfg.wordBits > 32) {
+        SpiDecodeResult empty;
+        pushSpiResultToSide(side, cfg, empty, ++m_nextResultGenId, true);
+        if (dock) dock->setSpiSignalInfo(0.0, 0.0, 0.0);
+        return;
+    }
+
+    // 分段接收未完时若前轮已有非空解码结果，先冻结显示等待整帧传完
+    if (!plot->isRecordReplay() &&
+        model->capturePreview().received > 0 &&
+        model->capturePreview().received < model->capturePreview().points &&
+        !pp->spiResult().words.isEmpty()) {
+        return;
+    }
+
+    // 级联缓存 1：SMB 长记录已钉住全记录解码结果
+    if (plot->isRecordReplay()) {
+        if (const auto rec = plot->replayRecordShared()) {
+            const auto fp = recordSpiChannelFingerprints(model, rec.get(), cfg);
+            if (m_spiPinnedRecord.valid &&
+                m_spiPinnedRecord.recPtr == rec.get() &&
+                m_spiPinnedRecord.directory == rec->info.directory &&
+                m_spiPinnedRecord.round == rec->round &&
+                fuzzyEq(m_spiPinnedRecord.triggerMs, plot->recordTriggerMs()) &&
+                m_spiPinnedRecord.paramKey == paramKey &&
+                m_spiPinnedRecord.chScaleFingerprints == fp) {
+                ++m_cacheHits;
+                ++m_windowRev;
+                if (dock) {
+                    dock->setSpiSignalInfo(m_spiPinnedRecord.result.sampleRate,
+                                           m_spiPinnedRecord.result.measuredSclkHz,
+                                           m_spiPinnedRecord.result.samplesPerSclk);
+                }
+                pushSpiResultToSide(side, cfg, m_spiPinnedRecord.result, m_spiPinnedRecord.generationId, false);
+                return;
+            }
+        }
+    }
+
+    const auto chFp = modelSpiChannelFingerprints(model, cfg);
+    const int procMode = int(model->acqProcessMode());
+
+    // 级联缓存 2A：整段静态捕获/离线文件已全量解码
+    SpiWindowCacheEntry &cache = m_spiWindowCache[side];
+    if (cache.valid &&
+        cache.fullStaticBuffer &&
+        !plot->isRecordReplay() &&
+        !model->capturePreview().received &&
+        cache.modelPtr == model &&
+        cache.dataVersion == model->dataVersion() &&
+        cache.paramKey == paramKey &&
+        cache.chScaleFingerprints == chFp &&
+        cache.acqProcessMode == procMode) {
+        ++m_cacheHits;
+        ++m_windowRev;
+        if (dock) {
+            dock->setSpiSignalInfo(cache.result.sampleRate,
+                                   cache.result.measuredSclkHz,
+                                   cache.result.samplesPerSclk);
+        }
+        pushSpiResultToSide(side, cfg, cache.result, cache.generationId, false);
+        return;
+    }
+
+    // 级联缓存 2A-Miss：静态定长捕获或离线文件全缓冲分块流式解码
+    if (!plot->isRecordReplay() && !model->capturePreview().received) {
+        const auto &completed = model->completedCapture();
+        const bool hasCompleted = (completed.received > 0 && completed.sampleRate > 0);
+        auto validCh = [model](int ch) { return ch >= 0 && ch < model->numChannels(); };
+        auto isStaticCh = [&](int ch) -> bool {
+            if (!validCh(ch)) return false;
+            const auto &cd = model->channelInfo(ch);
+            if (hasCompleted)
+                return (completed.mask & (1u << ch)) != 0 && !cd.samples.isEmpty();
+            return (cd.offlineData || !cd.ring) && !cd.samples.isEmpty();
+        };
+        const bool sclkStatic = isStaticCh(cfg.sclkCh);
+        const bool mosiAvail = cfg.hasMosi() && isStaticCh(cfg.mosiCh);
+        const bool misoAvail = cfg.hasMiso() && isStaticCh(cfg.misoCh);
+        const bool csAvail = cfg.hasCs() && isStaticCh(cfg.csCh);
+        const double rate = hasCompleted ? completed.sampleRate : model->channelInfo(cfg.sclkCh).sampleRate;
+
+        if (sclkStatic && (mosiAvail || misoAvail) && rate > 0.0) {
+            auto chPts = [&](int ch) -> int {
+                const int s = model->channelInfo(ch).samples.size();
+                return hasCompleted ? qMin(s, completed.points) : s;
+            };
+            int totalPts = chPts(cfg.sclkCh);
+            if (mosiAvail) totalPts = qMin(totalPts, chPts(cfg.mosiCh));
+            if (misoAvail) totalPts = qMin(totalPts, chPts(cfg.misoCh));
+            if (csAvail) totalPts = qMin(totalPts, chPts(cfg.csCh));
+
+            if (totalPts >= 8) {
+                const double baseTimeMs = hasCompleted
+                    ? (-completed.triggerPointExact * 1000.0 / rate)
+                    : (model->captureEndMs() - double(totalPts) * 1000.0 / rate);
+
+                ++m_cacheMisses;
+                m_spiWindowInFlight = true;
+                m_spiWindowPending = false;
+                const quint64 rev = ++m_windowRev;
+                m_spiInFlightChFp = chFp;
+                m_spiInFlightAcqMode = procMode;
+
+                m_spiWindowWatcher.setProperty("rev", QVariant::fromValue(rev));
+                m_spiWindowWatcher.setProperty("live", isLive);
+                m_spiWindowWatcher.setProperty("cfg", QVariant::fromValue(cfg));
+                m_spiWindowWatcher.setProperty("modelPtr", QVariant::fromValue(quint64(reinterpret_cast<quintptr>(model))));
+                m_spiWindowWatcher.setProperty("dataVersion", QVariant::fromValue(model->dataVersion()));
+                m_spiWindowWatcher.setProperty("fullStatic", true);
+                m_spiWindowWatcher.setProperty("isRecordReplay", false);
+                m_spiWindowWatcher.setProperty("recPtr", QVariant::fromValue(quint64(0)));
+                m_spiWindowWatcher.setProperty("firstPoint", QVariant::fromValue(quint64(0)));
+                m_spiWindowWatcher.setProperty("endPoint", QVariant::fromValue(quint64(totalPts)));
+                m_spiWindowWatcher.setProperty("baseTimeMs", baseTimeMs);
+                m_spiWindowWatcher.setProperty("sampleRate", rate);
+
+                QVector<double> procSclk, procMosi, procMiso, procCs;
+                bool useProc = false;
+                if (model->acqProcessMode() != AcqProcessMode::Sample) {
+                    auto fetchProc = [&](int ch, QVector<double> &dst) -> bool {
+                        if (!model->getProcessedSeries(ch, dst) || dst.size() < totalPts) {
+                            dst.clear();
+                            return false;
+                        }
+                        if (dst.size() > totalPts) dst.resize(totalPts);
+                        return true;
+                    };
+                    useProc = fetchProc(cfg.sclkCh, procSclk);
+                    if (useProc && mosiAvail && !fetchProc(cfg.mosiCh, procMosi)) procMosi.clear();
+                    if (useProc && misoAvail && !fetchProc(cfg.misoCh, procMiso)) procMiso.clear();
+                    if (useProc && csAvail && !fetchProc(cfg.csCh, procCs)) procCs.clear();
+                    if (useProc && procMosi.isEmpty() && procMiso.isEmpty())
+                        useProc = false;
+                }
+
+                if (useProc) {
+                    m_spiWindowWatcher.setFuture(QtConcurrent::run(
+                        ScopeThreadPools::computePool(),
+                        [cfg, rate, baseTimeMs, procSclk, procMosi, procMiso, procCs]() {
+                            return SpiDecoder::decodeBuffer(cfg, rate, baseTimeMs,
+                                                            procSclk, procMosi, procMiso, procCs);
+                        }));
+                } else {
+                    const SpiDecoder::RawChannelInput rawSclk =
+                        makeRawChannelInput(model, cfg.sclkCh, totalPts, hasCompleted, rate);
+                    SpiDecoder::RawChannelInput rawMosi, rawMiso, rawCs;
+                    if (mosiAvail) rawMosi = makeRawChannelInput(model, cfg.mosiCh, totalPts, hasCompleted, rate);
+                    if (misoAvail) rawMiso = makeRawChannelInput(model, cfg.misoCh, totalPts, hasCompleted, rate);
+                    if (csAvail) rawCs = makeRawChannelInput(model, cfg.csCh, totalPts, hasCompleted, rate);
+
+                    m_spiWindowWatcher.setFuture(QtConcurrent::run(
+                        ScopeThreadPools::computePool(),
+                        [cfg, rate, baseTimeMs, rawSclk, rawMosi, rawMiso, rawCs]() {
+                            return SpiDecoder::decodeRawCapture(cfg, rate, baseTimeMs,
+                                                                rawSclk, rawMosi, rawMiso, rawCs);
+                        }));
+                }
+                return;
+            }
+        }
+    }
+
+    // 视窗提取分支：SPI 不依赖波特率，按当前视窗样本数自适应预留前导余量以追溯左边缘跨窗 CS 事务
+    double estRate = model->channelInfo(cfg.sclkCh).sampleRate;
+    if (estRate <= 0.0 && plot->isRecordReplay()) {
+        if (const auto rec = plot->replayRecordShared())
+            estRate = double(rec->info.sampleRate);
+    }
+    if (estRate <= 0.0)
+        estRate = 1000000.0;
+    const double visiblePts = plot->timeScaleMs() * 10.0 * estRate / 1000.0;
+    const double rawPad = std::ceil(qMax(0.0, visiblePts) / 6.0);
+    const int padSamples = (rawPad >= 65536.0) ? 65536 : qBound(64, int(rawPad), 65536);
+
+    const QList<int> reqChs = requiredSpiChannels(cfg);
+    WaveDataView::ChannelWindow ext =
+        WaveDataView::extractChannels(model, plot, reqChs, padSamples, 1048576, true);
+    if (!ext.ok && !ext.overviewTooCoarse) {
+        QList<QList<int>> fallbacks;
+        if (cfg.hasMosi() && cfg.hasMiso()) {
+            if (cfg.hasCs()) {
+                fallbacks.append(QList<int>{cfg.sclkCh, cfg.mosiCh, cfg.csCh});
+                fallbacks.append(QList<int>{cfg.sclkCh, cfg.misoCh, cfg.csCh});
+            }
+            fallbacks.append(QList<int>{cfg.sclkCh, cfg.mosiCh});
+            fallbacks.append(QList<int>{cfg.sclkCh, cfg.misoCh});
+        } else if (cfg.hasCs()) {
+            QList<int> noCs{cfg.sclkCh};
+            if (cfg.hasMosi()) noCs.append(cfg.mosiCh);
+            if (cfg.hasMiso() && !noCs.contains(cfg.misoCh)) noCs.append(cfg.misoCh);
+            fallbacks.append(noCs);
+        }
+        for (int i = 0; i < fallbacks.size(); ++i) {
+            const WaveDataView::ChannelWindow alt =
+                WaveDataView::extractChannels(model, plot, fallbacks.at(i), padSamples, 1048576, true);
+            if (alt.ok || alt.overviewTooCoarse) {
+                ext = alt;
+                break;
+            }
+        }
+    }
+
+    if (ext.overviewTooCoarse) {
+        SpiDecodeResult res;
+        res.valid = true;
+        res.overviewTooCoarse = true;
+        res.sampleRate = ext.sampleRate;
+        res.summaryNote = QStringLiteral("概览降采样区间，未解码");
+        if (dock) dock->setSpiSignalInfo(ext.sampleRate, 0.0, 0.0);
+        pushSpiResultToSide(side, cfg, res, ++m_nextResultGenId, true);
+        return;
+    }
+    if (!ext.ok) {
+        if (model->capturePreview().received > 0 &&
+            model->capturePreview().received < model->capturePreview().points) {
+            return;
+        }
+        SpiDecodeResult res;
+        res.sampleRate = ext.sampleRate;
+        if (dock) dock->setSpiSignalInfo(ext.sampleRate, 0.0, 0.0);
+        pushSpiResultToSide(side, cfg, res, ++m_nextResultGenId, true);
+        return;
+    }
+
+    // 级联缓存 2B：窗口切片未发生变化
+    if (cache.valid &&
+        cache.modelPtr == model &&
+        cache.dataVersion == model->dataVersion() &&
+        cache.isRecordReplay == ext.isRecordReplay &&
+        cache.recPtr == plot->replayRecord() &&
+        cache.firstPoint == ext.firstPoint &&
+        cache.endPoint == ext.endPoint &&
+        fuzzyEq(cache.baseTimeMs, ext.baseTimeMs) &&
+        fuzzyEq(cache.sampleRate, ext.sampleRate) &&
+        cache.paramKey == paramKey &&
+        cache.chScaleFingerprints == chFp &&
+        cache.acqProcessMode == procMode) {
+        ++m_cacheHits;
+        ++m_windowRev;
+        if (dock) {
+            dock->setSpiSignalInfo(cache.result.sampleRate,
+                                   cache.result.measuredSclkHz,
+                                   cache.result.samplesPerSclk);
+        }
+        pushSpiResultToSide(side, cfg, cache.result, cache.generationId, false);
+        return;
+    }
+
+    ++m_cacheMisses;
+    m_spiWindowInFlight = true;
+    m_spiWindowPending = false;
+    const quint64 rev = ++m_windowRev;
+    m_spiInFlightChFp = chFp;
+    m_spiInFlightAcqMode = procMode;
+
+    m_spiWindowWatcher.setProperty("rev", QVariant::fromValue(rev));
+    m_spiWindowWatcher.setProperty("live", isLive);
+    m_spiWindowWatcher.setProperty("cfg", QVariant::fromValue(cfg));
+    m_spiWindowWatcher.setProperty("modelPtr", QVariant::fromValue(quint64(reinterpret_cast<quintptr>(model))));
+    m_spiWindowWatcher.setProperty("dataVersion", QVariant::fromValue(model->dataVersion()));
+    m_spiWindowWatcher.setProperty("fullStatic", ext.fullStaticBuffer);
+    m_spiWindowWatcher.setProperty("isRecordReplay", ext.isRecordReplay);
+    m_spiWindowWatcher.setProperty("recPtr", QVariant::fromValue(quint64(reinterpret_cast<quintptr>(plot->replayRecord()))));
+    m_spiWindowWatcher.setProperty("firstPoint", QVariant::fromValue(ext.firstPoint));
+    m_spiWindowWatcher.setProperty("endPoint", QVariant::fromValue(ext.endPoint));
+    m_spiWindowWatcher.setProperty("baseTimeMs", ext.baseTimeMs);
+    m_spiWindowWatcher.setProperty("sampleRate", ext.sampleRate);
+
+    const QVector<double> sclk = ext.channels.value(cfg.sclkCh);
+    const QVector<double> mosi = cfg.hasMosi() ? ext.channels.value(cfg.mosiCh) : QVector<double>();
+    const QVector<double> miso = cfg.hasMiso() ? ext.channels.value(cfg.misoCh) : QVector<double>();
+    const QVector<double> cs = cfg.hasCs() ? ext.channels.value(cfg.csCh) : QVector<double>();
+    const double rate = ext.sampleRate;
+    const double baseMs = ext.baseTimeMs;
+
+    m_spiWindowWatcher.setFuture(QtConcurrent::run(
+        ScopeThreadPools::computePool(),
+        [cfg, rate, baseMs, sclk, mosi, miso, cs]() {
+            return SpiDecoder::decodeBuffer(cfg, rate, baseMs, sclk, mosi, miso, cs);
+        }));
+}
+
+void ProtocolDecodeController::handleAutoThreshold()
+{
+    WaveformModel *model = m_host.currentModel ? m_host.currentModel() : nullptr;
+    PlotArea *area = m_host.currentPlotArea ? m_host.currentPlotArea() : nullptr;
+    WaveformWidget *plot = area ? area->activeWidget() : nullptr;
+    if (!model || !plot) return;
+
+    if (m_activeBus == ProtocolBusKind::Spi) {
+        if (!m_spiConfig.perChannelThreshold) {
+            QVector<double> sig;
+            if (!extractSpiChannelSignal(model, plot, m_spiConfig.sclkCh, sig)) {
+                emit statusMessage(QStringLiteral("当前窗口无足够 SCLK 波形用于自动计算阈值"), 3000);
+                return;
+            }
+            double hyst = m_spiConfig.hysteresisV;
+            const double thr = SpiDecoder::estimateThreshold(sig, &hyst);
+            m_spiConfig.thresholdV = thr;
+            m_spiConfig.hysteresisV = hyst;
+            if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr)
+                dock->syncSpiUi(m_spiConfig);
+            emit statusMessage(QStringLiteral("已自动设置 SPI 阈值：%1 V（迟滞 %2 V）")
+                                   .arg(thr, 0, 'f', 3).arg(hyst, 0, 'f', 3), 3500);
+            if (m_spiConfig.enabled) scheduleDecode();
+            return;
+        }
+
+        struct ChannelThreshTarget {
+            const char *label;
+            int ch;
+            bool active;
+            double *targetThresh;
+        };
+        const ChannelThreshTarget targets[4] = {
+            {"SCLK", m_spiConfig.sclkCh, m_spiConfig.sclkCh >= 0, &m_spiConfig.sclkThreshV},
+            {"MOSI", m_spiConfig.mosiCh, m_spiConfig.hasMosi(), &m_spiConfig.mosiThreshV},
+            {"MISO", m_spiConfig.misoCh, m_spiConfig.hasMiso(), &m_spiConfig.misoThreshV},
+            {"CS",   m_spiConfig.csCh,   m_spiConfig.hasCs(),   &m_spiConfig.csThreshV},
+        };
+
+        bool anyUpdated = false;
+        double sclkHyst = -1.0;
+        double minHyst = -1.0;
+        QStringList summaryParts;
+        for (int i = 0; i < 4; ++i) {
+            const ChannelThreshTarget &t = targets[i];
+            if (!t.active) continue;
+            QVector<double> sig;
+            if (!extractSpiChannelSignal(model, plot, t.ch, sig)) continue;
+            double chHyst = m_spiConfig.hysteresisV;
+            const double chThr = SpiDecoder::estimateThreshold(sig, &chHyst);
+            *(t.targetThresh) = chThr;
+            if (i == 0)
+                sclkHyst = chHyst;
+            if (chHyst > 0.0 && (minHyst < 0.0 || chHyst < minHyst))
+                minHyst = chHyst;
+            anyUpdated = true;
+            summaryParts << QStringLiteral("%1 %2V").arg(QLatin1String(t.label)).arg(chThr, 0, 'f', 3);
+        }
+        if (!anyUpdated) {
+            emit statusMessage(QStringLiteral("当前窗口无足够波形用于自动计算 SPI 各通道阈值"), 3000);
+            return;
+        }
+        if (sclkHyst > 0.0)
+            m_spiConfig.hysteresisV = sclkHyst;
+        else if (minHyst > 0.0)
+            m_spiConfig.hysteresisV = minHyst;
+
+        if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr)
+            dock->syncSpiUi(m_spiConfig);
+        emit statusMessage(QStringLiteral("已自动设置 SPI 独立阈值：%1（迟滞 %2 V）")
+                               .arg(summaryParts.join(QStringLiteral("，")))
+                               .arg(m_spiConfig.hysteresisV, 0, 'f', 3), 4000);
+        if (m_spiConfig.enabled) scheduleDecode();
+        return;
+    }
+
+    const SerialDecoderConfig cfg = m_config;
+    QList<int> reqChs{cfg.chA};
+    if (cfg.differential) reqChs.append(cfg.chB);
+    const WaveDataView::ChannelWindow ext =
+        WaveDataView::extractChannels(model, plot, reqChs, 64, 262144, true);
+    QVector<double> sig = ext.channels.value(cfg.chA);
+    if (ext.ok && cfg.differential) {
+        const QVector<double> sigB = ext.channels.value(cfg.chB);
+        if (sigB.size() == sig.size()) {
+            for (int i = 0; i < sig.size(); ++i)
+                sig[i] -= sigB.at(i);
+        }
+    }
+    if (!ext.ok || sig.size() < 64) {
+        double fallbackRate = 0.0;
+        if (!extractContiguousFallbackSignal(model, cfg, sig, &fallbackRate)) {
+            emit statusMessage(QStringLiteral("当前窗口无足够波形用于自动计算阈值"), 3000);
+            return;
+        }
+    }
+
+    double hyst = cfg.hysteresisV;
+    const double thr = SerialDecoder::estimateThreshold(sig, &hyst);
+    m_config.thresholdV = thr;
+    m_config.hysteresisV = hyst;
+    if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr)
+        dock->syncSerialUi(m_config);
+    emit statusMessage(QStringLiteral("已自动设置阈值：%1 V（迟滞 %2 V）")
+                           .arg(thr, 0, 'f', 3).arg(hyst, 0, 'f', 3), 3500);
+    if (m_config.enabled) scheduleDecode();
+}
+
+void ProtocolDecodeController::handleAutoBaud()
+{
+    if (m_activeBus != ProtocolBusKind::Serial) return;
+    WaveformModel *model = m_host.currentModel ? m_host.currentModel() : nullptr;
+    PlotArea *area = m_host.currentPlotArea ? m_host.currentPlotArea() : nullptr;
+    WaveformWidget *plot = area ? area->activeWidget() : nullptr;
+    if (!model || !plot) return;
+
+    const SerialDecoderConfig cfg = m_config;
+    QList<int> reqChs{cfg.chA};
+    if (cfg.differential) reqChs.append(cfg.chB);
+    const WaveDataView::ChannelWindow ext =
+        WaveDataView::extractChannels(model, plot, reqChs, 64, 262144, true);
+    QVector<double> sig = ext.channels.value(cfg.chA);
+    double sampleRate = ext.sampleRate;
+    if (ext.ok && cfg.differential) {
+        const QVector<double> sigB = ext.channels.value(cfg.chB);
+        if (sigB.size() == sig.size()) {
+            for (int i = 0; i < sig.size(); ++i)
+                sig[i] -= sigB.at(i);
+        }
+    }
+
+    double rawBaud = 0.0;
+    int baud = (ext.ok && sig.size() >= 64 && sampleRate > 0.0)
+        ? SerialDecoder::estimateBaudRate(sig, sampleRate, cfg.thresholdV, cfg.hysteresisV,
+                                          cfg.invertLogic, &rawBaud)
+        : 0;
+    if (baud <= 0) {
+        QVector<double> fullSig;
+        double fullRate = 0.0;
+        if (extractContiguousFallbackSignal(model, cfg, fullSig, &fullRate)) {
+            sampleRate = fullRate;
+            baud = SerialDecoder::estimateBaudRate(fullSig, sampleRate, cfg.thresholdV, cfg.hysteresisV,
+                                                   cfg.invertLogic, &rawBaud);
+        }
+    }
+    if (baud <= 0) {
+        emit statusMessage(QStringLiteral("未检测到有效串行位宽（请检查阈值或放大波形）"), 3500);
+        return;
+    }
+    m_config.baudRate = baud;
+    if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr) {
+        dock->syncSerialUi(m_config);
+        dock->setSerialOversampleInfo(sampleRate, baud);
+    }
+    emit statusMessage(QStringLiteral("已自动探测波特率：%1 bps（实测约 %2 bps）")
+                           .arg(baud).arg(qRound(rawBaud)), 3500);
+    if (m_config.enabled) scheduleDecode();
+}
+
+void ProtocolDecodeController::startFullRecordDecode()
+{
+    PlotArea *rpArea = m_host.replayPlotArea ? m_host.replayPlotArea() : nullptr;
+    WaveformModel *rpModel = m_host.replayModel ? m_host.replayModel() : nullptr;
+    ProtocolDockWidget *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr;
+    WaveformWidget *plot = rpArea ? rpArea->activeWidget() : nullptr;
+    if (!plot || !plot->isRecordReplay() || !rpModel) {
+        emit statusMessage(QStringLiteral("请先打开设备长记录文件后再执行全记录解码"), 3000);
+        return;
+    }
+    const auto rec = plot->replayRecordShared();
+    if (!rec || rec->info.sampleRate == 0) {
+        emit statusMessage(QStringLiteral("当前记录未加载就绪"), 3000);
+        return;
+    }
+
+    if (m_activeBus == ProtocolBusKind::Spi && !m_spiConfig.isChannelConfigValid(32)) {
+        emit statusMessage(QStringLiteral("请先配置有效的 SPI 通道映射后再执行全记录解码"), 3000);
+        return;
+    }
+
+    cancelFullRecordDecode();
+    if (m_fullWatcher.isRunning())
+        m_fullWatcher.waitForFinished();
+    if (m_spiFullWatcher.isRunning())
+        m_spiFullWatcher.waitForFinished();
+    m_debounceTimer.stop();
+    m_windowPending = false;
+    m_spiWindowPending = false;
+    ++m_windowRev;
+
+    const double trigMs = plot->recordTriggerMs();
+    auto cancelFlag = std::make_shared<std::atomic_bool>(false);
+    QPointer<ProtocolDockWidget> safeDock(dock);
+
+    if (m_activeBus == ProtocolBusKind::Spi) {
+        const SpiDecoderConfig cfg = m_spiConfig;
+        std::array<SpiDecoder::ChannelScaling, 32> scaling{};
+        for (int ch = 0; ch < 32; ++ch) {
+            const auto &cd = rpModel->channel(ch);
+            const double probe = cd.probe > 0 ? cd.probe : 1.0;
+            scaling[ch].scale = rec->info.channelScaleVPerLsb(ch) * probe;
+            scaling[ch].offset = rec->info.channelOffsetV(ch) * probe;
+            scaling[ch].inverted = cd.inverted;
+            scaling[ch].grounded = (cd.coupling == CouplingMode::GND);
+        }
+        m_spiFullCancel = cancelFlag;
+
+        if (dock)
+            dock->setFullDecodeProgress(true, 0, QStringLiteral("正在后台全记录解码..."));
+
+        m_spiFullWatcher.setProperty("cfg", QVariant::fromValue(cfg));
+        m_spiFullWatcher.setProperty("recPtr", QVariant::fromValue(quint64(reinterpret_cast<quintptr>(rec.get()))));
+        m_spiFullWatcher.setProperty("recDir", rec->info.directory);
+        m_spiFullWatcher.setProperty("recRound", rec->round);
+        m_spiFullWatcher.setProperty("trigMs", trigMs);
+
+        m_spiFullWatcher.setFuture(QtConcurrent::run(ScopeThreadPools::backgroundIoPool(),
+                                                     [this, safeDock, rec, cfg, scaling, trigMs, cancelFlag]() {
+            return SpiDecoder::decodeSmbRecording(
+                *rec, cfg, scaling, trigMs, cancelFlag.get(),
+                [this, safeDock](int pct) {
+                    QMetaObject::invokeMethod(this, [safeDock, pct]() {
+                        if (safeDock) {
+                            safeDock->setFullDecodeProgress(
+                                true, pct, QStringLiteral("正在全记录解码：%1%").arg(pct));
+                        }
+                    }, Qt::QueuedConnection);
+                });
+        }));
+        return;
+    }
+
+    const SerialDecoderConfig cfg = m_config;
+    std::array<SerialDecoder::ChannelScaling, 32> scaling{};
+    for (int ch = 0; ch < 32; ++ch) {
+        const auto &cd = rpModel->channel(ch);
+        const double probe = cd.probe > 0 ? cd.probe : 1.0;
+        scaling[ch].scale = rec->info.channelScaleVPerLsb(ch) * probe;
+        scaling[ch].offset = rec->info.channelOffsetV(ch) * probe;
+        scaling[ch].inverted = cd.inverted;
+        scaling[ch].grounded = (cd.coupling == CouplingMode::GND);
+    }
+    m_fullCancel = cancelFlag;
+
+    if (dock)
+        dock->setFullDecodeProgress(true, 0, QStringLiteral("正在后台全记录解码..."));
+
+    m_fullWatcher.setProperty("cfg", QVariant::fromValue(cfg));
+    m_fullWatcher.setProperty("recPtr", QVariant::fromValue(quint64(reinterpret_cast<quintptr>(rec.get()))));
+    m_fullWatcher.setProperty("recDir", rec->info.directory);
+    m_fullWatcher.setProperty("recRound", rec->round);
+    m_fullWatcher.setProperty("trigMs", trigMs);
+
+    m_fullWatcher.setFuture(QtConcurrent::run(ScopeThreadPools::backgroundIoPool(),
+                                              [this, safeDock, rec, cfg, scaling, trigMs, cancelFlag]() {
+        return SerialDecoder::decodeSmbRecording(
+            *rec, cfg, scaling, trigMs, cancelFlag.get(),
+            [this, safeDock](int pct) {
+                QMetaObject::invokeMethod(this, [safeDock, pct]() {
+                    if (safeDock) {
+                        safeDock->setFullDecodeProgress(
+                            true, pct, QStringLiteral("正在全记录解码：%1%").arg(pct));
+                    }
+                }, Qt::QueuedConnection);
+            });
+    }));
+}
+
+void ProtocolDecodeController::cancelFullRecordDecode()
+{
+    if (m_fullCancel)
+        m_fullCancel->store(true, std::memory_order_relaxed);
+    if (m_spiFullCancel)
+        m_spiFullCancel->store(true, std::memory_order_relaxed);
+    if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr)
+        dock->setFullDecodeProgress(false, 0, QStringLiteral("已取消全记录解码"));
+}

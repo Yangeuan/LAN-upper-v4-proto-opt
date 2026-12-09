@@ -1,0 +1,33 @@
+#include <winver.h>
+
+IDI_ICON1 ICON DISCARDABLE "ui_assets/app.ico"
+1 24 "app.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", L"\x4E91\x7D22\x79D1\x6280\0"
+            VALUE "FileDescription", L"\x52A0\x56FA\x578B\x5206\x5E03\x5F0F\x5B58\x50A8\x793A\x6CE2\x5668\0"
+            VALUE "FileVersion", L"1.0.0.0\0"
+            VALUE "InternalName", L"PortableDAQ\0"
+            VALUE "LegalCopyright", L"Copyright (C) \x4E91\x7D22\x79D1\x6280\0"
+            VALUE "OriginalFilename", L"\x52A0\x56FA\x578B\x5206\x5E03\x5F0F\x5B58\x50A8\x793A\x6CE2\x5668.exe\0"
+            VALUE "ProductName", L"\x52A0\x56FA\x578B\x5206\x5E03\x5F0F\x5B58\x50A8\x793A\x6CE2\x5668\0"
+            VALUE "ProductVersion", L"1.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

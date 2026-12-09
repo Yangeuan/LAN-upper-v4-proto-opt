@@ -1,0 +1,33 @@
+#include <winver.h>
+
+101 ICON DISCARDABLE "../ui_assets/app.ico"
+1 24 "installer.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", L"\x4E91\x7D22\x79D1\x6280\0"
+            VALUE "FileDescription", L"\x4FBF\x643A\x6570\x636E\x91C7\x96C6\x5206\x6790\x4EEA \x5378\x8F7D\x7A0B\x5E8F\0"
+            VALUE "FileVersion", L"1.0.0.0\0"
+            VALUE "InternalName", L"PortableDAQ_Uninstall\0"
+            VALUE "LegalCopyright", L"Copyright (C) \x4E91\x7D22\x79D1\x6280\0"
+            VALUE "OriginalFilename", L"\x5378\x8F7D\x4FBF\x643A\x6570\x636E\x91C7\x96C6\x5206\x6790\x4EEA.exe\0"
+            VALUE "ProductName", L"\x4FBF\x643A\x6570\x636E\x91C7\x96C6\x5206\x6790\x4EEA\0"
+            VALUE "ProductVersion", L"1.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END
