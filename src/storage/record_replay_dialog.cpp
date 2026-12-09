@@ -705,27 +705,41 @@ RecordReplayPanel::RecordReplayPanel(QWidget *parent)
     connect(&m_windowReader, &QFutureWatcher<SmbReplayWindow>::finished, this, [this]() {
         const auto res = m_windowReader.result();
         auto screen = m_screens.find(m_windowScreen);
+        const bool wasZoom = m_loadingIsZoom;
         bool updatedActive = false;
         std::shared_ptr<const SmbReplayRecording> finishedRec;
         quint32 finishedMask = 0;
-        if (!res.cancelled && screen != m_screens.end() && screen->wanted == m_loadingWindow) {
-            if (!res.incompleteOverview) {
-                screen->loaded = m_loadingWindow;
-                // 触发运行完整单轮窗口读取完毕：写入 64 MiB LRU 预取缓存并触发 ±8 轮后台预取
-                if (screen->record && screen->record->info.triggerRun && screen->record->round > 0 &&
-                    m_loadingWindow.first == 0 && m_loadingWindow.end == screen->record->totalPoints) {
-                    m_roundPrefetchCache.insert(screen->record->info.directory, screen->record->round,
-                                                m_loadingWindow.mask, screen->record, res);
-                    finishedRec = screen->record;
-                    finishedMask = m_loadingWindow.mask;
+        if (!res.cancelled && screen != m_screens.end()) {
+            if (wasZoom) {
+                if (screen->zoomWanted == m_loadingWindow) {
+                    if (!res.incompleteOverview)
+                        screen->zoomLoaded = m_loadingWindow;
+                    screen->zoomWindow = res;
+                    if (screen->plot)
+                        screen->plot->setRecordZoomWindow(screen->zoomWindow,
+                                                          m_loadingWindow.first, m_loadingWindow.end);
+                    updatedActive = (m_area && screen.key() == m_area->indexOf(m_waveform));
                 }
+            } else if (screen->wanted == m_loadingWindow) {
+                if (!res.incompleteOverview) {
+                    screen->loaded = m_loadingWindow;
+                    // 触发运行完整单轮窗口读取完毕：写入 64 MiB LRU 预取缓存并触发 ±8 轮后台预取
+                    if (screen->record && screen->record->info.triggerRun && screen->record->round > 0 &&
+                        m_loadingWindow.first == 0 && m_loadingWindow.end == screen->record->totalPoints) {
+                        m_roundPrefetchCache.insert(screen->record->info.directory, screen->record->round,
+                                                    m_loadingWindow.mask, screen->record, res);
+                        finishedRec = screen->record;
+                        finishedMask = m_loadingWindow.mask;
+                    }
+                }
+                screen->window = res;
+                if (screen->plot) screen->plot->setRecordWindow(screen->window);
+                updatedActive = (m_area && screen.key() == m_area->indexOf(m_waveform));
             }
-            screen->window = res;
-            if (screen->plot) screen->plot->setRecordWindow(screen->window);
-            updatedActive = (m_area && screen.key() == m_area->indexOf(m_waveform));
         }
         m_loadingWindow = {};
         m_windowScreen = -1;
+        m_loadingIsZoom = false;
         m_windowCancel.reset();
         updateWindowStatus();
         if (updatedActive) emit windowDataUpdated();
@@ -2379,7 +2393,12 @@ void RecordReplayPanel::openRecordDirect(const SmbRecordInfo &info, quint32 roun
             screen.wanted = req;
             screen.loaded = req;
             screen.window = cachedWin;
-            if (screen.plot) screen.plot->setRecordWindow(screen.window);
+            screen.zoomWanted = screen.zoomLoaded = {};
+            screen.zoomWindow = {};
+            if (screen.plot) {
+                screen.plot->setRecordWindow(screen.window);
+                screen.plot->setRecordZoomWindow({});
+            }
 
             mergeSingleRoundMeta(info.directory, cachedRec->roundMeta);
             ensureRoundMetasLoaded(info);
@@ -2571,6 +2590,8 @@ void RecordReplayPanel::configurePlot(int index, bool resetView)
         screen.resetView = true;
         screen.wanted = screen.loaded = {};
         screen.window = {};
+        screen.zoomWanted = screen.zoomLoaded = {};
+        screen.zoomWindow = {};
     }
     auto *plot = m_area ? m_area->widgetAt(index) : nullptr;
     if (!plot) return;
@@ -2589,6 +2610,7 @@ void RecordReplayPanel::configurePlot(int index, bool resetView)
             const double offset = resetView ? qMax(0.0, duration - scale * 10.0) : m_area->savedTimeOffset(index);
             plot->setView(scale, plot->verticalScale(), offset, plot->verticalOffsetV());
             plot->setRecordWindow(screen.window);
+            plot->setRecordZoomWindow(screen.zoomWindow, screen.zoomLoaded.first, screen.zoomLoaded.end);
         }
     }
     if (newPlot) {
@@ -2612,7 +2634,10 @@ void RecordReplayPanel::configurePlot(int index, bool resetView)
             const quint32 clamped = mask & scr.record->info.channelMask;
             if (scr.mask == clamped) return;
             scr.mask = clamped;
-            if (!clamped) plot->setRecordWindow({});
+            if (!clamped) {
+                plot->setRecordWindow({});
+                plot->setRecordZoomWindow({});
+            }
             updateWindowRequest();
             emit activePlotConfigured();
         }, Qt::UniqueConnection);
@@ -2917,21 +2942,45 @@ void RecordReplayPanel::updateWindowRequest()
         const auto range = screen.plot->fullRecordPointRange();
         const int plotW = qMax(256, screen.plot->width() - 68);
         const int baseBuckets = (plotW <= 1024) ? 1024 : SmbReplayDefaultTargetBuckets;
-        const int displayBuckets = screen.plot->zoomEnabled()
-            ? qMin(4096, baseBuckets * 2) : baseBuckets;
-        const bool fftNeedsRaw = screen.plot == m_waveform && m_fftSamplePoints > 0 &&
+        const bool zoomed = screen.plot->zoomEnabled();
+        const bool fftNeedsRawMain = screen.plot == m_waveform && !zoomed && m_fftSamplePoints > 0 &&
             range.end - range.first <= 2 * quint64(m_fftSamplePoints);
-        const int targetBuckets = fftNeedsRaw ? 0 : displayBuckets;
+        const int targetBuckets = fftNeedsRawMain ? 0 : baseBuckets;
         const PlotRequest request{screen.record, range.first, range.end, screen.mask, targetBuckets};
         if (request == screen.wanted) {
             if (request != screen.loaded) needWindowLoad = true;
-            continue;
+        } else {
+            screen.wanted = request;
+            windowChanged = true;
+            needWindowLoad = true;
+            if (m_windowScreen == i && !m_loadingIsZoom && m_windowCancel)
+                m_windowCancel->store(true, std::memory_order_relaxed);
         }
-        screen.wanted = request;
-        windowChanged = true;
-        needWindowLoad = true;
-        if (m_windowScreen == i && m_windowCancel)
-            m_windowCancel->store(true, std::memory_order_relaxed);
+
+        // 独立高清 M Zoom 下窗数据请求：上窗保全局概览，下窗按 Zoom 区间独立读满采样率/高分辨率数据
+        if (zoomed) {
+            const auto zRange = screen.plot->zoomRecordPointRange();
+            const bool fftNeedsRawZoom = screen.plot == m_waveform && m_fftSamplePoints > 0 &&
+                zRange.end - zRange.first <= 2 * quint64(m_fftSamplePoints);
+            const int zoomTargetBuckets = fftNeedsRawZoom ? 0 : baseBuckets;
+            const PlotRequest zReq{screen.record, zRange.first, zRange.end, screen.mask, zoomTargetBuckets};
+            if (zReq == screen.zoomWanted) {
+                if (zReq != screen.zoomLoaded) needWindowLoad = true;
+            } else {
+                screen.zoomWanted = zReq;
+                windowChanged = true;
+                needWindowLoad = true;
+                if (m_windowScreen == i && m_loadingIsZoom && m_windowCancel)
+                    m_windowCancel->store(true, std::memory_order_relaxed);
+            }
+        } else if (screen.zoomWanted != PlotRequest{} || screen.zoomLoaded != PlotRequest{} ||
+                   !screen.zoomWindow.spans.isEmpty()) {
+            if (m_windowScreen == i && m_loadingIsZoom && m_windowCancel)
+                m_windowCancel->store(true, std::memory_order_relaxed);
+            screen.zoomWanted = screen.zoomLoaded = {};
+            screen.zoomWindow = {};
+            screen.plot->setRecordZoomWindow({});
+        }
     }
 
     const auto active = m_screens.constFind(m_area->indexOf(m_waveform));
@@ -2978,24 +3027,47 @@ void RecordReplayPanel::loadWindow()
     if (!m_replayMode || m_windowScreen >= 0 || !m_area) return;
     for (int i = 0; i < m_area->count(); ++i) {
         auto &screen = m_screens[i];
-        const auto request = screen.wanted;
-        if (!request.record || request == screen.loaded) continue;
-        if (!request.mask || request.end <= request.first) {
-            screen.loaded = request;
-            screen.window = {};
-            if (screen.plot) screen.plot->setRecordWindow({});
-            continue;
+        // 优先加载 M Zoom 高清下窗（通常仅数 KB~百 KB，毫秒级出图），再补齐上窗全景概览
+        const auto zRequest = screen.zoomWanted;
+        if (zRequest.record && zRequest != screen.zoomLoaded) {
+            if (!zRequest.mask || zRequest.end <= zRequest.first) {
+                screen.zoomLoaded = zRequest;
+                screen.zoomWindow = {};
+                if (screen.plot) screen.plot->setRecordZoomWindow({});
+            } else {
+                m_windowScreen = i;
+                m_loadingIsZoom = true;
+                m_loadingWindow = zRequest;
+                m_windowCancel = std::make_shared<std::atomic_bool>(false);
+                const auto cancel = m_windowCancel;
+                m_windowReader.setFuture(QtConcurrent::run(ScopeThreadPools::replayIoPool(),
+                                                           [zRequest, cancel]() {
+                    return readSmbReplayWindow(*zRequest.record, zRequest.first, zRequest.end, zRequest.mask,
+                                               zRequest.targetBuckets, cancel.get(), 4);
+                }));
+                return;
+            }
         }
-        m_windowScreen = i;
-        m_loadingWindow = request;
-        m_windowCancel = std::make_shared<std::atomic_bool>(false);
-        const auto cancel = m_windowCancel;
-        m_windowReader.setFuture(QtConcurrent::run(ScopeThreadPools::replayIoPool(),
-                                                   [request, cancel]() {
-            return readSmbReplayWindow(*request.record, request.first, request.end, request.mask,
-                                       request.targetBuckets, cancel.get(), 4);
-        }));
-        return;
+        const auto request = screen.wanted;
+        if (request.record && request != screen.loaded) {
+            if (!request.mask || request.end <= request.first) {
+                screen.loaded = request;
+                screen.window = {};
+                if (screen.plot) screen.plot->setRecordWindow({});
+            } else {
+                m_windowScreen = i;
+                m_loadingIsZoom = false;
+                m_loadingWindow = request;
+                m_windowCancel = std::make_shared<std::atomic_bool>(false);
+                const auto cancel = m_windowCancel;
+                m_windowReader.setFuture(QtConcurrent::run(ScopeThreadPools::replayIoPool(),
+                                                           [request, cancel]() {
+                    return readSmbReplayWindow(*request.record, request.first, request.end, request.mask,
+                                               request.targetBuckets, cancel.get(), 4);
+                }));
+                return;
+            }
+        }
     }
     updateWindowStatus();
     if (m_measureRequest.record && !(m_measureRequest == m_loadedMeasurement) &&

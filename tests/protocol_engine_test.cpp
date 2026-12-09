@@ -7,6 +7,7 @@
 #include "smb_record_reader.h"
 #include "spi_decoder.h"
 #include "waveformmodel.h"
+#include "waveformwidget.h"
 
 #include <QApplication>
 #include <QDir>
@@ -1204,6 +1205,108 @@ void testLiveProtocolErrorMonitor(const QString &tmpRoot)
     std::printf("  live error monitor (clean=0 writes, Serial+SPI capture, v2 Replay round-trip, quota) OK\n");
 }
 
+// ============================================================================
+// Test 9: Stored RecordReplay M-Zoom High-Resolution Window & Protocol Jump
+// ============================================================================
+void testRecordReplayZoomAndProtocolJump(const QString &tmpRoot)
+{
+    std::printf("[T9] Testing stored RecordReplay M-Zoom high-res window & focusTimeRangeMs...\n");
+
+    const QString recDir = QDir(tmpRoot).filePath(QStringLiteral("7009"));
+    QDir().mkpath(recDir);
+    const quint32 sr = 1000000u; // 1 MSa/s
+    const int totalPts = 200000; // 200 ms
+    QVector<QVector<qint16>> chs(1);
+    chs[0].fill(voltToI16(3.3), totalPts);
+    // Inject a sharp alternating 115200 bps pattern at [100.0 ms, 100.5 ms] (samples 100000..100500)
+    for (int i = 100000; i < 100500; ++i) {
+        const bool hi = (((i - 100000) / 9) & 1) != 0;
+        chs[0][i] = voltToI16(hi ? 3.3 : 0.0);
+    }
+    writeSegmentAndOvw(recDir, 7009ULL, 0u, 0ULL, sr, 0x01u, chs, true);
+    writeRecordMetaAndEnd(recDir, 7009ULL, sr, 0x01u, 1u, quint64(totalPts));
+
+    const auto recs = listSmbRecords(recDir);
+    CHECK(recs.size() == 1);
+    if (recs.isEmpty()) return;
+    auto recPtr = std::make_shared<SmbReplayRecording>(openSmbReplay(recs.first(), 0));
+    CHECK(recPtr->error.isEmpty());
+    CHECK(recPtr->totalPoints == quint64(totalPts));
+
+    WaveformModel model(nullptr, 4, false);
+    model.setChannelEnabled(0, true);
+    model.setChannelVisible(0, true);
+    WaveformWidget plot(&model);
+    plot.resize(1000, 500);
+    plot.setReplayRecord(recPtr, true);
+    plot.setChannelMask(0x01u);
+    plot.setView(20.0, 1.0, 0.0, 0.0); // 200 ms full overview
+
+    // 1. Load coarse overview window (must be bucketed because 200K >> 1024*4)
+    const auto fullRange = plot.fullRecordPointRange();
+    CHECK(fullRange.first == 0ULL && fullRange.end == quint64(totalPts));
+    const SmbReplayWindow overviewWin = readSmbReplayWindow(*recPtr, fullRange.first, fullRange.end, 0x01u, 1024);
+    CHECK(!overviewWin.spans.isEmpty());
+    CHECK(overviewWin.spans.first().bucketPoints > 1u);
+    plot.setRecordWindow(overviewWin);
+
+    // 2. Scenario 9A: Protocol jump within 1.5x..500x -> engages M-Zoom (~182x) + independent raw zoom window
+    plot.focusTimeRangeMs(100.0, 100.5);
+    CHECK(plot.zoomEnabled());
+    CHECK(plot.zoomFactor() > 100.0 && plot.zoomFactor() <= 500.0);
+    const auto zRange = plot.zoomRecordPointRange();
+    CHECK(zRange.end > zRange.first);
+    CHECK(zRange.first <= 100000ULL && zRange.end >= 100500ULL);
+    CHECK((zRange.end - zRange.first) < 4000ULL);
+
+    // Before zoom window arrives: fallback smoothly to overview (no empty screen)
+    CHECK(&plot.effectiveRecordWindowForRange(false, double(zRange.first), double(zRange.end)) == &plot.recordWindow());
+
+    // Load independent high-res zoom window (must be 100% raw un-bucketed: bucketPoints == 1)
+    const SmbReplayWindow zoomWin = readSmbReplayWindow(*recPtr, zRange.first, zRange.end, 0x01u, 1024);
+    CHECK(!zoomWin.spans.isEmpty());
+    CHECK_MSG(zoomWin.spans.first().bucketPoints <= 1u,
+              QStringLiteral("zoom bucketPoints=%1").arg(zoomWin.spans.first().bucketPoints));
+    plot.setRecordZoomWindow(zoomWin, zRange.first, zRange.end);
+
+    // Upper overview still uses overviewWin; lower M-Zoom pane uses raw zoomWin!
+    CHECK(&plot.effectiveRecordWindowForRange(true, 0.0, double(totalPts)) == &plot.recordWindow());
+    CHECK(&plot.effectiveRecordWindowForRange(false, double(zRange.first), double(zRange.end)) == &plot.recordZoomWindow());
+
+    // visibleRecordPhysicalSamples in M-Zoom now gets full-rate raw samples (NOT bucketed!)
+    double outRate = 0.0;
+    bool outBucketed = true;
+    const QVector<double> vis = plot.visibleRecordPhysicalSamples(0, 16384, &outRate, &outBucketed);
+    CHECK(!outBucketed);
+    CHECK(vis.size() >= 900);
+
+    // Verify raw alternating 0.0V / 3.3V UART transitions are preserved at full sample rate inside vis!
+    int lowCnt = 0, highCnt = 0;
+    for (double v : vis) {
+        if (std::fabs(v) < 0.05) ++lowCnt;
+        else if (std::fabs(v - 3.3) < 0.05) ++highCnt;
+    }
+    CHECK_MSG(lowCnt >= 200 && highCnt >= 500,
+              QStringLiteral("expected raw 0V/3.3V edges in M-Zoom, got low=%1 high=%2").arg(lowCnt).arg(highCnt));
+
+    // 3. Scenario 9B: Ultra-narrow byte (>500x ratio from 200 ms overview) -> directly shrinks main timebase!
+    plot.setZoomEnabled(false);
+    plot.setView(20.0, 1.0, 0.0, 0.0); // back to 200 ms overview
+    plot.focusTimeRangeMs(100.0, 100.08); // desiredWindowMs = 0.176 ms -> ratio 1136x > 500x
+    CHECK(!plot.zoomEnabled());
+    CHECK_MSG(plot.timeScaleMs() * 10.0 < 1.0,
+              QStringLiteral("expected shrunk main span < 1ms, got %1 ms").arg(plot.timeScaleMs() * 10.0));
+    const auto shrunkRange = plot.fullRecordPointRange();
+    CHECK(shrunkRange.first <= 100000ULL && shrunkRange.end >= 100080ULL);
+    CHECK((shrunkRange.end - shrunkRange.first) < 2000ULL);
+
+    // 4. Scenario 9C: Switching from narrow byte view to a wide 10 ms packet -> expands main timebase cleanly
+    plot.focusTimeRangeMs(95.0, 105.0);
+    CHECK(!plot.zoomEnabled());
+    CHECK(plot.timeScaleMs() * 10.0 >= 15.0);
+    std::printf("  M-Zoom raw zoomWin (%d pts, bucket=1) & >500x main-timebase jump OK\n", vis.size());
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1221,6 +1324,7 @@ int main(int argc, char **argv)
     testAutoCacheAndForceReparse(tmp.path());
     testExportFilteredAndReport(tmp.path());
     testLiveProtocolErrorMonitor(tmp.path());
+    testRecordReplayZoomAndProtocolJump(tmp.path());
 
     std::printf("\n=================================================\n");
     std::printf("  protocol_engine_test: PASSED=%d  FAILED=%d\n", g_pass, g_fail);

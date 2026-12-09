@@ -313,10 +313,13 @@ private:
         QString error;
         PlotRequest wanted, loaded;
         SmbReplayWindow window;
+        PlotRequest zoomWanted, zoomLoaded;
+        SmbReplayWindow zoomWindow;
     };
     QHash<int, Screen> m_screens;
     QFutureWatcher<SmbReplayWindow> m_windowReader;
     int m_windowScreen = -1;
+    bool m_loadingIsZoom = false;
     PlotRequest m_loadingWindow;
     int m_fftSamplePoints = 0;
     std::shared_ptr<std::atomic_bool> m_windowCancel;

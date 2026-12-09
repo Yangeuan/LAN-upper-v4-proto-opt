@@ -213,6 +213,11 @@ void WaveformWidget::setZoomEnabled(bool enabled)
     if (m_zoomEnabled == enabled) return;
     m_zoomEnabled = enabled;
     m_zoomCenterRatio = 0.5;
+    if (!m_zoomEnabled) {
+        m_recordZoomWindow = {};
+        m_recordZoomFirst = 0;
+        m_recordZoomEnd = 0;
+    }
     invalidateTraceCache();
     clearPersistence();
     emit zoomStateChanged(m_zoomEnabled, m_zoomFactor);
@@ -613,6 +618,9 @@ void WaveformWidget::setReplayRecord(std::shared_ptr<const SmbReplayRecording> r
             .arg(m_replayRecord->round ? QStringLiteral(" · 触发 %1").arg(m_replayRecord->round) : QString())
         : QStringLiteral("屏 %1").arg(m_screenNumber));
     m_recordWindow = {};
+    m_recordZoomWindow = {};
+    m_recordZoomFirst = 0;
+    m_recordZoomEnd = 0;
     ++m_recordWindowSeq;
     m_offlineCondCache.clear();
     m_t0Cache.clear();
@@ -637,6 +645,50 @@ void WaveformWidget::setRecordWindow(SmbReplayWindow window)
     syncCursorsOnViewChange();
     emit cursorStateChanged();
     update();
+}
+
+void WaveformWidget::setRecordZoomWindow(SmbReplayWindow window, quint64 firstPoint, quint64 endPoint)
+{
+    m_recordZoomWindow = std::move(window);
+    if (endPoint > firstPoint) {
+        m_recordZoomFirst = firstPoint;
+        m_recordZoomEnd = endPoint;
+    } else if (!m_recordZoomWindow.spans.isEmpty()) {
+        quint64 mn = m_recordZoomWindow.spans.first().firstPoint;
+        quint64 mx = mn + m_recordZoomWindow.spans.first().pointCount;
+        for (const auto &sp : m_recordZoomWindow.spans) {
+            mn = qMin(mn, sp.firstPoint);
+            mx = qMax(mx, sp.firstPoint + sp.pointCount);
+        }
+        m_recordZoomFirst = mn;
+        m_recordZoomEnd = mx;
+    } else {
+        m_recordZoomFirst = 0;
+        m_recordZoomEnd = 0;
+    }
+    ++m_recordWindowSeq;
+    invalidateTraceCache();
+    syncCursorsOnViewChange();
+    emit cursorStateChanged();
+    update();
+}
+
+const SmbReplayWindow &WaveformWidget::effectiveRecordWindow(bool overview) const
+{
+    if (!overview && m_zoomEnabled && !m_recordZoomWindow.spans.isEmpty())
+        return m_recordZoomWindow;
+    return m_recordWindow;
+}
+
+const SmbReplayWindow &WaveformWidget::effectiveRecordWindowForRange(bool overview, double firstPt, double endPt) const
+{
+    if (!overview && m_zoomEnabled && m_recordZoomEnd > m_recordZoomFirst) {
+        const double span = qMax(1.0, endPt - firstPt);
+        const double tol = 0.05 * span + 2.0;
+        if (double(m_recordZoomFirst) <= firstPt + tol && double(m_recordZoomEnd) >= endPt - tol)
+            return m_recordZoomWindow;
+    }
+    return m_recordWindow;
 }
 
 void WaveformWidget::effectiveWindowBounds(double &leftEndMs, double &spanMs, bool overview) const
@@ -752,6 +804,17 @@ WaveformWidget::PointRange WaveformWidget::fullRecordPointRange() const
             quint64(qBound(0.0, std::ceil(right), double(m_recordPoints)))};
 }
 
+WaveformWidget::PointRange WaveformWidget::zoomRecordPointRange() const
+{
+    if (!m_recordReplay || !m_replayRecord || m_recordSampleRate == 0 || !m_zoomEnabled) return {};
+    const PointRange r = recordPointRange(MeasureRange::View);
+    if (r.end <= r.first) return {};
+    // 两端各扩 2 个样点以保证边界连线不裁切
+    const quint64 first = (r.first > 2ULL) ? (r.first - 2ULL) : 0ULL;
+    const quint64 end = qMin<quint64>(m_recordPoints, r.end + 2ULL);
+    return {first, end};
+}
+
 QVector<double> WaveformWidget::visibleRecordPhysicalSamples(int ch, int maxPoints,
                                                                double *outRate,
                                                                bool *outBucketed,
@@ -784,7 +847,8 @@ QVector<double> WaveformWidget::visibleRecordPhysicalSamples(int ch, int maxPoin
     quint64 nextPoint = 0;
     bool sawRaw = false;
     bool sawBucketed = false;
-    for (const auto &span : m_recordWindow.spans) {
+    const auto &activeRecWin = effectiveRecordWindowForRange(false, firstPoint, endPoint);
+    for (const auto &span : activeRecWin.spans) {
         if (ch >= span.channels.size()) continue;
         const auto &samples = span.channels.at(ch);
         if (samples.isEmpty()) continue;
@@ -3417,7 +3481,8 @@ void WaveformWidget::drawRecordChannel(QPainter &p, const QRect &pr, int ch, boo
         }
     };
 
-    for (const auto &span : m_recordWindow.spans) {
+    const auto &activeRecWin = effectiveRecordWindowForRange(overview, firstPoint, endPoint);
+    for (const auto &span : activeRecWin.spans) {
         if (ch >= span.channels.size()) continue;
         const auto &samples = span.channels.at(ch);
         if (samples.isEmpty()) continue;
@@ -3705,31 +3770,36 @@ bool WaveformWidget::sampleValueAtTimeMs(int src, double tMs, double *outVal) co
         const double gain = (channel.probe > 0 ? channel.probe : 1.0) * (channel.inverted ? -1.0 : 1.0);
         const double adcScale = info.channelScaleVPerLsb(src) * gain;
         const double adcOffset = info.channelOffsetV(src) * gain;
-        for (const auto &span : m_recordWindow.spans) {
-            if (src >= span.channels.size()) continue;
-            const auto &samples = span.channels.at(src);
-            if (samples.isEmpty()) continue;
-            if (clampedPt < double(span.firstPoint) || clampedPt >= double(span.firstPoint + span.pointCount))
-                continue;
-            if (outVal) {
-                if (channel.coupling == CouplingMode::GND) {
-                    *outVal = 0.0;
-                } else if (span.bucketPoints <= 1u) {
-                    const int i0 = qBound(0, int(std::floor(clampedPt - double(span.firstPoint))), samples.size() - 1);
-                    const int i1 = qMin(i0 + 1, samples.size() - 1);
-                    const double frac = qBound(0.0, (clampedPt - double(span.firstPoint)) - double(i0), 1.0);
-                    *outVal = (double(samples.at(i0)) * (1.0 - frac) + double(samples.at(i1)) * frac) * adcScale + adcOffset;
-                } else {
-                    const int totalBuckets = samples.size() / 2;
-                    if (totalBuckets <= 0) return false;
-                    const int b = qBound(0, int(std::floor((clampedPt - double(span.firstPoint)) / double(span.bucketPoints))),
-                                         totalBuckets - 1);
-                    *outVal = 0.5 * (double(samples.at(b * 2)) + double(samples.at(b * 2 + 1))) * adcScale + adcOffset;
+        auto trySampleFromWindow = [&](const SmbReplayWindow &win) -> bool {
+            for (const auto &span : win.spans) {
+                if (src >= span.channels.size()) continue;
+                const auto &samples = span.channels.at(src);
+                if (samples.isEmpty()) continue;
+                if (clampedPt < double(span.firstPoint) || clampedPt >= double(span.firstPoint + span.pointCount))
+                    continue;
+                if (outVal) {
+                    if (channel.coupling == CouplingMode::GND) {
+                        *outVal = 0.0;
+                    } else if (span.bucketPoints <= 1u) {
+                        const int i0 = qBound(0, int(std::floor(clampedPt - double(span.firstPoint))), samples.size() - 1);
+                        const int i1 = qMin(i0 + 1, samples.size() - 1);
+                        const double frac = qBound(0.0, (clampedPt - double(span.firstPoint)) - double(i0), 1.0);
+                        *outVal = (double(samples.at(i0)) * (1.0 - frac) + double(samples.at(i1)) * frac) * adcScale + adcOffset;
+                    } else {
+                        const int totalBuckets = samples.size() / 2;
+                        if (totalBuckets <= 0) return false;
+                        const int b = qBound(0, int(std::floor((clampedPt - double(span.firstPoint)) / double(span.bucketPoints))),
+                                             totalBuckets - 1);
+                        *outVal = 0.5 * (double(samples.at(b * 2)) + double(samples.at(b * 2 + 1))) * adcScale + adcOffset;
+                    }
                 }
+                return true;
             }
+            return false;
+        };
+        if (m_zoomEnabled && !m_recordZoomWindow.spans.isEmpty() && trySampleFromWindow(m_recordZoomWindow))
             return true;
-        }
-        return false;
+        return trySampleFromWindow(m_recordWindow);
     }
 
     // 4) 定长采集进行中预览 (capturePreview)
@@ -4460,13 +4530,18 @@ CursorChannelSample WaveformWidget::sampleChannelAtTimeMs(int src, double tMs, b
         if (m_replayRecord && m_recordSampleRate > 0) {
             const double targetPt = (tMs + m_recordTriggerMs) * double(m_recordSampleRate) / 1000.0;
             const double clampedPt = qBound(0.0, targetPt, double(qMax<quint64>(1, m_recordPoints) - 1));
-            for (const auto &span : m_recordWindow.spans) {
-                if (src < 0 || src >= span.channels.size() || span.channels.at(src).isEmpty()) continue;
-                if (clampedPt >= double(span.firstPoint) && clampedPt < double(span.firstPoint + span.pointCount)) {
-                    out.approximate = (span.bucketPoints > 1u);
-                    break;
+            auto checkApproxInWindow = [&](const SmbReplayWindow &win) -> bool {
+                for (const auto &span : win.spans) {
+                    if (src < 0 || src >= span.channels.size() || span.channels.at(src).isEmpty()) continue;
+                    if (clampedPt >= double(span.firstPoint) && clampedPt < double(span.firstPoint + span.pointCount)) {
+                        out.approximate = (span.bucketPoints > 1u);
+                        return true;
+                    }
                 }
-            }
+                return false;
+            };
+            if (!(m_zoomEnabled && !m_recordZoomWindow.spans.isEmpty() && checkApproxInWindow(m_recordZoomWindow)))
+                checkApproxInWindow(m_recordWindow);
         }
     } else if (m_model) {
         if (src == WaveformModel::kMathChannelIndex) {
@@ -6387,6 +6462,7 @@ void WaveformWidget::updateOverviewZoomFromX(int xPixel, const QRect &ov)
     m_zoomCenterRatio = ratio;
     invalidateTraceCache();
     refreshCursorReadouts();
+    emit zoomStateChanged(m_zoomEnabled, m_zoomFactor);
     update();
 }
 
@@ -6434,6 +6510,7 @@ void WaveformWidget::panTo(const QPoint &pos)
         refreshCursorReadouts();
         update();
         if (offsetMoved) emitViewChanged();
+        else emit zoomStateChanged(m_zoomEnabled, m_zoomFactor);
     } else {
         double winEndMs = 0.0, winSpanMs = 0.0;
         effectiveWindowBounds(winEndMs, winSpanMs, false);
@@ -6751,6 +6828,33 @@ void WaveformWidget::focusTimeRangeMs(double startMs, double endMs)
             setTimeOffsetMs(dataEnd - wantEnd);
         }
     };
+
+    // 存储回放模式下没有“跟随时基缩窄硬件采长”的约束：
+    //   1) 若当前主视窗比目标区间宽超过 500x（超出 M Zoom 500x 上限），直接缩放主时基居中定位，避免看不清目标字；
+    //   2) 若目标区间反而宽于当前主视窗（例如从单字切回长报文），同步放宽主时基使整包完整入镜；
+    //   3) 其余 1.15x..500x 区间可开启双视窗 M Zoom（下窗由独立高清 m_recordZoomWindow 满采样率渲染）。
+    if (m_recordReplay && (fullSpanMs > desiredWindowMs * 500.0 || desiredWindowMs > fullSpanMs * 1.05)) {
+        const double targetScale = boundedTimeScale(qMax(0.00001, desiredWindowMs / 10.0));
+        const double targetSpan = targetScale * 10.0;
+        double wantEnd = centerMs + 0.5 * targetSpan;
+        if (dur > 0.0 && dur >= targetSpan)
+            wantEnd = qBound(capStart + targetSpan, wantEnd, dataEnd);
+        const bool wasZoomed = m_zoomEnabled;
+        if (wasZoomed) {
+            m_zoomEnabled = false;
+            m_zoomCenterRatio = 0.5;
+            m_recordZoomWindow = {};
+            m_recordZoomFirst = 0;
+            m_recordZoomEnd = 0;
+        }
+        setView(targetScale, m_voltPerDiv, dataEnd - wantEnd, m_verticalOffsetV);
+        if (wasZoomed) {
+            clearPersistence();
+            refreshCursorReadouts();
+            emit zoomStateChanged(false, m_zoomFactor);
+        }
+        return;
+    }
 
     // 保留主时基不变（避免“跟随时基”缩窄硬件采样长度），宽于目标区间约 1.15 倍即改用双视窗 Zoom 精确定位
     if (fullSpanMs > desiredWindowMs * 1.15) {

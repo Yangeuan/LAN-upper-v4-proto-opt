@@ -90,6 +90,9 @@ public:
     std::shared_ptr<const SmbReplayRecording> replayRecordShared() const { return m_replayRecord; }
     bool isRecordReplay() const { return m_recordReplay; }
     const SmbReplayWindow &recordWindow() const { return m_recordWindow; }
+    const SmbReplayWindow &recordZoomWindow() const { return m_recordZoomWindow; }
+    const SmbReplayWindow &effectiveRecordWindow(bool overview = false) const;
+    const SmbReplayWindow &effectiveRecordWindowForRange(bool overview, double firstPt, double endPt) const;
     double recordTriggerMs() const { return m_recordTriggerMs; }
     double recordDurationMs() const { return m_recordDurationMs; }
     quint32 recordSampleRate() const { return m_recordSampleRate; }
@@ -105,6 +108,7 @@ public:
     void syncViewportToCapture();
     bool isUserDragging() const { return m_draggingPan || m_draggingT0 || m_draggingZoomOverview; }
     void setRecordWindow(SmbReplayWindow window);
+    void setRecordZoomWindow(SmbReplayWindow window, quint64 firstPoint = 0, quint64 endPoint = 0);
     void setAbsoluteTimeMode(bool enabled);
     bool isAbsoluteTimeMode() const { return m_absoluteTimeMode; }
     bool canShowAbsoluteTime() const;
@@ -116,6 +120,7 @@ public:
     PointRange recordPointRange(MeasureRange range) const;
     PointRange recordPointRangeBetweenCursors(const CursorRef &startRef, const CursorRef &endRef) const;
     PointRange fullRecordPointRange() const;
+    PointRange zoomRecordPointRange() const;
     QVector<double> visibleRecordPhysicalSamples(int ch, int maxPoints = 16384,
                                                  double *outRate = nullptr,
                                                  bool *outBucketed = nullptr,
@@ -474,6 +479,9 @@ private:
     std::shared_ptr<const SmbReplayRecording> m_replayRecord;
     bool m_recordReplay = false;
     SmbReplayWindow m_recordWindow;
+    SmbReplayWindow m_recordZoomWindow;
+    quint64 m_recordZoomFirst = 0;
+    quint64 m_recordZoomEnd = 0;
     quint64 m_recordPoints = 0;
     bool m_absoluteTimeMode = false;
     qint64 recordUtcAtMs(double timeMs) const;

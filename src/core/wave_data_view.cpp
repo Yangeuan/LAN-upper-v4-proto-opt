@@ -82,11 +82,13 @@ ChannelWindow extractChannels(const WaveformModel *model,
             return out;
         const double rate = double(rec->info.sampleRate);
         out.sampleRate = rate;
-        const auto &win = plot->recordWindow();
-
-        const auto pr = plot->recordPointRange((preferFullStatic && plot->zoomEnabled())
+        const bool useOverview = preferFullStatic && plot->zoomEnabled();
+        const auto pr = plot->recordPointRange(useOverview
                                                    ? WaveformWidget::MeasureRange::Overview
                                                    : WaveformWidget::MeasureRange::View);
+        const auto &win = (pr.end > pr.first)
+            ? plot->effectiveRecordWindowForRange(useOverview, double(pr.first), double(pr.end))
+            : plot->effectiveRecordWindow(useOverview);
         const quint64 pad = quint64(qMax(16, padSamples));
         const quint64 wantFirst = (pr.end > pr.first) ? (pr.first > pad ? pr.first - pad : 0) : 0;
         const quint64 wantEnd = (pr.end > pr.first) ? qMin(rec->totalPoints, pr.end + pad) : rec->totalPoints;
@@ -270,7 +272,8 @@ QVector<DiffTraceSlice> extractVisibleDiff(const WaveformModel *model,
         const double endPoint = (plot->recordDurationMs() - effOffset) * recRate / 1000.0;
         const double firstPoint = endPoint - spanPoints;
 
-        for (const auto &span : plot->recordWindow().spans) {
+        const auto &recWin = plot->effectiveRecordWindowForRange(false, firstPoint, endPoint);
+        for (const auto &span : recWin.spans) {
             if (span.bucketPoints > 1u) continue;
             if (chA >= span.channels.size() || chB >= span.channels.size()) continue;
             const auto &sA = span.channels.at(chA);
