@@ -3147,19 +3147,27 @@ void MainWindow::applyWorkspacePreset(WorkspacePreset preset)
         statusBar()->showMessage(QStringLiteral("已切换至「频谱与电源分析」布局"), 2500);
         break;
 
-    case WorkspacePreset::ProtocolDebug:
-        if (m_reservedDecodeBus != DecodeBus::Serial && m_reservedDecodeBus != DecodeBus::Spi)
-            m_reservedDecodeBus = DecodeBus::Serial;
+    case WorkspacePreset::ProtocolDebug: {
+        auto toKind = [](DecodeBus b) -> ProtocolBusKind {
+            switch (b) {
+            case DecodeBus::Spi:      return ProtocolBusKind::Spi;
+            case DecodeBus::I2c:      return ProtocolBusKind::I2c;
+            case DecodeBus::Can:      return ProtocolBusKind::Can;
+            case DecodeBus::Arinc429: return ProtocolBusKind::Arinc429;
+            case DecodeBus::Mil1553:  return ProtocolBusKind::Mil1553;
+            case DecodeBus::Serial:
+            default:                  return ProtocolBusKind::Serial;
+            }
+        };
         m_protocolDockWidget->setReservedBus(QString());
-        if (m_protocolController) {
-            m_protocolController->setActiveBus(
-                m_reservedDecodeBus == DecodeBus::Spi ? ProtocolBusKind::Spi : ProtocolBusKind::Serial, true);
-        }
+        if (m_protocolController)
+            m_protocolController->setActiveBus(toKind(m_reservedDecodeBus), true);
         m_protocolDock->show();
         resizeDocks({m_channelsDock}, {308}, Qt::Horizontal);
         resizeDocks({m_protocolDock}, {250}, Qt::Vertical);
         statusBar()->showMessage(QStringLiteral("已切换至「协议解码调试」布局"), 2500);
         break;
+    }
 
     case WorkspacePreset::PrecisionMeasure:
         m_cursorDock->show();
@@ -3252,19 +3260,23 @@ void MainWindow::syncAnalysisDocks()
     syncQuickCursorMode();
 
     m_protocolVisible = !m_protocolDock->isHidden();
-    const bool isSerial = (m_reservedDecodeBus == DecodeBus::Serial);
-    const bool isSpi    = (m_reservedDecodeBus == DecodeBus::Spi);
-    if (isSerial || isSpi) {
-        const ProtocolBusKind targetKind = isSpi ? ProtocolBusKind::Spi : ProtocolBusKind::Serial;
-        if (m_protocolController->activeBus() != targetKind)
-            m_protocolController->setActiveBus(targetKind, true);
-        if (m_protocolController->isActiveBusEnabled() != m_protocolVisible) {
-            if (!m_protocolVisible) m_protocolController->cancelFullRecordDecode();
-            m_protocolController->setActiveBusEnabled(m_protocolVisible, true);
+    auto decodeBusToKind = [](DecodeBus b) -> ProtocolBusKind {
+        switch (b) {
+        case DecodeBus::Spi:      return ProtocolBusKind::Spi;
+        case DecodeBus::I2c:      return ProtocolBusKind::I2c;
+        case DecodeBus::Can:      return ProtocolBusKind::Can;
+        case DecodeBus::Arinc429: return ProtocolBusKind::Arinc429;
+        case DecodeBus::Mil1553:  return ProtocolBusKind::Mil1553;
+        case DecodeBus::Serial:
+        default:                  return ProtocolBusKind::Serial;
         }
-    } else if (m_protocolController->isActiveBusEnabled()) {
-        m_protocolController->cancelFullRecordDecode();
-        m_protocolController->setActiveBusEnabled(false, false);
+    };
+    const ProtocolBusKind targetKind = decodeBusToKind(m_reservedDecodeBus);
+    if (m_protocolController->activeBus() != targetKind)
+        m_protocolController->setActiveBus(targetKind, true);
+    if (m_protocolController->isActiveBusEnabled() != m_protocolVisible) {
+        if (!m_protocolVisible) m_protocolController->cancelFullRecordDecode();
+        m_protocolController->setActiveBusEnabled(m_protocolVisible, true);
     }
 
     const bool measureOn = !m_measureDock->isHidden();
@@ -3283,18 +3295,25 @@ void MainWindow::syncAnalysisDocks()
 
 void MainWindow::selectDecodeBus(DecodeBus bus, const QString &label)
 {
+    Q_UNUSED(label);
     m_reservedDecodeBus = bus;
-    const bool implemented = (bus == DecodeBus::Serial || bus == DecodeBus::Spi);
-    if (implemented) {
-        m_protocolDockWidget->setReservedBus(QString());
-        if (m_protocolController) {
-            const ProtocolBusKind kind = (bus == DecodeBus::Spi) ? ProtocolBusKind::Spi : ProtocolBusKind::Serial;
-            m_protocolController->setActiveBus(kind, true);
-            if (m_errorMonitor && m_errorMonitor->isRunning())
-                m_errorMonitor->updateProtocolConfig(kind, m_protocolController->config(), m_protocolController->spiConfig());
+    m_protocolDockWidget->setReservedBus(QString());
+    if (m_protocolController) {
+        ProtocolBusKind kind = ProtocolBusKind::Serial;
+        switch (bus) {
+        case DecodeBus::Spi:      kind = ProtocolBusKind::Spi; break;
+        case DecodeBus::I2c:      kind = ProtocolBusKind::I2c; break;
+        case DecodeBus::Can:      kind = ProtocolBusKind::Can; break;
+        case DecodeBus::Arinc429: kind = ProtocolBusKind::Arinc429; break;
+        case DecodeBus::Mil1553:  kind = ProtocolBusKind::Mil1553; break;
+        case DecodeBus::Serial:
+        default:                  kind = ProtocolBusKind::Serial; break;
         }
-    } else {
-        m_protocolDockWidget->setReservedBus(label);
+        m_protocolController->setActiveBus(kind, true);
+        if (m_errorMonitor && m_errorMonitor->isRunning() &&
+            (kind == ProtocolBusKind::Serial || kind == ProtocolBusKind::Spi)) {
+            m_errorMonitor->updateProtocolConfig(kind, m_protocolController->config(), m_protocolController->spiConfig());
+        }
     }
     m_protocolDock->show();
     m_protocolDock->raise();

@@ -14,10 +14,20 @@
 #include <functional>
 
 enum class ProtocolBusKind : int {
-    Serial = 0,
-    Spi    = 1
+    Serial   = 0,
+    Spi      = 1,
+    I2c      = 2,
+    Can      = 3,
+    Arinc429 = 4,
+    Mil1553  = 5
 };
 Q_DECLARE_METATYPE(ProtocolBusKind)
+
+inline bool isGenericBusKind(ProtocolBusKind bus)
+{
+    return bus == ProtocolBusKind::I2c || bus == ProtocolBusKind::Can ||
+           bus == ProtocolBusKind::Arinc429 || bus == ProtocolBusKind::Mil1553;
+}
 
 struct SpiDecoderConfig {
     bool enabled = false;

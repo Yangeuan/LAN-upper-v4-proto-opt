@@ -1,6 +1,7 @@
 #ifndef PROTOCOL_DOCK_WIDGET_H
 #define PROTOCOL_DOCK_WIDGET_H
 
+#include "bus_protocol_decoders.h"
 #include "protocol_error_monitor.h"
 #include "serial_decoder.h"
 #include "spi_decoder.h"
@@ -48,6 +49,15 @@ public:
     void setSpiSignalInfo(double sampleRate, double measuredSclkHz, double samplesPerSclk);
     void setFullDecodeProgress(bool running, int percent, const QString &text = QString());
 
+    void syncI2cUi(const I2cDecoderConfig &cfg);
+    I2cDecoderConfig i2cConfig() const;
+    void syncCanUi(const CanDecoderConfig &cfg);
+    CanDecoderConfig canConfig() const;
+    void syncArinc429Ui(const Arinc429DecoderConfig &cfg);
+    Arinc429DecoderConfig arinc429Config() const;
+    void syncMil1553Ui(const Mil1553DecoderConfig &cfg);
+    Mil1553DecoderConfig mil1553Config() const;
+
     // 示波模式异常监控抓捕面板接口
     ProtocolErrorMonitorConfig monitorConfig() const;
     void setMonitorRunning(bool running);
@@ -81,6 +91,12 @@ signals:
     void spiConfigChanged(const SpiDecoderConfig &cfg);
     void spiAutoThresholdRequested();
 
+    void i2cConfigChanged(const I2cDecoderConfig &cfg);
+    void canConfigChanged(const CanDecoderConfig &cfg);
+    void arinc429ConfigChanged(const Arinc429DecoderConfig &cfg);
+    void mil1553ConfigChanged(const Mil1553DecoderConfig &cfg);
+    void busAutoThresholdRequested();
+
     // 示波模式异常监控抓捕信号
     void monitorToggleRequested(bool start);
     void monitorSimulateErrorRequested();
@@ -98,6 +114,10 @@ private:
     void updateCfgStackHeight();
     void emitSerialConfig();
     void emitSpiConfig();
+    void emitI2cConfig();
+    void emitCanConfig();
+    void emitArinc429Config();
+    void emitMil1553Config();
     void updateSplitterOrientation();
     void updateMonitorVisibility();
     void loadMonitorSettings();
@@ -188,6 +208,59 @@ private:
     QCheckBox *m_spiShowBusCheck = nullptr;
     QCheckBox *m_spiShowThreshCheck = nullptr;
     QLabel *m_spiSignalInfoLabel = nullptr;
+
+    // I²C 配置控件 (m_cfgStack index 2)
+    QWidget *m_i2cConfigBody = nullptr;
+    QComboBox *m_i2cSclCombo = nullptr;
+    QComboBox *m_i2cSdaCombo = nullptr;
+    QDoubleSpinBox *m_i2cSclThreshSpin = nullptr;
+    QDoubleSpinBox *m_i2cSdaThreshSpin = nullptr;
+    QDoubleSpinBox *m_i2cHystSpin = nullptr;
+    QCheckBox *m_i2cIncludeRwCheck = nullptr;
+    QComboBox *m_i2cRadixCombo = nullptr;
+    QCheckBox *m_i2cShowBusCheck = nullptr;
+    QCheckBox *m_i2cShowThreshCheck = nullptr;
+
+    // CAN 配置控件 (m_cfgStack index 3)
+    QWidget *m_canConfigBody = nullptr;
+    QCheckBox *m_canDiffCheck = nullptr;
+    QComboBox *m_canChACombo = nullptr;
+    QComboBox *m_canChBCombo = nullptr;
+    QComboBox *m_canBitrateCombo = nullptr;
+    QDoubleSpinBox *m_canSamplePtSpin = nullptr;
+    QDoubleSpinBox *m_canThreshSpin = nullptr;
+    QDoubleSpinBox *m_canHystSpin = nullptr;
+    QCheckBox *m_canInvertCheck = nullptr;
+    QComboBox *m_canRadixCombo = nullptr;
+    QCheckBox *m_canShowBusCheck = nullptr;
+    QCheckBox *m_canShowThreshCheck = nullptr;
+
+    // ARINC 429 配置控件 (m_cfgStack index 4)
+    QWidget *m_a429ConfigBody = nullptr;
+    QCheckBox *m_a429DiffCheck = nullptr;
+    QComboBox *m_a429ChACombo = nullptr;
+    QComboBox *m_a429ChBCombo = nullptr;
+    QComboBox *m_a429BitrateCombo = nullptr;
+    QDoubleSpinBox *m_a429HighThreshSpin = nullptr;
+    QDoubleSpinBox *m_a429LowThreshSpin = nullptr;
+    QDoubleSpinBox *m_a429HystSpin = nullptr;
+    QComboBox *m_a429ParityCombo = nullptr;
+    QComboBox *m_a429RadixCombo = nullptr;
+    QCheckBox *m_a429ShowBusCheck = nullptr;
+    QCheckBox *m_a429ShowThreshCheck = nullptr;
+
+    // MIL-STD-1553B 配置控件 (m_cfgStack index 5)
+    QWidget *m_m1553ConfigBody = nullptr;
+    QCheckBox *m_m1553DiffCheck = nullptr;
+    QComboBox *m_m1553ChACombo = nullptr;
+    QComboBox *m_m1553ChBCombo = nullptr;
+    QComboBox *m_m1553BitrateCombo = nullptr;
+    QDoubleSpinBox *m_m1553HighThreshSpin = nullptr;
+    QDoubleSpinBox *m_m1553LowThreshSpin = nullptr;
+    QDoubleSpinBox *m_m1553HystSpin = nullptr;
+    QComboBox *m_m1553RadixCombo = nullptr;
+    QCheckBox *m_m1553ShowBusCheck = nullptr;
+    QCheckBox *m_m1553ShowThreshCheck = nullptr;
 
     // 串口与 SPI 共用的全记录后台解码区
     QWidget *m_serReplayBox = nullptr;

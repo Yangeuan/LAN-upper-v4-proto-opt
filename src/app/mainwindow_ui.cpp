@@ -1179,6 +1179,28 @@ void MainWindow::setupUi()
                 m_errorMonitor->updateProtocolConfig(m_protocolController->activeBus(),
                                                      m_protocolController->config(), cfg);
         });
+        connect(m_protocolDockWidget, &ProtocolDockWidget::i2cConfigChanged, this,
+                [this](I2cDecoderConfig cfg) {
+            cfg.enabled = !m_protocolDock->isHidden() && m_reservedDecodeBus == DecodeBus::I2c;
+            m_protocolController->setI2cConfig(cfg, false);
+        });
+        connect(m_protocolDockWidget, &ProtocolDockWidget::canConfigChanged, this,
+                [this](CanDecoderConfig cfg) {
+            cfg.enabled = !m_protocolDock->isHidden() && m_reservedDecodeBus == DecodeBus::Can;
+            m_protocolController->setCanConfig(cfg, false);
+        });
+        connect(m_protocolDockWidget, &ProtocolDockWidget::arinc429ConfigChanged, this,
+                [this](Arinc429DecoderConfig cfg) {
+            cfg.enabled = !m_protocolDock->isHidden() && m_reservedDecodeBus == DecodeBus::Arinc429;
+            m_protocolController->setArinc429Config(cfg, false);
+        });
+        connect(m_protocolDockWidget, &ProtocolDockWidget::mil1553ConfigChanged, this,
+                [this](Mil1553DecoderConfig cfg) {
+            cfg.enabled = !m_protocolDock->isHidden() && m_reservedDecodeBus == DecodeBus::Mil1553;
+            m_protocolController->setMil1553Config(cfg, false);
+        });
+        connect(m_protocolDockWidget, &ProtocolDockWidget::busAutoThresholdRequested,
+                m_protocolController, &ProtocolDecodeController::handleAutoThreshold);
         connect(m_protocolDockWidget, &ProtocolDockWidget::serialAutoThresholdRequested,
                 m_protocolController, &ProtocolDecodeController::handleAutoThreshold);
         connect(m_protocolDockWidget, &ProtocolDockWidget::spiAutoThresholdRequested,
@@ -1313,8 +1335,10 @@ void MainWindow::setupUi()
             if (WaveformWidget *w = area->activeWidget()) {
                 if (m_reservedDecodeBus == DecodeBus::Spi)
                     w->setSelectedSpiWord(frameIdx);
-                else
+                else if (m_reservedDecodeBus == DecodeBus::Serial)
                     w->setSelectedSerialFrame(frameIdx);
+                else
+                    w->setSelectedBusFrame(frameIdx);
                 w->focusTimeRangeMs(startMs, endMs);
             }
         });
@@ -1883,6 +1907,9 @@ void MainWindow::setupUi()
             });
             connect(w, &WaveformWidget::spiWordClicked, this, [pp](int wordIdx) {
                 if (pp) pp->selectSpiWord(wordIdx);
+            });
+            connect(w, &WaveformWidget::busFrameClicked, this, [pp](int frameIdx) {
+                if (pp) pp->selectBusFrame(frameIdx);
             });
             connect(w, &WaveformWidget::cursorDragged, this,
                     [this, w](int cursorId, double rx, double ry) {

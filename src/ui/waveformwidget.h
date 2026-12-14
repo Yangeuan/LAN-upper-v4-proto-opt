@@ -4,6 +4,7 @@
 #include "scope_cursor.h"
 #include "scope_dsp.h"
 #include "serial_decoder.h"
+#include "bus_protocol_decoders.h"
 #include "spi_decoder.h"
 #include "smb_record_reader.h"
 #include "waveformmodel.h"
@@ -129,6 +130,11 @@ public:
     void setSelectedSerialFrame(int frameIndex);
     void setSpiDecodeOverlay(const SpiDecoderConfig &cfg, const SpiDecodeResult &result);
     void setSelectedSpiWord(int wordIndex);
+    void setBusDecodeOverlay(ProtocolBusKind bus, bool enabled, bool showBusOverlay,
+                             bool showThresholdLine, int chA, int chB,
+                             double threshHiV, double threshLoV,
+                             const BusDecodeResult &result);
+    void setSelectedBusFrame(int frameIndex);
     void focusTimeRangeMs(double startMs, double endMs);
 
     // ---- 激活高亮 ----
@@ -231,6 +237,7 @@ signals:
     void userHorizontalPanFinished();
     void serialFrameClicked(int frameIndex);
     void spiWordClicked(int wordIndex);
+    void busFrameClicked(int frameIndex);
 protected:
     bool event(QEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
@@ -272,9 +279,11 @@ private:
     void drawChannelBadges(QPainter &p);
     void drawSerialDecodeOverlay(QPainter &p, const QRect &r);
     void drawSpiDecodeOverlay(QPainter &p, const QRect &r);
+    void drawBusDecodeOverlay(QPainter &p, const QRect &r);
     void drawSerialDiffTrace(QPainter &p, const QRect &r);
     QString serialTooltipText(int frameIndex) const;
     QString spiTooltipText(int wordIndex) const;
+    QString busTooltipText(int frameIndex) const;
     void drawCursors(QPainter &p, const QRect &r);
     void stampPersistence(const QRect &r);
     void invalidateTraceCache();
@@ -457,6 +466,10 @@ private:
         int wordIndex = -1;
         QRect rect;
     };
+    struct BusHitRect {
+        int frameIndex = -1;
+        QRect rect;
+    };
 
     mutable QRect m_t0HitRect;
     mutable QRect m_hBadgeRect;
@@ -466,6 +479,7 @@ private:
     mutable QVector<BaselineHit> m_badgeHits;
     mutable QVector<SerialHitRect> m_serialHits;
     mutable QVector<SpiHitRect> m_spiHits;
+    mutable QVector<BusHitRect> m_busHits;
 
     ProtocolBusKind m_activeDecodeBus = ProtocolBusKind::Serial;
     SerialDecoderConfig m_serialCfg;
@@ -474,6 +488,15 @@ private:
     SpiDecoderConfig m_spiCfg;
     SpiDecodeResult m_spiResult;
     int m_selectedSpiWord = -1;
+    bool m_busOverlayEnabled = false;
+    bool m_busShowRibbon = true;
+    bool m_busShowThresh = false;
+    int m_busChA = 0;
+    int m_busChB = -1;
+    double m_busThreshHiV = 1.65;
+    double m_busThreshLoV = 1.65;
+    BusDecodeResult m_busResult;
+    int m_selectedBusFrame = -1;
 
     QVector<qint16> m_drawSamples;
     std::shared_ptr<const SmbReplayRecording> m_replayRecord;

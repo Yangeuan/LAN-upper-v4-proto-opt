@@ -1157,6 +1157,16 @@ bool WaveformWidget::event(QEvent *event)
                 break;
             }
         }
+        for (const auto &bh : m_busHits) {
+            if (bh.rect.contains(help->pos())) {
+                const QString tip = busTooltipText(bh.frameIndex);
+                if (!tip.isEmpty()) {
+                    QToolTip::showText(help->globalPos(), tip, this, bh.rect);
+                    return true;
+                }
+                break;
+            }
+        }
     }
     return QWidget::event(event);
 }
@@ -1452,6 +1462,7 @@ void WaveformWidget::paintEvent(QPaintEvent *)
     m_badgeOverflowText.clear();
     m_serialHits.clear();
     m_spiHits.clear();
+    m_busHits.clear();
 
     if (m_xyEnabled) {
         p.save();
@@ -1648,7 +1659,9 @@ void WaveformWidget::paintEvent(QPaintEvent *)
 
     if (m_showTriggerMarkers) drawTimeReference(p, mainPr, true);
     drawCursors(p, mainPr);
-    if (m_activeDecodeBus == ProtocolBusKind::Spi)
+    if (isGenericBusKind(m_activeDecodeBus))
+        drawBusDecodeOverlay(p, mainPr);
+    else if (m_activeDecodeBus == ProtocolBusKind::Spi)
         drawSpiDecodeOverlay(p, mainPr);
     else
         drawSerialDecodeOverlay(p, mainPr);
@@ -5764,6 +5777,15 @@ void WaveformWidget::mousePressEvent(QMouseEvent *event)
                 return;
             }
         }
+        for (const auto &bh : m_busHits) {
+            if (bh.rect.contains(pos)) {
+                m_selectedBusFrame = bh.frameIndex;
+                emit activated(this);
+                emit busFrameClicked(bh.frameIndex);
+                update();
+                return;
+            }
+        }
     }
 
     if (event->button() == Qt::LeftButton && !m_t0HitRect.isNull() && m_t0HitRect.contains(pos)) {
@@ -5982,6 +6004,17 @@ void WaveformWidget::mouseMoveEvent(QMouseEvent *event)
                     const QString tip = spiTooltipText(sp.wordIndex);
                     if (!tip.isEmpty())
                         QToolTip::showText(event->globalPos(), tip, this, sp.rect);
+                    break;
+                }
+            }
+        }
+        if (!onDecodeHit) {
+            for (const auto &bh : m_busHits) {
+                if (bh.rect.contains(pos)) {
+                    onDecodeHit = true;
+                    const QString tip = busTooltipText(bh.frameIndex);
+                    if (!tip.isEmpty())
+                        QToolTip::showText(event->globalPos(), tip, this, bh.rect);
                     break;
                 }
             }
@@ -6770,6 +6803,219 @@ void WaveformWidget::setSelectedSpiWord(int wordIndex)
     if (m_selectedSpiWord == wordIndex) return;
     m_selectedSpiWord = wordIndex;
     update();
+}
+
+void WaveformWidget::setBusDecodeOverlay(ProtocolBusKind bus, bool enabled, bool showBusOverlay,
+                                         bool showThresholdLine, int chA, int chB,
+                                         double threshHiV, double threshLoV,
+                                         const BusDecodeResult &result)
+{
+    const bool wasDiff = serialDiffVisible();
+    m_busOverlayEnabled = enabled;
+    m_busShowRibbon = showBusOverlay;
+    m_busShowThresh = showThresholdLine;
+    m_busChA = chA;
+    m_busChB = chB;
+    m_busThreshHiV = threshHiV;
+    m_busThreshLoV = threshLoV;
+    m_busResult = result;
+    if (enabled || m_activeDecodeBus == bus) {
+        m_activeDecodeBus = bus;
+        m_serialHits.clear();
+        m_spiHits.clear();
+    }
+    if (m_selectedBusFrame >= m_busResult.frames.size())
+        m_selectedBusFrame = -1;
+    if (wasDiff != serialDiffVisible())
+        invalidateTraceCache();
+    update();
+}
+
+void WaveformWidget::setSelectedBusFrame(int frameIndex)
+{
+    if (m_selectedBusFrame == frameIndex) return;
+    m_selectedBusFrame = frameIndex;
+    update();
+}
+
+QString WaveformWidget::busTooltipText(int frameIndex) const
+{
+    if (frameIndex < 0 || frameIndex >= m_busResult.frames.size())
+        return {};
+    const auto &f = m_busResult.frames.at(frameIndex);
+    return QStringLiteral("[%1] %2  |  %3\n%4\n%5 ~ %6 ms (%7)")
+        .arg(f.typeTag, f.idText, f.dataText, f.detailText)
+        .arg(f.startTimeMs, 0, 'f', 4)
+        .arg(f.endTimeMs, 0, 'f', 4)
+        .arg(f.statusText);
+}
+
+void WaveformWidget::drawBusDecodeOverlay(QPainter &p, const QRect &r)
+{
+    if (!m_busOverlayEnabled || m_xyEnabled || r.width() < 60 || r.height() < 40)
+        return;
+
+    p.save();
+    p.setClipRect(r);
+
+    if (m_busShowThresh && m_model) {
+        const int nch = m_model->numChannels();
+        auto drawThreshLine = [&](int ch, double v, const QString &lbl) {
+            if (ch < 0 || ch >= nch) return;
+            const double y = voltageToYForChannel(ch, v, r);
+            if (y < r.top() || y > r.bottom()) return;
+            const QColor col = m_model->channelInfo(ch).color;
+            p.setPen(QPen(col.lighter(120), 1, Qt::DashLine));
+            p.drawLine(QPointF(r.left(), y), QPointF(r.right(), y));
+            p.setPen(col.lighter(135));
+            p.drawText(r.left() + 6, int(y) - 3, lbl);
+        };
+        drawThreshLine(m_busChA, m_busThreshHiV,
+                       QStringLiteral("%1 Thr %2V").arg(BusProtocolDecoders::busDisplayName(m_activeDecodeBus)).arg(m_busThreshHiV, 0, 'f', 2));
+        if (m_busChB >= 0 && m_busChB != m_busChA && !qFuzzyCompare(m_busThreshLoV + 100.0, m_busThreshHiV + 100.0)) {
+            drawThreshLine(m_busChB, m_busThreshLoV,
+                           QStringLiteral("Low Thr %1V").arg(m_busThreshLoV, 0, 'f', 2));
+        }
+    }
+
+    if (!m_busShowRibbon) {
+        p.restore();
+        return;
+    }
+
+    if (m_busResult.overviewTooCoarse) {
+        const QRect warnRect(r.left() + 8, r.bottom() - 24, qMin(460, r.width() - 16), 20);
+        p.setPen(QColor(0x6B, 0x51, 0x20));
+        p.setBrush(QColor(0x16, 0x18, 0x1F, 225));
+        p.drawRoundedRect(warnRect, 2, 2);
+        QFont f = p.font();
+        f.setPointSize(8);
+        p.setFont(f);
+        p.setPen(QColor(0xF0, 0xAD, 0x4E));
+        p.drawText(warnRect.adjusted(8, 0, -6, 0), Qt::AlignVCenter | Qt::AlignLeft,
+                   m_busResult.summaryNote.isEmpty()
+                       ? QStringLiteral("概览降采样区间不解码，请放大至 1:1 采样窗口")
+                       : m_busResult.summaryNote);
+        p.restore();
+        return;
+    }
+
+    double winEndMs = 0.0, winSpanMs = 0.0;
+    effectiveWindowBounds(winEndMs, winSpanMs, false);
+    if (winSpanMs <= 0.0) {
+        p.restore();
+        return;
+    }
+    const double winStartMs = winEndMs - winSpanMs;
+    auto timeToX = [&](double tMs) -> double {
+        return double(r.left()) + (tMs - winStartMs) / winSpanMs * double(qMax(1, r.width() - 1));
+    };
+
+    const int trackH = 22;
+    const int yTop = r.bottom() - 4 - trackH;
+    if (yTop < r.top()) {
+        p.restore();
+        return;
+    }
+
+    p.fillRect(QRect(r.left(), yTop, r.width(), trackH), QColor(0x0B, 0x11, 0x1A, 210));
+    p.setPen(QColor(0x22, 0x32, 0x46));
+    p.drawLine(r.left(), yTop, r.right(), yTop);
+    p.drawLine(r.left(), yTop + trackH, r.right(), yTop + trackH);
+
+    QFont f = p.font();
+    f.setPointSize(8);
+    p.setFont(f);
+    const QFontMetrics fm = p.fontMetrics();
+    const QString tag = BusProtocolDecoders::busDisplayName(m_activeDecodeBus);
+    const int tagW = fm.horizontalAdvance(tag) + 12;
+    const QRect tagRect(r.left() + 2, yTop + 2, tagW, trackH - 4);
+    p.setPen(QColor(0x39, 0xA5, 0xC8));
+    p.setBrush(QColor(0x12, 0x26, 0x36));
+    p.drawRoundedRect(tagRect, 2, 2);
+    p.setPen(QColor(0xE0, 0xF4, 0xFF));
+    p.drawText(tagRect, Qt::AlignCenter, tag);
+
+    const int contentLeft = tagRect.right() + 4;
+
+    auto roleColors = [](BusOverlayRole role, bool selected, bool frameErr,
+                         QColor &border, QColor &fill, QColor &txt) {
+        if (role == BusOverlayRole::Error || frameErr) {
+            border = QColor(0xE0, 0x56, 0x66);
+            fill   = QColor(0x47, 0x16, 0x1E, 235);
+            txt    = QColor(0xFF, 0xB8, 0xBF);
+        } else if (role == BusOverlayRole::Control) {
+            border = QColor(0xC9, 0x9B, 0x3B);
+            fill   = QColor(0x33, 0x28, 0x14, 235);
+            txt    = QColor(0xFF, 0xE2, 0x99);
+        } else if (role == BusOverlayRole::Address) {
+            border = QColor(0x39, 0xA5, 0xC8);
+            fill   = QColor(0x16, 0x35, 0x4A, 235);
+            txt    = QColor(0xEA, 0xF6, 0xFC);
+        } else if (role == BusOverlayRole::Meta) {
+            border = QColor(0x7B, 0x68, 0xCC);
+            fill   = QColor(0x26, 0x1E, 0x42, 235);
+            txt    = QColor(0xDF, 0xD6, 0xFF);
+        } else {
+            border = QColor(0x2D, 0xA8, 0x76);
+            fill   = QColor(0x14, 0x3A, 0x2E, 235);
+            txt    = QColor(0xE2, 0xFA, 0xEF);
+        }
+        if (selected) {
+            border = QColor(0x79, 0xDB, 0xFF);
+            fill = fill.lighter(135);
+        }
+    };
+
+    const auto &frames = m_busResult.frames;
+    auto it = std::lower_bound(frames.cbegin(), frames.cend(), winStartMs,
+                               [](const BusDecodedFrame &fr, double t) { return fr.endTimeMs < t; });
+    for (; it != frames.cend(); ++it) {
+        if (it->startTimeMs > winEndMs) break;
+        const int fIdx = int(it - frames.cbegin());
+        const bool selected = (fIdx == m_selectedBusFrame);
+        const double fx0 = qMax(double(contentLeft), timeToX(it->startTimeMs));
+        const double fx1 = qMin(double(r.right()), timeToX(it->endTimeMs));
+        const double fWidth = fx1 - fx0;
+        if (fWidth < 1.0) continue;
+
+        const QRect frameHit(int(std::floor(fx0)), yTop + 1, qMax(3, int(std::ceil(fWidth))), trackH - 2);
+        m_busHits.append({fIdx, frameHit});
+
+        // 足够宽时逐子域绘制（如 [S][0x50 W][A][A5][A][P]），缩小时合并绘制整帧摘要框
+        if (!it->spans.isEmpty() && fWidth >= double(it->spans.size()) * 22.0) {
+            for (const auto &sp : it->spans) {
+                const double sx0 = qMax(double(contentLeft), timeToX(sp.startTimeMs));
+                const double sx1 = qMin(double(r.right()), timeToX(sp.endTimeMs));
+                const int sw = qMax(2, int(std::ceil(sx1 - sx0)));
+                const QRect box(int(std::floor(sx0)), yTop + 2, sw, trackH - 4);
+                QColor border, fill, txt;
+                roleColors(sp.role, selected, false, border, fill, txt);
+                p.setPen(QPen(border, selected ? 1.5 : 1.0));
+                p.setBrush(fill);
+                p.drawRoundedRect(box, 2, 2);
+                if (sw >= 14) {
+                    p.setPen(txt);
+                    const QString elided = fm.elidedText(sp.text, Qt::ElideRight, sw - 4);
+                    p.drawText(box.adjusted(2, 0, -2, 0), Qt::AlignCenter, elided);
+                }
+            }
+        } else {
+            QColor border, fill, txt;
+            roleColors(it->hasError ? BusOverlayRole::Error : BusOverlayRole::Address,
+                       selected, it->hasError, border, fill, txt);
+            p.setPen(QPen(border, selected ? 1.5 : 1.0));
+            p.setBrush(fill);
+            p.drawRoundedRect(frameHit.adjusted(0, 1, 0, -1), 2, 2);
+            if (frameHit.width() >= 18) {
+                p.setPen(txt);
+                const QString elided = fm.elidedText(it->overlayShortText, Qt::ElideRight, frameHit.width() - 6);
+                p.drawText(frameHit.adjusted(3, 0, -3, 0), Qt::AlignCenter, elided);
+            }
+        }
+    }
+
+    p.restore();
 }
 
 QString WaveformWidget::serialTooltipText(int frameIndex) const

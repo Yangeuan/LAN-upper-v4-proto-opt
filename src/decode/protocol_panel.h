@@ -1,6 +1,7 @@
 #ifndef PROTOCOL_PANEL_H
 #define PROTOCOL_PANEL_H
 
+#include "bus_protocol_decoders.h"
 #include "serial_decoder.h"
 #include "spi_decoder.h"
 
@@ -35,6 +36,10 @@ public:
     void setSpiDataAndFilter(const SpiDecoderConfig &cfg,
                              const SpiDecodeResult &result,
                              bool packetView,
+                             bool errorsOnly,
+                             const QString &filterText);
+    void setBusDataAndFilter(ProtocolBusKind bus,
+                             const BusDecodeResult &result,
                              bool errorsOnly,
                              const QString &filterText);
 
@@ -72,17 +77,20 @@ public:
 
     int findRowForFrame(int frameIndex) const;
     int findRowForSpiWord(int wordIndex) const;
+    int findRowForBusFrame(int frameIndex) const;
     bool packetView() const { return m_packetView; }
     ProtocolBusKind busKind() const { return m_busKind; }
     const SerialDecodeResult &result() const { return m_result; }
     const SerialDecoderConfig &config() const { return m_cfg; }
     const SpiDecodeResult &spiResult() const { return m_spiResult; }
     const SpiDecoderConfig &spiConfig() const { return m_spiCfg; }
+    const BusDecodeResult &busResult() const { return m_busResult; }
     bool rowMatchesFilter(int row, const QString &needle) const;
 
 private:
     QString cellText(int row, int col) const;
     QString spiCellText(int row, int col) const;
+    QString busCellText(int row, int col) const;
     QString formatSpiTxDataAt(quint64 txIdx, bool isMosi) const;
     QString formatSpiTxAsciiAt(quint64 txIdx) const;
 
@@ -91,6 +99,7 @@ private:
     SerialDecodeResult m_result;
     SpiDecoderConfig m_spiCfg;
     SpiDecodeResult m_spiResult;
+    BusDecodeResult m_busResult;
     bool m_packetView = true;
     int m_busFilter = 0;
     bool m_errorsOnly = false;
@@ -120,6 +129,9 @@ public:
     void setSpiDecodeResult(const SpiDecoderConfig &cfg, const SpiDecodeResult &result);
     void selectSpiWord(int wordIndex);
     const SpiDecodeResult &spiResult() const { return m_model.spiResult(); }
+    void setBusDecodeResult(ProtocolBusKind bus, bool enabled, const BusDecodeResult &result);
+    void selectBusFrame(int frameIndex);
+    const BusDecodeResult &busResult() const { return m_model.busResult(); }
     ProtocolBusKind activeBus() const { return m_activeBus; }
     void setActiveBusMode(ProtocolBusKind bus);
     void setBaseEpochNs(qint64 epochNs = -1);
@@ -190,6 +202,7 @@ private:
     int m_busFilter = 0; // 0=全部, 1=TX(bus 0), 2=RX(bus 1)
     SerialDecoderConfig m_cfg;
     SpiDecoderConfig m_spiCfg;
+    bool m_busEnabled = false;
     qint64 m_baseEpochNs = -1;
     bool m_syncing = false;
     bool m_lastSizedPacketView = true;

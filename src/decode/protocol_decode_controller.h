@@ -1,6 +1,7 @@
 #ifndef PROTOCOL_DECODE_CONTROLLER_H
 #define PROTOCOL_DECODE_CONTROLLER_H
 
+#include "bus_protocol_decoders.h"
 #include "serial_decoder.h"
 #include "spi_decoder.h"
 
@@ -50,6 +51,15 @@ public:
 
     const SpiDecoderConfig &spiConfig() const { return m_spiConfig; }
     void setSpiConfig(const SpiDecoderConfig &cfg, bool syncPanels = true);
+
+    const I2cDecoderConfig &i2cConfig() const { return m_i2cConfig; }
+    void setI2cConfig(const I2cDecoderConfig &cfg, bool syncPanels = true);
+    const CanDecoderConfig &canConfig() const { return m_canConfig; }
+    void setCanConfig(const CanDecoderConfig &cfg, bool syncPanels = true);
+    const Arinc429DecoderConfig &arinc429Config() const { return m_arinc429Config; }
+    void setArinc429Config(const Arinc429DecoderConfig &cfg, bool syncPanels = true);
+    const Mil1553DecoderConfig &mil1553Config() const { return m_mil1553Config; }
+    void setMil1553Config(const Mil1553DecoderConfig &cfg, bool syncPanels = true);
 
     bool isActiveBusEnabled() const;
     void setActiveBusEnabled(bool enabled, bool syncPanels = true);
@@ -256,12 +266,15 @@ private:
 
     void runSerialWindowDecode();
     void runSpiWindowDecode();
+    void runGenericBusWindowDecode();
     void pushResultToSide(int sideIdx, const SerialDecoderConfig &cfg,
                           const SerialDecodeResult &res, quint64 genId,
                           bool forcePush = false);
     void pushSpiResultToSide(int sideIdx, const SpiDecoderConfig &cfg,
                              const SpiDecodeResult &res, quint64 genId,
                              bool forcePush = false);
+    void pushGenericBusResultToSide(int sideIdx, ProtocolBusKind bus, bool enabled,
+                                    const BusDecodeResult &res);
     QList<int> requiredChannels(const SerialDecoderConfig &cfg) const;
     QList<int> requiredSpiChannels(const SpiDecoderConfig &cfg) const;
 
@@ -269,9 +282,14 @@ private:
     ProtocolBusKind m_activeBus = ProtocolBusKind::Serial;
     SerialDecoderConfig m_config;
     SpiDecoderConfig m_spiConfig;
+    I2cDecoderConfig m_i2cConfig;
+    CanDecoderConfig m_canConfig;
+    Arinc429DecoderConfig m_arinc429Config;
+    Mil1553DecoderConfig m_mil1553Config;
     QTimer m_debounceTimer;
     QFutureWatcher<SerialDecodeResult> m_windowWatcher;
     QFutureWatcher<SpiDecodeResult> m_spiWindowWatcher;
+    QFutureWatcher<BusDecodeResult> m_busWindowWatcher;
     ActiveFullJob m_activeFullJob;
     quint64 m_fullJobId = 0;
     quint64 m_windowRev = 0;
@@ -279,6 +297,8 @@ private:
     bool m_windowPending = false;
     bool m_spiWindowInFlight = false;
     bool m_spiWindowPending = false;
+    bool m_busWindowInFlight = false;
+    bool m_busWindowPending = false;
     quint64 m_nextResultGenId = 1;
 
     WindowCacheEntry m_windowCache[2]; // 0 = live, 1 = replay

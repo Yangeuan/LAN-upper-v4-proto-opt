@@ -106,6 +106,8 @@ set(SCOPE_CORE_SOURCES
     src/decode/serial_decoder.cpp
     src/decode/spi_decoder.h
     src/decode/spi_decoder.cpp
+    src/decode/bus_protocol_decoders.h
+    src/decode/bus_protocol_decoders.cpp
     src/decode/protocol_decode_controller.h
     src/decode/protocol_decode_controller.cpp
     src/decode/protocol_dock_widget.h
@@ -243,4 +245,8 @@ if(SCOPE_BUILD_TESTS)
         target_link_libraries(protocol_engine_test PRIVATE psapi)
     endif()
     add_test(NAME protocol_engine_test COMMAND protocol_engine_test)
+
+    add_executable(bus_decoders_test tests/bus_decoders_test.cpp)
+    target_link_libraries(bus_decoders_test PRIVATE scope_core)
+    add_test(NAME bus_decoders_test COMMAND bus_decoders_test)
 endif()

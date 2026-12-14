@@ -124,6 +124,7 @@ HEADERS += \
     src/decode/smb_protocol_engine.h \
     src/decode/serial_decoder.h \
     src/decode/spi_decoder.h \
+    src/decode/bus_protocol_decoders.h \
     src/decode/protocol_decode_controller.h \
     src/decode/protocol_dock_widget.h \
     src/decode/protocol_panel.h \
@@ -134,6 +135,7 @@ SOURCES += \
     src/decode/smb_protocol_engine.cpp \
     src/decode/serial_decoder.cpp \
     src/decode/spi_decoder.cpp \
+    src/decode/bus_protocol_decoders.cpp \
     src/decode/protocol_decode_controller.cpp \
     src/decode/protocol_dock_widget.cpp \
     src/decode/protocol_panel.cpp \

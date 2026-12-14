@@ -395,6 +395,11 @@ ProtocolDecodeController::ProtocolDecodeController(QObject *parent)
     qRegisterMetaType<ProtocolBusKind>("ProtocolBusKind");
     qRegisterMetaType<SpiDecoderConfig>("SpiDecoderConfig");
     qRegisterMetaType<SpiDecodeResult>("SpiDecodeResult");
+    qRegisterMetaType<I2cDecoderConfig>("I2cDecoderConfig");
+    qRegisterMetaType<CanDecoderConfig>("CanDecoderConfig");
+    qRegisterMetaType<Arinc429DecoderConfig>("Arinc429DecoderConfig");
+    qRegisterMetaType<Mil1553DecoderConfig>("Mil1553DecoderConfig");
+    qRegisterMetaType<BusDecodeResult>("BusDecodeResult");
 
     m_debounceTimer.setSingleShot(true);
     m_debounceTimer.setInterval(40);
@@ -512,6 +517,24 @@ ProtocolDecodeController::ProtocolDecodeController(QObject *parent)
                 runWindowDecode();
         }
     });
+
+    connect(&m_busWindowWatcher, &QFutureWatcher<BusDecodeResult>::finished, this, [this]() {
+        m_busWindowInFlight = false;
+        const quint64 rev = m_busWindowWatcher.property("rev").toULongLong();
+        const bool forLive = m_busWindowWatcher.property("live").toBool();
+        const ProtocolBusKind bus = static_cast<ProtocolBusKind>(m_busWindowWatcher.property("bus").toInt());
+        const BusDecodeResult res = m_busWindowWatcher.result();
+        const int side = forLive ? 0 : 1;
+        const bool stillLive = m_host.isLivePage ? m_host.isLivePage() : forLive;
+        if (rev == m_windowRev && m_activeBus == bus && forLive == stillLive && isActiveBusEnabled()) {
+            pushGenericBusResultToSide(side, bus, true, res);
+        }
+        if (m_busWindowPending) {
+            m_busWindowPending = false;
+            if (isGenericBusKind(m_activeBus))
+                runWindowDecode();
+        }
+    });
 }
 
 ProtocolDecodeController::~ProtocolDecodeController()
@@ -529,6 +552,7 @@ void ProtocolDecodeController::shutdown()
     m_debounceTimer.stop();
     m_windowPending = false;
     m_spiWindowPending = false;
+    m_busWindowPending = false;
     ++m_fullJobId;
     if (m_activeFullJob.cancel)
         m_activeFullJob.cancel->store(true, std::memory_order_relaxed);
@@ -536,6 +560,7 @@ void ProtocolDecodeController::shutdown()
     m_activeFullJob.record.reset();
     if (m_windowWatcher.isRunning()) m_windowWatcher.waitForFinished();
     if (m_spiWindowWatcher.isRunning()) m_spiWindowWatcher.waitForFinished();
+    if (m_busWindowWatcher.isRunning()) m_busWindowWatcher.waitForFinished();
     if (auto *pool = ScopeThreadPools::protocolDecodePool())
         pool->waitForDone();
 }
@@ -640,7 +665,37 @@ void ProtocolDecodeController::applyCurrentOverlayToWidget(WaveformWidget *w, bo
         ? (m_host.liveProtocolPanel ? m_host.liveProtocolPanel() : nullptr)
         : (m_host.replayProtocolPanel ? m_host.replayProtocolPanel() : nullptr);
     if (!pp) return;
-    if (m_activeBus == ProtocolBusKind::Spi) {
+    if (isGenericBusKind(m_activeBus)) {
+        if (isActiveBusEnabled()) {
+            int chA = 0, chB = -1;
+            double tHi = 1.65, tLo = 1.65;
+            bool showRib = true, showThr = false;
+            switch (m_activeBus) {
+            case ProtocolBusKind::I2c:
+                chA = m_i2cConfig.sclCh; chB = m_i2cConfig.sdaCh;
+                tHi = m_i2cConfig.sclThreshV; tLo = m_i2cConfig.sdaThreshV;
+                showRib = m_i2cConfig.showBusOverlay; showThr = m_i2cConfig.showThresholdLine;
+                break;
+            case ProtocolBusKind::Can:
+                chA = m_canConfig.chA; chB = m_canConfig.differential ? m_canConfig.chB : -1;
+                tHi = m_canConfig.thresholdV; tLo = m_canConfig.thresholdV;
+                showRib = m_canConfig.showBusOverlay; showThr = m_canConfig.showThresholdLine;
+                break;
+            case ProtocolBusKind::Arinc429:
+                chA = m_arinc429Config.chA; chB = m_arinc429Config.differential ? m_arinc429Config.chB : -1;
+                tHi = m_arinc429Config.highThreshV; tLo = m_arinc429Config.lowThreshV;
+                showRib = m_arinc429Config.showBusOverlay; showThr = m_arinc429Config.showThresholdLine;
+                break;
+            case ProtocolBusKind::Mil1553:
+                chA = m_mil1553Config.chA; chB = m_mil1553Config.differential ? m_mil1553Config.chB : -1;
+                tHi = m_mil1553Config.highThreshV; tLo = m_mil1553Config.lowThreshV;
+                showRib = m_mil1553Config.showBusOverlay; showThr = m_mil1553Config.showThresholdLine;
+                break;
+            default: break;
+            }
+            w->setBusDecodeOverlay(m_activeBus, true, showRib, showThr, chA, chB, tHi, tLo, pp->busResult());
+        }
+    } else if (m_activeBus == ProtocolBusKind::Spi) {
         if (m_spiConfig.enabled)
             w->setSpiDecodeOverlay(m_spiConfig, pp->spiResult());
     } else {
@@ -693,6 +748,14 @@ void ProtocolDecodeController::setActiveBus(ProtocolBusKind bus, bool syncPanels
         dock->setActiveBus(bus);
         if (bus == ProtocolBusKind::Spi)
             dock->syncSpiUi(m_spiConfig);
+        else if (bus == ProtocolBusKind::I2c)
+            dock->syncI2cUi(m_i2cConfig);
+        else if (bus == ProtocolBusKind::Can)
+            dock->syncCanUi(m_canConfig);
+        else if (bus == ProtocolBusKind::Arinc429)
+            dock->syncArinc429Ui(m_arinc429Config);
+        else if (bus == ProtocolBusKind::Mil1553)
+            dock->syncMil1553Ui(m_mil1553Config);
         else
             dock->syncSerialUi(m_config);
     }
@@ -703,6 +766,11 @@ void ProtocolDecodeController::setActiveBus(ProtocolBusKind bus, bool syncPanels
 
     if (isActiveBusEnabled()) {
         scheduleDecode();
+    } else if (isGenericBusKind(bus)) {
+        BusDecodeResult empty;
+        empty.bus = bus;
+        pushGenericBusResultToSide(0, bus, false, empty);
+        pushGenericBusResultToSide(1, bus, false, empty);
     } else if (bus == ProtocolBusKind::Spi) {
         SpiDecodeResult empty;
         const quint64 emptyGen = ++m_nextResultGenId;
@@ -741,21 +809,131 @@ void ProtocolDecodeController::setSpiConfig(const SpiDecoderConfig &cfg, bool sy
     }
 }
 
+void ProtocolDecodeController::setI2cConfig(const I2cDecoderConfig &cfg, bool syncPanels)
+{
+    ++m_windowRev;
+    m_i2cConfig = cfg;
+    if (syncPanels) {
+        if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr)
+            dock->syncI2cUi(cfg);
+    }
+    if (m_activeBus != ProtocolBusKind::I2c) return;
+    if (cfg.enabled) {
+        scheduleDecode();
+    } else {
+        BusDecodeResult empty; empty.bus = ProtocolBusKind::I2c;
+        pushGenericBusResultToSide(0, ProtocolBusKind::I2c, false, empty);
+        pushGenericBusResultToSide(1, ProtocolBusKind::I2c, false, empty);
+    }
+}
+
+void ProtocolDecodeController::setCanConfig(const CanDecoderConfig &cfg, bool syncPanels)
+{
+    ++m_windowRev;
+    m_canConfig = cfg;
+    if (syncPanels) {
+        if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr)
+            dock->syncCanUi(cfg);
+    }
+    if (m_activeBus != ProtocolBusKind::Can) return;
+    if (cfg.enabled) {
+        scheduleDecode();
+    } else {
+        BusDecodeResult empty; empty.bus = ProtocolBusKind::Can;
+        pushGenericBusResultToSide(0, ProtocolBusKind::Can, false, empty);
+        pushGenericBusResultToSide(1, ProtocolBusKind::Can, false, empty);
+    }
+}
+
+void ProtocolDecodeController::setArinc429Config(const Arinc429DecoderConfig &cfg, bool syncPanels)
+{
+    ++m_windowRev;
+    m_arinc429Config = cfg;
+    if (syncPanels) {
+        if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr)
+            dock->syncArinc429Ui(cfg);
+    }
+    if (m_activeBus != ProtocolBusKind::Arinc429) return;
+    if (cfg.enabled) {
+        scheduleDecode();
+    } else {
+        BusDecodeResult empty; empty.bus = ProtocolBusKind::Arinc429;
+        pushGenericBusResultToSide(0, ProtocolBusKind::Arinc429, false, empty);
+        pushGenericBusResultToSide(1, ProtocolBusKind::Arinc429, false, empty);
+    }
+}
+
+void ProtocolDecodeController::setMil1553Config(const Mil1553DecoderConfig &cfg, bool syncPanels)
+{
+    ++m_windowRev;
+    m_mil1553Config = cfg;
+    if (syncPanels) {
+        if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr)
+            dock->syncMil1553Ui(cfg);
+    }
+    if (m_activeBus != ProtocolBusKind::Mil1553) return;
+    if (cfg.enabled) {
+        scheduleDecode();
+    } else {
+        BusDecodeResult empty; empty.bus = ProtocolBusKind::Mil1553;
+        pushGenericBusResultToSide(0, ProtocolBusKind::Mil1553, false, empty);
+        pushGenericBusResultToSide(1, ProtocolBusKind::Mil1553, false, empty);
+    }
+}
+
 bool ProtocolDecodeController::isActiveBusEnabled() const
 {
-    return (m_activeBus == ProtocolBusKind::Spi) ? m_spiConfig.enabled : m_config.enabled;
+    switch (m_activeBus) {
+    case ProtocolBusKind::Spi:      return m_spiConfig.enabled;
+    case ProtocolBusKind::I2c:      return m_i2cConfig.enabled;
+    case ProtocolBusKind::Can:      return m_canConfig.enabled;
+    case ProtocolBusKind::Arinc429: return m_arinc429Config.enabled;
+    case ProtocolBusKind::Mil1553:  return m_mil1553Config.enabled;
+    case ProtocolBusKind::Serial:
+    default:                        return m_config.enabled;
+    }
 }
 
 void ProtocolDecodeController::setActiveBusEnabled(bool enabled, bool syncPanels)
 {
-    if (m_activeBus == ProtocolBusKind::Spi) {
+    switch (m_activeBus) {
+    case ProtocolBusKind::Spi: {
         SpiDecoderConfig cfg = m_spiConfig;
         cfg.enabled = enabled;
         setSpiConfig(cfg, syncPanels);
-    } else {
+        break;
+    }
+    case ProtocolBusKind::I2c: {
+        I2cDecoderConfig cfg = m_i2cConfig;
+        cfg.enabled = enabled;
+        setI2cConfig(cfg, syncPanels);
+        break;
+    }
+    case ProtocolBusKind::Can: {
+        CanDecoderConfig cfg = m_canConfig;
+        cfg.enabled = enabled;
+        setCanConfig(cfg, syncPanels);
+        break;
+    }
+    case ProtocolBusKind::Arinc429: {
+        Arinc429DecoderConfig cfg = m_arinc429Config;
+        cfg.enabled = enabled;
+        setArinc429Config(cfg, syncPanels);
+        break;
+    }
+    case ProtocolBusKind::Mil1553: {
+        Mil1553DecoderConfig cfg = m_mil1553Config;
+        cfg.enabled = enabled;
+        setMil1553Config(cfg, syncPanels);
+        break;
+    }
+    case ProtocolBusKind::Serial:
+    default: {
         SerialDecoderConfig cfg = m_config;
         cfg.enabled = enabled;
         setConfig(cfg, syncPanels);
+        break;
+    }
     }
 }
 
@@ -768,10 +946,156 @@ void ProtocolDecodeController::scheduleDecode()
 
 void ProtocolDecodeController::runWindowDecode()
 {
-    if (m_activeBus == ProtocolBusKind::Spi)
+    if (isGenericBusKind(m_activeBus))
+        runGenericBusWindowDecode();
+    else if (m_activeBus == ProtocolBusKind::Spi)
         runSpiWindowDecode();
     else
         runSerialWindowDecode();
+}
+
+void ProtocolDecodeController::pushGenericBusResultToSide(int sideIdx, ProtocolBusKind bus, bool enabled,
+                                                          const BusDecodeResult &res)
+{
+    ProtocolPanel *pp = (sideIdx == 0)
+        ? (m_host.liveProtocolPanel ? m_host.liveProtocolPanel() : nullptr)
+        : (m_host.replayProtocolPanel ? m_host.replayProtocolPanel() : nullptr);
+    PlotArea *area = (sideIdx == 0)
+        ? (m_host.livePlotArea ? m_host.livePlotArea() : nullptr)
+        : (m_host.replayPlotArea ? m_host.replayPlotArea() : nullptr);
+
+    if (pp) pp->setBusDecodeResult(bus, enabled, res);
+    if (!area) return;
+
+    int chA = 0, chB = -1;
+    double tHi = 1.65, tLo = 1.65;
+    bool showRib = true, showThr = false;
+    switch (bus) {
+    case ProtocolBusKind::I2c:
+        chA = m_i2cConfig.sclCh; chB = m_i2cConfig.sdaCh;
+        tHi = m_i2cConfig.sclThreshV; tLo = m_i2cConfig.sdaThreshV;
+        showRib = m_i2cConfig.showBusOverlay; showThr = m_i2cConfig.showThresholdLine;
+        break;
+    case ProtocolBusKind::Can:
+        chA = m_canConfig.chA; chB = m_canConfig.differential ? m_canConfig.chB : -1;
+        tHi = m_canConfig.thresholdV; tLo = m_canConfig.thresholdV;
+        showRib = m_canConfig.showBusOverlay; showThr = m_canConfig.showThresholdLine;
+        break;
+    case ProtocolBusKind::Arinc429:
+        chA = m_arinc429Config.chA; chB = m_arinc429Config.differential ? m_arinc429Config.chB : -1;
+        tHi = m_arinc429Config.highThreshV; tLo = m_arinc429Config.lowThreshV;
+        showRib = m_arinc429Config.showBusOverlay; showThr = m_arinc429Config.showThresholdLine;
+        break;
+    case ProtocolBusKind::Mil1553:
+        chA = m_mil1553Config.chA; chB = m_mil1553Config.differential ? m_mil1553Config.chB : -1;
+        tHi = m_mil1553Config.highThreshV; tLo = m_mil1553Config.lowThreshV;
+        showRib = m_mil1553Config.showBusOverlay; showThr = m_mil1553Config.showThresholdLine;
+        break;
+    default: break;
+    }
+    for (WaveformWidget *w : area->widgets()) {
+        if (w) w->setBusDecodeOverlay(bus, enabled, showRib, showThr, chA, chB, tHi, tLo, res);
+    }
+}
+
+void ProtocolDecodeController::runGenericBusWindowDecode()
+{
+    if (!isActiveBusEnabled()) return;
+    if (m_busWindowInFlight) {
+        m_busWindowPending = true;
+        return;
+    }
+    WaveformModel *model = m_host.currentModel ? m_host.currentModel() : nullptr;
+    PlotArea *area = m_host.currentPlotArea ? m_host.currentPlotArea() : nullptr;
+    WaveformWidget *plot = area ? area->activeWidget() : nullptr;
+    if (!model || !plot) return;
+
+    const ProtocolBusKind bus = m_activeBus;
+    const bool isLive = m_host.isLivePage ? m_host.isLivePage() : true;
+    const int side = isLive ? 0 : 1;
+
+    QList<int> reqChs;
+    bool validCfg = false;
+    switch (bus) {
+    case ProtocolBusKind::I2c:
+        validCfg = m_i2cConfig.isValid(32);
+        reqChs = {m_i2cConfig.sclCh, m_i2cConfig.sdaCh};
+        break;
+    case ProtocolBusKind::Can:
+        validCfg = m_canConfig.isValid(32);
+        reqChs = {m_canConfig.chA};
+        if (m_canConfig.differential) reqChs.append(m_canConfig.chB);
+        break;
+    case ProtocolBusKind::Arinc429:
+        validCfg = m_arinc429Config.isValid(32);
+        reqChs = {m_arinc429Config.chA};
+        if (m_arinc429Config.differential) reqChs.append(m_arinc429Config.chB);
+        break;
+    case ProtocolBusKind::Mil1553:
+        validCfg = m_mil1553Config.isValid(32);
+        reqChs = {m_mil1553Config.chA};
+        if (m_mil1553Config.differential) reqChs.append(m_mil1553Config.chB);
+        break;
+    default: break;
+    }
+    if (!validCfg) {
+        BusDecodeResult empty;
+        empty.bus = bus;
+        empty.summaryNote = QStringLiteral("通道或参数配置冲突，请检查通道选择");
+        pushGenericBusResultToSide(side, bus, true, empty);
+        return;
+    }
+
+    const WaveDataView::ChannelWindow ext =
+        WaveDataView::extractChannels(model, plot, reqChs, 16, 1000000, true);
+    if (!ext.ok) {
+        BusDecodeResult empty;
+        empty.bus = bus;
+        empty.overviewTooCoarse = ext.overviewTooCoarse;
+        empty.summaryNote = ext.overviewTooCoarse
+            ? QStringLiteral("概览降采样区间不解码，请放大至 1:1 采样窗口")
+            : QStringLiteral("当前窗口无足够采样数据");
+        pushGenericBusResultToSide(side, bus, true, empty);
+        return;
+    }
+
+    const quint64 rev = m_windowRev;
+    const double rate = ext.sampleRate;
+    const double baseMs = ext.baseTimeMs;
+    const I2cDecoderConfig i2cCfg = m_i2cConfig;
+    const CanDecoderConfig canCfg = m_canConfig;
+    const Arinc429DecoderConfig a429Cfg = m_arinc429Config;
+    const Mil1553DecoderConfig m1553Cfg = m_mil1553Config;
+
+    m_busWindowInFlight = true;
+    m_busWindowWatcher.setProperty("rev", rev);
+    m_busWindowWatcher.setProperty("live", isLive);
+    m_busWindowWatcher.setProperty("bus", int(bus));
+
+    auto *pool = ScopeThreadPools::protocolDecodePool();
+    QFuture<BusDecodeResult> fut = QtConcurrent::run(
+        pool, [bus, ext, rate, baseMs, i2cCfg, canCfg, a429Cfg, m1553Cfg]() -> BusDecodeResult {
+            switch (bus) {
+            case ProtocolBusKind::I2c:
+                return BusProtocolDecoders::decodeI2c(
+                    i2cCfg, rate, baseMs, ext.channels.value(i2cCfg.sclCh), ext.channels.value(i2cCfg.sdaCh));
+            case ProtocolBusKind::Can:
+                return BusProtocolDecoders::decodeCan(
+                    canCfg, rate, baseMs, ext.channels.value(canCfg.chA),
+                    canCfg.differential ? ext.channels.value(canCfg.chB) : QVector<double>());
+            case ProtocolBusKind::Arinc429:
+                return BusProtocolDecoders::decodeArinc429(
+                    a429Cfg, rate, baseMs, ext.channels.value(a429Cfg.chA),
+                    a429Cfg.differential ? ext.channels.value(a429Cfg.chB) : QVector<double>());
+            case ProtocolBusKind::Mil1553:
+                return BusProtocolDecoders::decodeMil1553(
+                    m1553Cfg, rate, baseMs, ext.channels.value(m1553Cfg.chA),
+                    m1553Cfg.differential ? ext.channels.value(m1553Cfg.chB) : QVector<double>());
+            default:
+                return BusDecodeResult{};
+            }
+        });
+    m_busWindowWatcher.setFuture(fut);
 }
 
 void ProtocolDecodeController::runSerialWindowDecode()
@@ -1462,6 +1786,86 @@ void ProtocolDecodeController::handleAutoThreshold()
     PlotArea *area = m_host.currentPlotArea ? m_host.currentPlotArea() : nullptr;
     WaveformWidget *plot = area ? area->activeWidget() : nullptr;
     if (!model || !plot) return;
+
+    if (isGenericBusKind(m_activeBus)) {
+        auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr;
+        if (m_activeBus == ProtocolBusKind::I2c) {
+            const WaveDataView::ChannelWindow ext =
+                WaveDataView::extractChannels(model, plot, {m_i2cConfig.sclCh, m_i2cConfig.sdaCh}, 64, 262144, true);
+            if (!ext.ok) {
+                emit statusMessage(QStringLiteral("当前窗口无足够 I²C 波形用于自动计算阈值"), 3000);
+                return;
+            }
+            double h1 = m_i2cConfig.hysteresisV, h2 = m_i2cConfig.hysteresisV;
+            m_i2cConfig.sclThreshV = SerialDecoder::estimateThreshold(ext.channels.value(m_i2cConfig.sclCh), &h1);
+            m_i2cConfig.sdaThreshV = SerialDecoder::estimateThreshold(ext.channels.value(m_i2cConfig.sdaCh), &h2);
+            m_i2cConfig.hysteresisV = qMin(h1, h2);
+            if (dock) dock->syncI2cUi(m_i2cConfig);
+            emit statusMessage(QStringLiteral("已自动设置 I²C 阈值：SCL=%1V, SDA=%2V")
+                .arg(m_i2cConfig.sclThreshV, 0, 'f', 2).arg(m_i2cConfig.sdaThreshV, 0, 'f', 2), 3500);
+            if (m_i2cConfig.enabled) scheduleDecode();
+            return;
+        }
+        if (m_activeBus == ProtocolBusKind::Can) {
+            QList<int> chs{m_canConfig.chA};
+            if (m_canConfig.differential) chs.append(m_canConfig.chB);
+            const WaveDataView::ChannelWindow ext =
+                WaveDataView::extractChannels(model, plot, chs, 64, 262144, true);
+            QVector<double> sig = ext.channels.value(m_canConfig.chA);
+            if (ext.ok && m_canConfig.differential) {
+                const auto sb = ext.channels.value(m_canConfig.chB);
+                for (int i = 0; i < qMin(sig.size(), sb.size()); ++i) sig[i] -= sb.at(i);
+            }
+            if (!ext.ok || sig.size() < 64) {
+                emit statusMessage(QStringLiteral("当前窗口无足够 CAN 波形用于自动计算阈值"), 3000);
+                return;
+            }
+            double h = m_canConfig.hysteresisV;
+            m_canConfig.thresholdV = SerialDecoder::estimateThreshold(sig, &h);
+            m_canConfig.hysteresisV = h;
+            if (dock) dock->syncCanUi(m_canConfig);
+            emit statusMessage(QStringLiteral("已自动设置 CAN 阈值：%1 V").arg(m_canConfig.thresholdV, 0, 'f', 3), 3500);
+            if (m_canConfig.enabled) scheduleDecode();
+            return;
+        }
+        const bool is429 = (m_activeBus == ProtocolBusKind::Arinc429);
+        const bool diff = is429 ? m_arinc429Config.differential : m_mil1553Config.differential;
+        const int cA = is429 ? m_arinc429Config.chA : m_mil1553Config.chA;
+        const int cB = is429 ? m_arinc429Config.chB : m_mil1553Config.chB;
+        QList<int> chs{cA};
+        if (diff) chs.append(cB);
+        const WaveDataView::ChannelWindow ext =
+            WaveDataView::extractChannels(model, plot, chs, 64, 262144, true);
+        QVector<double> sig = ext.channels.value(cA);
+        if (ext.ok && diff) {
+            const auto sb = ext.channels.value(cB);
+            for (int i = 0; i < qMin(sig.size(), sb.size()); ++i) sig[i] -= sb.at(i);
+        }
+        if (!ext.ok || sig.size() < 64) {
+            emit statusMessage(QStringLiteral("当前窗口无足够双极性波形用于自动计算阈值"), 3000);
+            return;
+        }
+        double vmin = sig.first(), vmax = sig.first();
+        for (double v : sig) { vmin = qMin(vmin, v); vmax = qMax(vmax, v); }
+        const double hi = qMax(0.2, vmax * 0.40);
+        const double lo = qMin(-0.2, vmin * 0.40);
+        const double h = qBound(0.05, (hi - lo) * 0.08, 1.0);
+        if (is429) {
+            m_arinc429Config.highThreshV = hi;
+            m_arinc429Config.lowThreshV = lo;
+            m_arinc429Config.hysteresisV = h;
+            if (dock) dock->syncArinc429Ui(m_arinc429Config);
+            if (m_arinc429Config.enabled) scheduleDecode();
+        } else {
+            m_mil1553Config.highThreshV = hi;
+            m_mil1553Config.lowThreshV = lo;
+            m_mil1553Config.hysteresisV = h;
+            if (dock) dock->syncMil1553Ui(m_mil1553Config);
+            if (m_mil1553Config.enabled) scheduleDecode();
+        }
+        emit statusMessage(QStringLiteral("已自动设置双极性阈值：+%1V / %2V").arg(hi, 0, 'f', 2).arg(lo, 0, 'f', 2), 3500);
+        return;
+    }
 
     if (m_activeBus == ProtocolBusKind::Spi) {
         if (!m_spiConfig.perChannelThreshold) {

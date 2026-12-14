@@ -801,6 +801,294 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
 
     m_cfgStack->addWidget(m_spiConfigBody); // index 1: SPI
 
+    auto makeRadixCombo = [](QWidget *parent) -> QComboBox * {
+        auto *cb = new QComboBox(parent);
+        cb->addItem(QStringLiteral("Hex"), int(SerialDisplayRadix::Hex));
+        cb->addItem(QStringLiteral("ASCII"), int(SerialDisplayRadix::Ascii));
+        cb->addItem(QStringLiteral("Dec"), int(SerialDisplayRadix::Dec));
+        cb->addItem(QStringLiteral("Bin"), int(SerialDisplayRadix::Bin));
+        return cb;
+    };
+
+    // ---- I²C 配置页 (m_cfgStack index 2) ----
+    m_i2cConfigBody = new QWidget(m_cfgStack);
+    {
+        auto *lay = new QVBoxLayout(m_i2cConfigBody);
+        lay->setContentsMargins(0, 0, 0, 0);
+        lay->setSpacing(6);
+        auto *box = new QGroupBox(QStringLiteral("I²C 总线参数"), m_i2cConfigBody);
+        auto *form = new QFormLayout(box);
+        form->setContentsMargins(8, 12, 8, 8);
+        form->setSpacing(5);
+
+        m_i2cSclCombo = new QComboBox(box);
+        populateSerial32Channels(m_i2cSclCombo);
+        m_i2cSclCombo->setCurrentIndex(0);
+        m_i2cSdaCombo = new QComboBox(box);
+        populateSerial32Channels(m_i2cSdaCombo);
+        m_i2cSdaCombo->setCurrentIndex(1);
+        m_i2cSclThreshSpin = createThresholdSpin(box, 1.65);
+        m_i2cSdaThreshSpin = createThresholdSpin(box, 1.65);
+        m_i2cHystSpin = new QDoubleSpinBox(box);
+        m_i2cHystSpin->setRange(0.0, 5.0);
+        m_i2cHystSpin->setDecimals(3);
+        m_i2cHystSpin->setSingleStep(0.05);
+        m_i2cHystSpin->setSuffix(QStringLiteral(" V"));
+        m_i2cHystSpin->setValue(0.20);
+        auto *autoBtn = new QPushButton(QStringLiteral("自动阈值"), box);
+        connect(autoBtn, &QPushButton::clicked, this, &ProtocolDockWidget::busAutoThresholdRequested);
+        m_i2cIncludeRwCheck = new QCheckBox(QStringLiteral("地址含 R/W 位（8-bit 显示）"), box);
+        m_i2cRadixCombo = makeRadixCombo(box);
+        m_i2cShowBusCheck = new QCheckBox(QStringLiteral("叠加 I²C 总线条带"), box);
+        m_i2cShowBusCheck->setChecked(true);
+        m_i2cShowThreshCheck = new QCheckBox(QStringLiteral("显示判决阈值线"), box);
+
+        form->addRow(QStringLiteral("SCL 时钟"), m_i2cSclCombo);
+        form->addRow(QStringLiteral("SDA 数据"), m_i2cSdaCombo);
+        form->addRow(QStringLiteral("SCL 阈值"), m_i2cSclThreshSpin);
+        form->addRow(QStringLiteral("SDA 阈值"), m_i2cSdaThreshSpin);
+        form->addRow(QStringLiteral("迟滞宽度"), m_i2cHystSpin);
+        form->addRow(QStringLiteral("快速校准"), autoBtn);
+        form->addRow(QStringLiteral("地址格式"), m_i2cIncludeRwCheck);
+        form->addRow(QStringLiteral("显示进制"), m_i2cRadixCombo);
+        form->addRow(QStringLiteral("波形叠加"), m_i2cShowBusCheck);
+        form->addRow(QStringLiteral("阈值参考"), m_i2cShowThreshCheck);
+        lay->addWidget(box);
+
+        for (auto *cb : {m_i2cSclCombo, m_i2cSdaCombo, m_i2cRadixCombo})
+            connect(cb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { emitI2cConfig(); });
+        for (auto *sp : {m_i2cSclThreshSpin, m_i2cSdaThreshSpin, m_i2cHystSpin})
+            connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this]() { emitI2cConfig(); });
+        for (auto *ck : {m_i2cIncludeRwCheck, m_i2cShowBusCheck, m_i2cShowThreshCheck})
+            connect(ck, &QCheckBox::toggled, this, [this]() { emitI2cConfig(); });
+    }
+    m_cfgStack->addWidget(m_i2cConfigBody); // index 2: I2C
+
+    // ---- CAN 2.0A/2.0B 配置页 (m_cfgStack index 3) ----
+    m_canConfigBody = new QWidget(m_cfgStack);
+    {
+        auto *lay = new QVBoxLayout(m_canConfigBody);
+        lay->setContentsMargins(0, 0, 0, 0);
+        lay->setSpacing(6);
+        auto *box = new QGroupBox(QStringLiteral("CAN 2.0A / 2.0B 参数"), m_canConfigBody);
+        auto *form = new QFormLayout(box);
+        form->setContentsMargins(8, 12, 8, 8);
+        form->setSpacing(5);
+
+        m_canDiffCheck = new QCheckBox(QStringLiteral("差分模式 (CAN_H − CAN_L)"), box);
+        m_canChACombo = new QComboBox(box);
+        populateSerial32Channels(m_canChACombo);
+        m_canChACombo->setCurrentIndex(0);
+        m_canChBCombo = new QComboBox(box);
+        populateSerial32Channels(m_canChBCombo);
+        m_canChBCombo->setCurrentIndex(1);
+        m_canChBCombo->setEnabled(false);
+
+        m_canBitrateCombo = new QComboBox(box);
+        m_canBitrateCombo->setEditable(true);
+        m_canBitrateCombo->setValidator(new QIntValidator(5000, 5000000, m_canBitrateCombo));
+        for (int br : {50000, 100000, 125000, 250000, 500000, 1000000})
+            m_canBitrateCombo->addItem(QString::number(br), br);
+        m_canBitrateCombo->setCurrentText(QStringLiteral("500000"));
+
+        m_canSamplePtSpin = new QDoubleSpinBox(box);
+        m_canSamplePtSpin->setRange(50.0, 90.0);
+        m_canSamplePtSpin->setDecimals(1);
+        m_canSamplePtSpin->setSuffix(QStringLiteral(" %"));
+        m_canSamplePtSpin->setValue(75.0);
+
+        m_canThreshSpin = createThresholdSpin(box, 1.50);
+        m_canHystSpin = new QDoubleSpinBox(box);
+        m_canHystSpin->setRange(0.0, 5.0);
+        m_canHystSpin->setDecimals(3);
+        m_canHystSpin->setSingleStep(0.05);
+        m_canHystSpin->setSuffix(QStringLiteral(" V"));
+        m_canHystSpin->setValue(0.20);
+        m_canInvertCheck = new QCheckBox(QStringLiteral("高电平为显性(0)（差分推荐）"), box);
+        auto *autoBtn = new QPushButton(QStringLiteral("自动阈值"), box);
+        connect(autoBtn, &QPushButton::clicked, this, &ProtocolDockWidget::busAutoThresholdRequested);
+        m_canRadixCombo = makeRadixCombo(box);
+        m_canShowBusCheck = new QCheckBox(QStringLiteral("叠加 CAN 总线条带"), box);
+        m_canShowBusCheck->setChecked(true);
+        m_canShowThreshCheck = new QCheckBox(QStringLiteral("显示判决阈值线"), box);
+
+        form->addRow(QStringLiteral("输入方式"), m_canDiffCheck);
+        form->addRow(QStringLiteral("CAN_H / RX"), m_canChACombo);
+        form->addRow(QStringLiteral("CAN_L"), m_canChBCombo);
+        form->addRow(QStringLiteral("波特率(bps)"), m_canBitrateCombo);
+        form->addRow(QStringLiteral("采样点"), m_canSamplePtSpin);
+        form->addRow(QStringLiteral("判决阈值"), m_canThreshSpin);
+        form->addRow(QStringLiteral("迟滞宽度"), m_canHystSpin);
+        form->addRow(QStringLiteral("显性极性"), m_canInvertCheck);
+        form->addRow(QStringLiteral("快速校准"), autoBtn);
+        form->addRow(QStringLiteral("显示进制"), m_canRadixCombo);
+        form->addRow(QStringLiteral("波形叠加"), m_canShowBusCheck);
+        form->addRow(QStringLiteral("阈值参考"), m_canShowThreshCheck);
+        lay->addWidget(box);
+
+        connect(m_canDiffCheck, &QCheckBox::toggled, this, [this](bool diff) {
+            if (m_canChBCombo) m_canChBCombo->setEnabled(diff);
+            if (!m_updating) {
+                const QSignalBlocker b1(m_canInvertCheck), b2(m_canThreshSpin);
+                m_canInvertCheck->setChecked(diff);
+                m_canThreshSpin->setValue(diff ? 0.90 : 1.50);
+            }
+            emitCanConfig();
+        });
+        for (auto *cb : {m_canChACombo, m_canChBCombo, m_canBitrateCombo, m_canRadixCombo})
+            connect(cb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { emitCanConfig(); });
+        connect(m_canBitrateCombo->lineEdit(), &QLineEdit::editingFinished, this, [this]() { emitCanConfig(); });
+        for (auto *sp : {m_canSamplePtSpin, m_canThreshSpin, m_canHystSpin})
+            connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this]() { emitCanConfig(); });
+        for (auto *ck : {m_canInvertCheck, m_canShowBusCheck, m_canShowThreshCheck})
+            connect(ck, &QCheckBox::toggled, this, [this]() { emitCanConfig(); });
+    }
+    m_cfgStack->addWidget(m_canConfigBody); // index 3: CAN
+
+    // ---- ARINC 429 配置页 (m_cfgStack index 4) ----
+    m_a429ConfigBody = new QWidget(m_cfgStack);
+    {
+        auto *lay = new QVBoxLayout(m_a429ConfigBody);
+        lay->setContentsMargins(0, 0, 0, 0);
+        lay->setSpacing(6);
+        auto *box = new QGroupBox(QStringLiteral("ARINC 429 双极性 RZ 参数"), m_a429ConfigBody);
+        auto *form = new QFormLayout(box);
+        form->setContentsMargins(8, 12, 8, 8);
+        form->setSpacing(5);
+
+        m_a429DiffCheck = new QCheckBox(QStringLiteral("差分输入 (A − B)"), box);
+        m_a429DiffCheck->setChecked(true);
+        m_a429ChACombo = new QComboBox(box);
+        populateSerial32Channels(m_a429ChACombo);
+        m_a429ChACombo->setCurrentIndex(0);
+        m_a429ChBCombo = new QComboBox(box);
+        populateSerial32Channels(m_a429ChBCombo);
+        m_a429ChBCombo->setCurrentIndex(1);
+
+        m_a429BitrateCombo = new QComboBox(box);
+        m_a429BitrateCombo->setEditable(true);
+        m_a429BitrateCombo->setValidator(new QIntValidator(1000, 1000000, m_a429BitrateCombo));
+        m_a429BitrateCombo->addItem(QStringLiteral("100000"), 100000);
+        m_a429BitrateCombo->addItem(QStringLiteral("12500"), 12500);
+        m_a429BitrateCombo->setCurrentIndex(0);
+
+        m_a429HighThreshSpin = createThresholdSpin(box, 3.0);
+        m_a429LowThreshSpin  = createThresholdSpin(box, -3.0);
+        m_a429HystSpin = new QDoubleSpinBox(box);
+        m_a429HystSpin->setRange(0.0, 5.0);
+        m_a429HystSpin->setDecimals(2);
+        m_a429HystSpin->setSingleStep(0.1);
+        m_a429HystSpin->setSuffix(QStringLiteral(" V"));
+        m_a429HystSpin->setValue(0.5);
+
+        m_a429ParityCombo = new QComboBox(box);
+        m_a429ParityCombo->addItem(QStringLiteral("奇校验 (标准 Odd)"), true);
+        m_a429ParityCombo->addItem(QStringLiteral("偶校验 (Even)"), false);
+
+        auto *autoBtn = new QPushButton(QStringLiteral("自动高低阈值"), box);
+        connect(autoBtn, &QPushButton::clicked, this, &ProtocolDockWidget::busAutoThresholdRequested);
+        m_a429RadixCombo = makeRadixCombo(box);
+        m_a429ShowBusCheck = new QCheckBox(QStringLiteral("叠加 429 总线条带"), box);
+        m_a429ShowBusCheck->setChecked(true);
+        m_a429ShowThreshCheck = new QCheckBox(QStringLiteral("显示高低阈值线"), box);
+
+        form->addRow(QStringLiteral("输入方式"), m_a429DiffCheck);
+        form->addRow(QStringLiteral("通道 A(+)"), m_a429ChACombo);
+        form->addRow(QStringLiteral("通道 B(−)"), m_a429ChBCombo);
+        form->addRow(QStringLiteral("速率(bps)"), m_a429BitrateCombo);
+        form->addRow(QStringLiteral("高阈值 (+1)"), m_a429HighThreshSpin);
+        form->addRow(QStringLiteral("低阈值 (−1)"), m_a429LowThreshSpin);
+        form->addRow(QStringLiteral("迟滞宽度"), m_a429HystSpin);
+        form->addRow(QStringLiteral("奇偶校验"), m_a429ParityCombo);
+        form->addRow(QStringLiteral("快速校准"), autoBtn);
+        form->addRow(QStringLiteral("显示进制"), m_a429RadixCombo);
+        form->addRow(QStringLiteral("波形叠加"), m_a429ShowBusCheck);
+        form->addRow(QStringLiteral("阈值参考"), m_a429ShowThreshCheck);
+        lay->addWidget(box);
+
+        connect(m_a429DiffCheck, &QCheckBox::toggled, this, [this](bool diff) {
+            if (m_a429ChBCombo) m_a429ChBCombo->setEnabled(diff);
+            emitArinc429Config();
+        });
+        for (auto *cb : {m_a429ChACombo, m_a429ChBCombo, m_a429BitrateCombo, m_a429ParityCombo, m_a429RadixCombo})
+            connect(cb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { emitArinc429Config(); });
+        connect(m_a429BitrateCombo->lineEdit(), &QLineEdit::editingFinished, this, [this]() { emitArinc429Config(); });
+        for (auto *sp : {m_a429HighThreshSpin, m_a429LowThreshSpin, m_a429HystSpin})
+            connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this]() { emitArinc429Config(); });
+        for (auto *ck : {m_a429ShowBusCheck, m_a429ShowThreshCheck})
+            connect(ck, &QCheckBox::toggled, this, [this]() { emitArinc429Config(); });
+    }
+    m_cfgStack->addWidget(m_a429ConfigBody); // index 4: ARINC 429
+
+    // ---- MIL-STD-1553B 配置页 (m_cfgStack index 5) ----
+    m_m1553ConfigBody = new QWidget(m_cfgStack);
+    {
+        auto *lay = new QVBoxLayout(m_m1553ConfigBody);
+        lay->setContentsMargins(0, 0, 0, 0);
+        lay->setSpacing(6);
+        auto *box = new QGroupBox(QStringLiteral("MIL-STD-1553B 曼彻斯特 II 参数"), m_m1553ConfigBody);
+        auto *form = new QFormLayout(box);
+        form->setContentsMargins(8, 12, 8, 8);
+        form->setSpacing(5);
+
+        m_m1553DiffCheck = new QCheckBox(QStringLiteral("差分输入 (Bus+ − Bus−)"), box);
+        m_m1553DiffCheck->setChecked(true);
+        m_m1553ChACombo = new QComboBox(box);
+        populateSerial32Channels(m_m1553ChACombo);
+        m_m1553ChACombo->setCurrentIndex(0);
+        m_m1553ChBCombo = new QComboBox(box);
+        populateSerial32Channels(m_m1553ChBCombo);
+        m_m1553ChBCombo->setCurrentIndex(1);
+
+        m_m1553BitrateCombo = new QComboBox(box);
+        m_m1553BitrateCombo->setEditable(true);
+        m_m1553BitrateCombo->setValidator(new QIntValidator(100000, 10000000, m_m1553BitrateCombo));
+        m_m1553BitrateCombo->addItem(QStringLiteral("1000000"), 1000000);
+        m_m1553BitrateCombo->setCurrentIndex(0);
+
+        m_m1553HighThreshSpin = createThresholdSpin(box, 2.0);
+        m_m1553LowThreshSpin  = createThresholdSpin(box, -2.0);
+        m_m1553HystSpin = new QDoubleSpinBox(box);
+        m_m1553HystSpin->setRange(0.0, 5.0);
+        m_m1553HystSpin->setDecimals(2);
+        m_m1553HystSpin->setSingleStep(0.1);
+        m_m1553HystSpin->setSuffix(QStringLiteral(" V"));
+        m_m1553HystSpin->setValue(0.3);
+
+        auto *autoBtn = new QPushButton(QStringLiteral("自动高低阈值"), box);
+        connect(autoBtn, &QPushButton::clicked, this, &ProtocolDockWidget::busAutoThresholdRequested);
+        m_m1553RadixCombo = makeRadixCombo(box);
+        m_m1553ShowBusCheck = new QCheckBox(QStringLiteral("叠加 1553B 总线条带"), box);
+        m_m1553ShowBusCheck->setChecked(true);
+        m_m1553ShowThreshCheck = new QCheckBox(QStringLiteral("显示高低阈值线"), box);
+
+        form->addRow(QStringLiteral("输入方式"), m_m1553DiffCheck);
+        form->addRow(QStringLiteral("通道 Bus+"), m_m1553ChACombo);
+        form->addRow(QStringLiteral("通道 Bus−"), m_m1553ChBCombo);
+        form->addRow(QStringLiteral("速率(bps)"), m_m1553BitrateCombo);
+        form->addRow(QStringLiteral("高阈值 (+1)"), m_m1553HighThreshSpin);
+        form->addRow(QStringLiteral("低阈值 (−1)"), m_m1553LowThreshSpin);
+        form->addRow(QStringLiteral("迟滞宽度"), m_m1553HystSpin);
+        form->addRow(QStringLiteral("快速校准"), autoBtn);
+        form->addRow(QStringLiteral("显示进制"), m_m1553RadixCombo);
+        form->addRow(QStringLiteral("波形叠加"), m_m1553ShowBusCheck);
+        form->addRow(QStringLiteral("阈值参考"), m_m1553ShowThreshCheck);
+        lay->addWidget(box);
+
+        connect(m_m1553DiffCheck, &QCheckBox::toggled, this, [this](bool diff) {
+            if (m_m1553ChBCombo) m_m1553ChBCombo->setEnabled(diff);
+            emitMil1553Config();
+        });
+        for (auto *cb : {m_m1553ChACombo, m_m1553ChBCombo, m_m1553BitrateCombo, m_m1553RadixCombo})
+            connect(cb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { emitMil1553Config(); });
+        connect(m_m1553BitrateCombo->lineEdit(), &QLineEdit::editingFinished, this, [this]() { emitMil1553Config(); });
+        for (auto *sp : {m_m1553HighThreshSpin, m_m1553LowThreshSpin, m_m1553HystSpin})
+            connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this]() { emitMil1553Config(); });
+        for (auto *ck : {m_m1553ShowBusCheck, m_m1553ShowThreshCheck})
+            connect(ck, &QCheckBox::toggled, this, [this]() { emitMil1553Config(); });
+    }
+    m_cfgStack->addWidget(m_m1553ConfigBody); // index 5: MIL-STD-1553B
+
     // ---- 3. 录波全记录后台解码（串口与 SPI 共用） ----
     auto *replayBox = new QGroupBox(QStringLiteral("录波全记录解码"), cfgPage);
     m_serReplayBox = replayBox;
@@ -1129,7 +1417,7 @@ void ProtocolDockWidget::setActiveBus(ProtocolBusKind bus)
     if (m_busStack)
         m_busStack->setCurrentIndex(0);
     if (m_cfgStack) {
-        const int idx = (bus == ProtocolBusKind::Spi) ? 1 : 0;
+        const int idx = qBound(0, int(bus), m_cfgStack->count() - 1);
         m_cfgStack->setCurrentIndex(idx);
         updateCfgStackHeight();
     }
@@ -1137,6 +1425,8 @@ void ProtocolDockWidget::setActiveBus(ProtocolBusKind bus)
         m_liveTable->setActiveBusMode(bus);
     if (m_replayTable)
         m_replayTable->setActiveBusMode(bus);
+    if (m_serReplayBox)
+        m_serReplayBox->setVisible(m_recordReplay && !isGenericBusKind(bus));
     updateMonitorVisibility();
     updateSummaryLabel();
 }
@@ -1169,16 +1459,17 @@ void ProtocolDockWidget::setRecordReplayMode(bool recordReplay)
 {
     m_recordReplay = recordReplay;
     if (m_serReplayBox)
-        m_serReplayBox->setVisible(recordReplay);
+        m_serReplayBox->setVisible(recordReplay && !isGenericBusKind(m_activeBus));
     updateMonitorVisibility();
 }
 
 void ProtocolDockWidget::updateMonitorVisibility()
 {
+    const bool genericBus = isGenericBusKind(m_activeBus);
     if (m_liveMonitorBox)
-        m_liveMonitorBox->setVisible(m_liveMode && !m_recordReplay);
+        m_liveMonitorBox->setVisible(m_liveMode && !m_recordReplay && !genericBus);
     const bool isSpi = (m_activeBus == ProtocolBusKind::Spi);
-    if (m_monSerialFilterWrap) m_monSerialFilterWrap->setVisible(!isSpi);
+    if (m_monSerialFilterWrap) m_monSerialFilterWrap->setVisible(!isSpi && !genericBus);
     if (m_monSpiFilterWrap) m_monSpiFilterWrap->setVisible(isSpi);
 }
 
@@ -1363,6 +1654,39 @@ void ProtocolDockWidget::updateSpiFieldVisibility()
 void ProtocolDockWidget::updateSummaryLabel()
 {
     if (!m_summaryLabel) return;
+    if (m_activeBus == ProtocolBusKind::I2c) {
+        const auto cfg = i2cConfig();
+        m_summaryLabel->setText(QStringLiteral("I²C · SCL=CH%1 (%2V) · SDA=CH%3 (%4V)")
+            .arg(cfg.sclCh).arg(cfg.sclThreshV, 0, 'f', 2)
+            .arg(cfg.sdaCh).arg(cfg.sdaThreshV, 0, 'f', 2));
+        return;
+    }
+    if (m_activeBus == ProtocolBusKind::Can) {
+        const auto cfg = canConfig();
+        m_summaryLabel->setText(QStringLiteral("CAN · %1 · %2 kbps · 采样点 %3%")
+            .arg(cfg.differential ? QStringLiteral("CH%1−CH%2").arg(cfg.chA).arg(cfg.chB)
+                                  : QStringLiteral("CH%1").arg(cfg.chA))
+            .arg(cfg.bitrate / 1000.0, 0, 'f', 0)
+            .arg(cfg.samplePointPct, 0, 'f', 0));
+        return;
+    }
+    if (m_activeBus == ProtocolBusKind::Arinc429) {
+        const auto cfg = arinc429Config();
+        m_summaryLabel->setText(QStringLiteral("ARINC 429 · %1 · %2 kbps · %3")
+            .arg(cfg.differential ? QStringLiteral("CH%1−CH%2").arg(cfg.chA).arg(cfg.chB)
+                                  : QStringLiteral("CH%1").arg(cfg.chA))
+            .arg(cfg.bitrate / 1000.0, 0, 'f', 1)
+            .arg(cfg.oddParity ? QStringLiteral("Odd") : QStringLiteral("Even")));
+        return;
+    }
+    if (m_activeBus == ProtocolBusKind::Mil1553) {
+        const auto cfg = mil1553Config();
+        m_summaryLabel->setText(QStringLiteral("MIL-STD-1553B · %1 · %2 Mbps")
+            .arg(cfg.differential ? QStringLiteral("CH%1−CH%2").arg(cfg.chA).arg(cfg.chB)
+                                  : QStringLiteral("CH%1").arg(cfg.chA))
+            .arg(cfg.bitrate / 1e6, 0, 'f', 2));
+        return;
+    }
     if (m_activeBus == ProtocolBusKind::Spi) {
         const SpiDecoderConfig cfg = spiConfig();
         const QString orderStr = (cfg.bitOrder == SerialBitOrder::MsbFirst)
@@ -1414,6 +1738,189 @@ void ProtocolDockWidget::emitSpiConfig()
     if (m_updating) return;
     updateSummaryLabel();
     emit spiConfigChanged(spiConfig());
+}
+
+void ProtocolDockWidget::emitI2cConfig()
+{
+    if (m_updating) return;
+    updateSummaryLabel();
+    emit i2cConfigChanged(i2cConfig());
+}
+
+void ProtocolDockWidget::emitCanConfig()
+{
+    if (m_updating) return;
+    updateSummaryLabel();
+    emit canConfigChanged(canConfig());
+}
+
+void ProtocolDockWidget::emitArinc429Config()
+{
+    if (m_updating) return;
+    updateSummaryLabel();
+    emit arinc429ConfigChanged(arinc429Config());
+}
+
+void ProtocolDockWidget::emitMil1553Config()
+{
+    if (m_updating) return;
+    updateSummaryLabel();
+    emit mil1553ConfigChanged(mil1553Config());
+}
+
+I2cDecoderConfig ProtocolDockWidget::i2cConfig() const
+{
+    I2cDecoderConfig cfg;
+    cfg.sclCh = m_i2cSclCombo ? m_i2cSclCombo->currentData().toInt() : 0;
+    cfg.sdaCh = m_i2cSdaCombo ? m_i2cSdaCombo->currentData().toInt() : 1;
+    cfg.sclThreshV = m_i2cSclThreshSpin ? m_i2cSclThreshSpin->value() : 1.65;
+    cfg.sdaThreshV = m_i2cSdaThreshSpin ? m_i2cSdaThreshSpin->value() : 1.65;
+    cfg.hysteresisV = m_i2cHystSpin ? m_i2cHystSpin->value() : 0.20;
+    cfg.includeRwInAddress = m_i2cIncludeRwCheck && m_i2cIncludeRwCheck->isChecked();
+    cfg.radix = static_cast<SerialDisplayRadix>(m_i2cRadixCombo ? m_i2cRadixCombo->currentData().toInt() : 0);
+    cfg.showBusOverlay = !m_i2cShowBusCheck || m_i2cShowBusCheck->isChecked();
+    cfg.showThresholdLine = m_i2cShowThreshCheck && m_i2cShowThreshCheck->isChecked();
+    return cfg;
+}
+
+void ProtocolDockWidget::syncI2cUi(const I2cDecoderConfig &cfg)
+{
+    m_updating = true;
+    if (m_i2cSclCombo) m_i2cSclCombo->setCurrentIndex(qMax(0, m_i2cSclCombo->findData(cfg.sclCh)));
+    if (m_i2cSdaCombo) m_i2cSdaCombo->setCurrentIndex(qMax(0, m_i2cSdaCombo->findData(cfg.sdaCh)));
+    if (m_i2cSclThreshSpin) m_i2cSclThreshSpin->setValue(cfg.sclThreshV);
+    if (m_i2cSdaThreshSpin) m_i2cSdaThreshSpin->setValue(cfg.sdaThreshV);
+    if (m_i2cHystSpin) m_i2cHystSpin->setValue(cfg.hysteresisV);
+    if (m_i2cIncludeRwCheck) m_i2cIncludeRwCheck->setChecked(cfg.includeRwInAddress);
+    if (m_i2cRadixCombo) m_i2cRadixCombo->setCurrentIndex(qMax(0, m_i2cRadixCombo->findData(int(cfg.radix))));
+    if (m_i2cShowBusCheck) m_i2cShowBusCheck->setChecked(cfg.showBusOverlay);
+    if (m_i2cShowThreshCheck) m_i2cShowThreshCheck->setChecked(cfg.showThresholdLine);
+    m_updating = false;
+    updateSummaryLabel();
+}
+
+CanDecoderConfig ProtocolDockWidget::canConfig() const
+{
+    CanDecoderConfig cfg;
+    cfg.differential = m_canDiffCheck && m_canDiffCheck->isChecked();
+    cfg.chA = m_canChACombo ? m_canChACombo->currentData().toInt() : 0;
+    cfg.chB = m_canChBCombo ? m_canChBCombo->currentData().toInt() : 1;
+    if (m_canBitrateCombo) {
+        bool ok = false;
+        const int br = m_canBitrateCombo->currentText().trimmed().toInt(&ok);
+        cfg.bitrate = (ok && br >= 5000) ? br : 500000;
+    }
+    cfg.samplePointPct = m_canSamplePtSpin ? m_canSamplePtSpin->value() : 75.0;
+    cfg.thresholdV = m_canThreshSpin ? m_canThreshSpin->value() : 1.50;
+    cfg.hysteresisV = m_canHystSpin ? m_canHystSpin->value() : 0.20;
+    cfg.invertLogic = m_canInvertCheck && m_canInvertCheck->isChecked();
+    cfg.radix = static_cast<SerialDisplayRadix>(m_canRadixCombo ? m_canRadixCombo->currentData().toInt() : 0);
+    cfg.showBusOverlay = !m_canShowBusCheck || m_canShowBusCheck->isChecked();
+    cfg.showThresholdLine = m_canShowThreshCheck && m_canShowThreshCheck->isChecked();
+    return cfg;
+}
+
+void ProtocolDockWidget::syncCanUi(const CanDecoderConfig &cfg)
+{
+    m_updating = true;
+    if (m_canDiffCheck) m_canDiffCheck->setChecked(cfg.differential);
+    if (m_canChACombo) m_canChACombo->setCurrentIndex(qMax(0, m_canChACombo->findData(cfg.chA)));
+    if (m_canChBCombo) {
+        m_canChBCombo->setCurrentIndex(qMax(0, m_canChBCombo->findData(cfg.chB)));
+        m_canChBCombo->setEnabled(cfg.differential);
+    }
+    if (m_canBitrateCombo) m_canBitrateCombo->setCurrentText(QString::number(cfg.bitrate));
+    if (m_canSamplePtSpin) m_canSamplePtSpin->setValue(cfg.samplePointPct);
+    if (m_canThreshSpin) m_canThreshSpin->setValue(cfg.thresholdV);
+    if (m_canHystSpin) m_canHystSpin->setValue(cfg.hysteresisV);
+    if (m_canInvertCheck) m_canInvertCheck->setChecked(cfg.invertLogic);
+    if (m_canRadixCombo) m_canRadixCombo->setCurrentIndex(qMax(0, m_canRadixCombo->findData(int(cfg.radix))));
+    if (m_canShowBusCheck) m_canShowBusCheck->setChecked(cfg.showBusOverlay);
+    if (m_canShowThreshCheck) m_canShowThreshCheck->setChecked(cfg.showThresholdLine);
+    m_updating = false;
+    updateSummaryLabel();
+}
+
+Arinc429DecoderConfig ProtocolDockWidget::arinc429Config() const
+{
+    Arinc429DecoderConfig cfg;
+    cfg.differential = !m_a429DiffCheck || m_a429DiffCheck->isChecked();
+    cfg.chA = m_a429ChACombo ? m_a429ChACombo->currentData().toInt() : 0;
+    cfg.chB = m_a429ChBCombo ? m_a429ChBCombo->currentData().toInt() : 1;
+    if (m_a429BitrateCombo) {
+        bool ok = false;
+        const int br = m_a429BitrateCombo->currentText().trimmed().toInt(&ok);
+        cfg.bitrate = (ok && br >= 1000) ? br : 100000;
+    }
+    cfg.highThreshV = m_a429HighThreshSpin ? m_a429HighThreshSpin->value() : 3.0;
+    cfg.lowThreshV = m_a429LowThreshSpin ? m_a429LowThreshSpin->value() : -3.0;
+    cfg.hysteresisV = m_a429HystSpin ? m_a429HystSpin->value() : 0.5;
+    cfg.oddParity = !m_a429ParityCombo || m_a429ParityCombo->currentData().toBool();
+    cfg.radix = static_cast<SerialDisplayRadix>(m_a429RadixCombo ? m_a429RadixCombo->currentData().toInt() : 0);
+    cfg.showBusOverlay = !m_a429ShowBusCheck || m_a429ShowBusCheck->isChecked();
+    cfg.showThresholdLine = m_a429ShowThreshCheck && m_a429ShowThreshCheck->isChecked();
+    return cfg;
+}
+
+void ProtocolDockWidget::syncArinc429Ui(const Arinc429DecoderConfig &cfg)
+{
+    m_updating = true;
+    if (m_a429DiffCheck) m_a429DiffCheck->setChecked(cfg.differential);
+    if (m_a429ChACombo) m_a429ChACombo->setCurrentIndex(qMax(0, m_a429ChACombo->findData(cfg.chA)));
+    if (m_a429ChBCombo) {
+        m_a429ChBCombo->setCurrentIndex(qMax(0, m_a429ChBCombo->findData(cfg.chB)));
+        m_a429ChBCombo->setEnabled(cfg.differential);
+    }
+    if (m_a429BitrateCombo) m_a429BitrateCombo->setCurrentText(QString::number(cfg.bitrate));
+    if (m_a429HighThreshSpin) m_a429HighThreshSpin->setValue(cfg.highThreshV);
+    if (m_a429LowThreshSpin) m_a429LowThreshSpin->setValue(cfg.lowThreshV);
+    if (m_a429HystSpin) m_a429HystSpin->setValue(cfg.hysteresisV);
+    if (m_a429ParityCombo) m_a429ParityCombo->setCurrentIndex(cfg.oddParity ? 0 : 1);
+    if (m_a429RadixCombo) m_a429RadixCombo->setCurrentIndex(qMax(0, m_a429RadixCombo->findData(int(cfg.radix))));
+    if (m_a429ShowBusCheck) m_a429ShowBusCheck->setChecked(cfg.showBusOverlay);
+    if (m_a429ShowThreshCheck) m_a429ShowThreshCheck->setChecked(cfg.showThresholdLine);
+    m_updating = false;
+    updateSummaryLabel();
+}
+
+Mil1553DecoderConfig ProtocolDockWidget::mil1553Config() const
+{
+    Mil1553DecoderConfig cfg;
+    cfg.differential = !m_m1553DiffCheck || m_m1553DiffCheck->isChecked();
+    cfg.chA = m_m1553ChACombo ? m_m1553ChACombo->currentData().toInt() : 0;
+    cfg.chB = m_m1553ChBCombo ? m_m1553ChBCombo->currentData().toInt() : 1;
+    if (m_m1553BitrateCombo) {
+        bool ok = false;
+        const int br = m_m1553BitrateCombo->currentText().trimmed().toInt(&ok);
+        cfg.bitrate = (ok && br >= 100000) ? br : 1000000;
+    }
+    cfg.highThreshV = m_m1553HighThreshSpin ? m_m1553HighThreshSpin->value() : 2.0;
+    cfg.lowThreshV = m_m1553LowThreshSpin ? m_m1553LowThreshSpin->value() : -2.0;
+    cfg.hysteresisV = m_m1553HystSpin ? m_m1553HystSpin->value() : 0.3;
+    cfg.radix = static_cast<SerialDisplayRadix>(m_m1553RadixCombo ? m_m1553RadixCombo->currentData().toInt() : 0);
+    cfg.showBusOverlay = !m_m1553ShowBusCheck || m_m1553ShowBusCheck->isChecked();
+    cfg.showThresholdLine = m_m1553ShowThreshCheck && m_m1553ShowThreshCheck->isChecked();
+    return cfg;
+}
+
+void ProtocolDockWidget::syncMil1553Ui(const Mil1553DecoderConfig &cfg)
+{
+    m_updating = true;
+    if (m_m1553DiffCheck) m_m1553DiffCheck->setChecked(cfg.differential);
+    if (m_m1553ChACombo) m_m1553ChACombo->setCurrentIndex(qMax(0, m_m1553ChACombo->findData(cfg.chA)));
+    if (m_m1553ChBCombo) {
+        m_m1553ChBCombo->setCurrentIndex(qMax(0, m_m1553ChBCombo->findData(cfg.chB)));
+        m_m1553ChBCombo->setEnabled(cfg.differential);
+    }
+    if (m_m1553BitrateCombo) m_m1553BitrateCombo->setCurrentText(QString::number(cfg.bitrate));
+    if (m_m1553HighThreshSpin) m_m1553HighThreshSpin->setValue(cfg.highThreshV);
+    if (m_m1553LowThreshSpin) m_m1553LowThreshSpin->setValue(cfg.lowThreshV);
+    if (m_m1553HystSpin) m_m1553HystSpin->setValue(cfg.hysteresisV);
+    if (m_m1553RadixCombo) m_m1553RadixCombo->setCurrentIndex(qMax(0, m_m1553RadixCombo->findData(int(cfg.radix))));
+    if (m_m1553ShowBusCheck) m_m1553ShowBusCheck->setChecked(cfg.showBusOverlay);
+    if (m_m1553ShowThreshCheck) m_m1553ShowThreshCheck->setChecked(cfg.showThresholdLine);
+    m_updating = false;
+    updateSummaryLabel();
 }
 
 SerialDecoderConfig ProtocolDockWidget::serialConfig() const
