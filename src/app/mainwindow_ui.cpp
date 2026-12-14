@@ -2127,24 +2127,34 @@ void MainWindow::setupMenus()
     splitMenu->addAction(QStringLiteral("上下三屏"), this, [this](){ changeSplitMode(PlotArea::TripleVertical); });
     splitMenu->addAction(QStringLiteral("四宫格"),   this, [this](){ changeSplitMode(PlotArea::Quad); });
 
-    QMenu *netMenu = m_inlineMenuBar->addMenu(QStringLiteral("网络"));
-    netMenu->addAction(QStringLiteral("立即对时 (时间同步)"), this, &MainWindow::triggerTimeSyncNow);
-    if (m_timeZoneMenu) netMenu->addMenu(m_timeZoneMenu);
-    QAction *netSettingAction = netMenu->addAction(QStringLiteral("连接与共享设置..."));
-    connect(netSettingAction, &QAction::triggered, this, &MainWindow::onNetworkSettingsClicked);
-    netMenu->addAction(QStringLiteral("下位机状态与容量..."), this, &MainWindow::showDeviceStorageDialog);
-    netMenu->addSeparator();
-    m_restartServiceAct = netMenu->addAction(QStringLiteral("重启下位机采集服务..."), this, [this]() {
-        requestHostControl(FRAME_HOST_CONTROL_RESTART_SERVICE, false);
-    });
-    m_restartServiceAct->setEnabled(false);
-    m_forceRebootAct = netMenu->addAction(QStringLiteral("强制重启下位机（整机）..."), this, [this]() {
-        requestHostControl(FRAME_HOST_CONTROL_FORCE_REBOOT, false);
-    });
-    m_forceRebootAct->setEnabled(false);
-    netMenu->addSeparator();
-    netMenu->addAction(QStringLiteral("继续读取设备记录"), m_acqController,
-                       &AcquisitionController::resumeShareReading);
+    if (isLocalEdition()) {
+        QMenu *devMenu = m_inlineMenuBar->addMenu(QStringLiteral("设备"));
+        if (m_timeZoneMenu) devMenu->addMenu(m_timeZoneMenu);
+        QAction *dirAction = devMenu->addAction(QStringLiteral("本地存储目录..."));
+        connect(dirAction, &QAction::triggered, this, &MainWindow::onNetworkSettingsClicked);
+        devMenu->addAction(QStringLiteral("本地磁盘容量..."), this, &MainWindow::showDeviceStorageDialog);
+        devMenu->addSeparator();
+        devMenu->addAction(QStringLiteral("重新扫描本地板卡"), this, &MainWindow::onConnectBtnClicked);
+    } else {
+        QMenu *netMenu = m_inlineMenuBar->addMenu(QStringLiteral("网络"));
+        netMenu->addAction(QStringLiteral("立即对时 (时间同步)"), this, &MainWindow::triggerTimeSyncNow);
+        if (m_timeZoneMenu) netMenu->addMenu(m_timeZoneMenu);
+        QAction *netSettingAction = netMenu->addAction(QStringLiteral("连接与共享设置..."));
+        connect(netSettingAction, &QAction::triggered, this, &MainWindow::onNetworkSettingsClicked);
+        netMenu->addAction(QStringLiteral("下位机状态与容量..."), this, &MainWindow::showDeviceStorageDialog);
+        netMenu->addSeparator();
+        m_restartServiceAct = netMenu->addAction(QStringLiteral("重启下位机采集服务..."), this, [this]() {
+            requestHostControl(FRAME_HOST_CONTROL_RESTART_SERVICE, false);
+        });
+        m_restartServiceAct->setEnabled(false);
+        m_forceRebootAct = netMenu->addAction(QStringLiteral("强制重启下位机（整机）..."), this, [this]() {
+            requestHostControl(FRAME_HOST_CONTROL_FORCE_REBOOT, false);
+        });
+        m_forceRebootAct->setEnabled(false);
+        netMenu->addSeparator();
+        netMenu->addAction(QStringLiteral("继续读取设备记录"), m_acqController,
+                           &AcquisitionController::resumeShareReading);
+    }
 
     QMenu *helpMenu = m_inlineMenuBar->addMenu(QStringLiteral("帮助"));
     helpMenu->addAction(QStringLiteral("关于"), this, [this]() {
@@ -2525,7 +2535,7 @@ void MainWindow::setupToolbar()
     connectionLayout->addWidget(m_connButton);
     connect(m_connButton, &QPushButton::clicked, this, &MainWindow::onConnectBtnClicked);
     connect(m_connSettingsBtn, &QPushButton::clicked, this, &MainWindow::onNetworkSettingsClicked);
-    updateConnectionUI(TcpCommManager::Disconnected);
+    updateConnectionUI(ScopeDeviceBackend::Disconnected);
     rightLayout->addWidget(connectionPod);
 
     m_paramsCollapseBtn = new QPushButton(rightGroup);

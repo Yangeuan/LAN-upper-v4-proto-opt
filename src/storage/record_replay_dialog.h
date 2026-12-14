@@ -32,7 +32,7 @@ class QStackedWidget;
 class QTableView;
 class QToolButton;
 class ReplayTimelineBar;
-class TcpCommManager;
+class ScopeDeviceBackend;
 class WaveformWidget;
 class PlotArea;
 
@@ -53,7 +53,7 @@ public:
     void setMeasurementRange(int range);
     void setMeasurementCursors(const CursorRef &startRef, const CursorRef &endRef);
     SmbChannelMeasurement channelMeasurement(int ch) const;
-    void bindDevice(TcpCommManager *comm);
+    void bindDevice(ScopeDeviceBackend *comm);
     void setLiveChannelNameProvider(std::function<std::array<QString, 32>()> provider);
     void setAvailableShares(const QVector<SmbShareEntry> &shares);
     void openRoot(const QString &root, bool autoOpenSingle = false, quint32 autoRound = 0);
@@ -241,7 +241,7 @@ private:
     QPointer<WaveformWidget> m_waveform;
     QPointer<PlotArea> m_area;
     QPointer<ReplayTimelineBar> m_timelineBar;
-    QPointer<TcpCommManager> m_comm;
+    QPointer<ScopeDeviceBackend> m_comm;
     std::function<std::array<QString, 32>()> m_liveChannelNameProvider;
 
     struct RoundCacheEntry {

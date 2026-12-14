@@ -1,43 +1,84 @@
-# WD6522 数字示波器上位机 V4 (`LAN-upper-v4`)
+# 加固型分布式存储示波器 —— 桌面端 (`LAN-upper-v4`)
 
-基于 **Qt 5.14.2 (MinGW 64-bit / C++14)** 与单端口 TCP/SMB 混合协议实现的 32 通道（0 起始编号 `CH0..CH31`）模块化多窗口示波器工作台，完整兼容 V2 与 V3 下位机固件。
+基于 **Qt 5.14.2 / Qt 6 (C++14/17)** 的跨平台示波器与数据回放桌面软件。采用统一核心架构（`scope_core` + `ScopeDeviceBackend`），同一套代码同时构建 **网络版 (`ScopeNetwork`)** 与 **本机 PCIe 直连版 (`ScopeLocal`)**，兼容 Windows 7 SP1/10/11 (x64) 及 Linux (x86_64/ARM64)。
 
----
+## 产品形态与核心能力
 
-## 一、V4 核心架构
+- **网络版 (`ScopeNetwork`)**：通过单端口 TCP/UDP (`9000`) 连接 RK3588 下位机，配合 SMB 共享目录实现高速录盘、实时预览、远程主机遥测（`0x71`）、时间同步与电源控制（`0x72`）。
+- **本机直连版 (`ScopeLocal`)**：跨 Windows/Linux 通过 `QLibrary` 动态加载 `WDOSC.dll`/`libWDOSC.so`（WD7104 4 路 125 MS/s）与 `WDDAQ2.dll`/`libWDDAQ2.so`（WD6522 32 路 1 MS/s），支持双卡自动探测与在线切换、WD7104 EPCS 校准与旧版负触发补偿、WD6522 Linux 零拷贝直读及本地异步无损 v2 录盘；无板卡或未安装驱动时自动进入离线分析模式。
+- **三大工作模式**：
+  - **示波模式**：连续流 / 定长触发采集、水平时基与位移、触发电平拖拽、单/双/四分屏、局部 Zoom、余晖与 X-Y 显示。
+  - **存储模式**：连续录盘、多轮触发录盘（模式 3）、实时预览、磁盘容量（SMB / 本地 `QStorageInfo`）与预计可录时长监控、脱机录盘状态同步。
+  - **回放模式**：SMB/本地 v1/v2 记录目录与 CSV/TXT/BIN 异步加载、多级极值缩略渲染、多轮触发导航、绝对时间显示、CSV/TDMS/截图导出。
+- **分析与解码**：14 项自动测量、Welford 统计、双通道延时/相位、多组光标、数学通道 M1、FFT 频谱与电源品质分析、百 GB 分页 `.wddec` 协议解码与 7×24h 协议异常监控抓捕、连续性丢点自检。
 
-### 1. 「功能」菜单与 8 个可停靠或浮动的面板
-- 顶部「功能」菜单提供面板勾选开关（`Ctrl+1..8`）。停靠窗口支持位置锁定、独立浮窗、拖放及标签页合并，程序会保存和恢复窗口布局。
-  - **常规**（默认打开，顶置）：[scope_quick_bar.cpp](./scope_quick_bar.cpp) 高频直接旋钮条（支持悬停滚轮 `1-2-5` / `Shift` 粗调 / `Ctrl` 微调），集成了主控、焦点通道垂直档位和位移、水平时基与**左右偏移 (H-Pos)**、触发摘要胶囊浮层 + 触发电平、光标快捷条。
-  - **通道管理**（默认打开，左侧）：32 通道列表与单通道检视卡；切换到「数据回放」时就地切换为回放文件/设备记录浏览，工作区不跳动。
-  - **测量表**（默认打开，底部）：14 项波形指标、Welford 统计与双通道延迟/相位测量。
-  - **采集·显示**（默认关闭，按需打开，右侧）：完整触发配置、采集处理（`普通采样 / 峰值 / 平均 / 高分 / 包络`）、绘制方式、余晖及 XY 李萨如。
-  - **运算**（右侧）：数学通道 M1 和参考波形。
-  - **FFT 频谱**（底部）：通道、窗函数、幅度刻度和 FFT 点数（自动或 1,024 至 65,536 点）。可输入起止频率，也可用滚轮缩放频率轴，双击恢复全频段。固定点数需要对应数量的连续样点。
-  - **电源品质分析**：打开 FFT，并在「电源测量」页显示同一通道的总有效值、直流平均值、交流有效值、峰峰值、频率估计和峰值因数。侧栏的「频谱设置」可切换通道与 FFT 参数。
-  - **光标**（右侧）：多组光标与波形跟踪。
-  - **协议解码**（默认关闭，按需打开，底部）：[protocol_dock_widget.cpp](./protocol_dock_widget.cpp) 独立串行解码工作区（`UART / RS-232 / RS-485 / RS-422`、单通道硬件差分 / 双通道 `A−B`、自动阈值/波特率、可折叠配置栏 + 虚拟化协议表并排视图）。
-- 「功能」统一管理测量表、运算、FFT、光标与协议解码。面板开关同步启停功能，多个面板可同时打开。
-- 「功能」的协议解码子菜单提供串口、429、1553、SPI、CAN、I²C。串口沿用现有解码器，其余五项提供预留页。
-- 「功能 → 工作区布局」可切换默认示波布局和专注全屏波形（F11）。
+## 目录结构
 
-### 2. 中央画布与串行解码增强（`waveformwidget`, `serial_decoder`, `protocol_decode_controller`）
-- 每个时域绘图区共用时间轴与网格。叠加时按通道显示零位、垂直档位与带符号的位移电压，单条波形或共轴时显示纵向数字刻度。底部通道徽章支持单击切换焦点与双击打开设置，悬停「+N」可查看其余通道。
-- `SerialDecoder::estimateBaudRate()` 针对低占空 `1T` 载荷、低过采样量化（`< 4x/位`）及长空闲单字节报文做了抗干扰边界加固。
-- 完整变更历程见 [CHANGES.md](./CHANGES.md)。
+| 路径 | 说明 |
+| --- | --- |
+| `CMakeLists.txt` | 主构建入口（支持 Qt5/Qt6、Windows/Linux、同时产出 `ScopeNetwork`、`ScopeLocal` 与 `ctest` 单测） |
+| `ScopeDemo.pro` | Qt `qmake` 兼容入口（默认网络版；`CONFIG+=local_pcie` 编译本机直连版） |
+| `docs/protocol/` | V3 通信协议权威规范（`.md` / 指令表 `.xlsx` / `.html` 与 WD 存储格式 v2 规范） |
+| `src/app/` | 程序入口、`MainWindow` 主控调度、UI 装配、回放导出、工作台预设与线程池 |
+| `src/backend/` | 统一设备后端抽象层 `ScopeDeviceBackend` |
+| `src/local/` | 本机 PCIe 驱动加载器（`pcie_driver_loader`）、本地 v2 异步写盘器与 `LocalPcieBackend` |
+| `src/network/` | 协议帧定义 `frame_def.h`（与下位机/安卓版字节一致）、TCP/UDP 通信、设备发现与采集/存储控制器 |
+| `src/core/` | 无锁环形缓冲、32 通道数据模型、定标换算、AVX2/SSE2 SIMD、DSP 测量/FFT、光标模型 |
+| `src/storage/` | SMB/本地 v1/v2 记录异步读取、NI TDMS 2.0 导出、文件解析与回放浏览器 |
+| `src/decode/` | 协议解码引擎、百 GB 分页 `.wddec` 外存存储、异步控制器、7×24h 异常监控与协议工作区 |
+| `src/ui/` | 波形画布、分屏容器、顶部快捷栏、通道/参数/测量/FFT/连接/连续性自检面板与工业深色主题 |
+| `tests/` | 自动化单元测试（`local_pcie_backend_test`、`protocol_engine_test`、`wd7104_dual_board_test` 等） |
+| `packaging/` | 源码同步门禁 `check_build_sync.ps1`、双版免安装打包 `build_portable.ps1` 与安装程序脚本 |
 
----
+## 环境要求
 
-## 二、构建与运行（64-bit Windows · Qt 5.14.2 `mingw73_64`）
+- **Windows**：Qt 5.14.2 (`mingw73_64`) + MinGW 7.3.0 x64 + CMake 3.16+（编译产物目标 Win7 SP1 `0x0601`，零外部 VC++ 运行库依赖）
+- **Linux**：GCC/Clang + CMake 3.16+ + Qt 5.14+ 或 Qt 6.2+（`Core Gui Widgets Network Concurrent`）
+
+## 构建、测试与打包
+
+> 若 Windows 源码路径包含中文，建议先通过 `cmd /c mklink /J C:\tmp\scope_src "<绝对路径>"` 映射到纯 ASCII 路径再构建（清理请使用 `cmd /c rmdir C:\tmp\scope_src`）。
+
+### 1. CMake 双版构建与自动化测试（推荐）
 
 ```powershell
-cmd /c mklink /J C:\tmp\v4_src_junc "D:\work\record\杨烨源2026年工作档案\WDPCIE\caiji\LAN-upper-v4"
-$env:PATH = "C:\Qt\Qt5.14.2\5.14.2\mingw73_64\bin;C:\Qt\Qt5.14.2\Tools\mingw730_64\bin;" + $env:PATH
-mkdir C:\tmp\v4_build -Force | Out-Null
-cd C:\tmp\v4_build
-qmake.exe C:\tmp\v4_src_junc\ScopeDemo.pro "CONFIG+=release"
-mingw32-make.exe -j8
-# 清理时先解除联接：cmd /c rmdir C:\tmp\v4_src_junc
+$env:PATH = "C:\Qt\Qt5.14.2\5.14.2\mingw73_64\bin;C:\Qt\Qt5.14.2\Tools\mingw730_64\bin;C:\Program Files\CMake\bin;$env:PATH"
+cmake -S C:\tmp\scope_src -B C:\tmp\scope_bld -G "MinGW Makefiles" `
+  -DSCOPE_QT_MAJOR=5 -DCMAKE_PREFIX_PATH="C:\Qt\Qt5.14.2\5.14.2\mingw73_64" -DCMAKE_BUILD_TYPE=Release
+cmake --build C:\tmp\scope_bld -j 8
+
+# 校验双构建清单一致并运行 ctest
+powershell -ExecutionPolicy Bypass -File packaging\check_build_sync.ps1
+$env:QT_QPA_PLATFORM = "offscreen"
+ctest --test-dir C:\tmp\scope_bld --output-on-failure
 ```
 
-自包含 64 位运行目录部署于 [../outputs/LAN-upper-v4/ScopeDemo.exe](../outputs/LAN-upper-v4/ScopeDemo.exe)。
+### 2. qmake 兼容构建
+
+```powershell
+qmake.exe C:\tmp\scope_src\ScopeDemo.pro CONFIG+=release                 # 网络版
+qmake.exe C:\tmp\scope_src\ScopeDemo.pro CONFIG+=release CONFIG+=local_pcie  # 本机直连版
+mingw32-make.exe -j8 release
+```
+
+### 3. 一键构建双版绿色免安装运行包
+
+```powershell
+# 同时构建并打包网络版与本机直连版（可选 Network | Local | Both）
+powershell -ExecutionPolicy Bypass -File packaging\build_portable.ps1 -Edition Both
+```
+
+脚本自动完成 CMake Release 编译、收集 Qt5/MinGW 运行时 DLL 与插件、执行 Win7 SP1 x64 `objdump` 传递依赖与 API 审计；为本机直连版自动生成 `drivers/` 目录及 `驱动部署说明.txt`，并输出绿色免安装目录与 `.zip` 压缩包。
+
+## 本机直连版驱动部署
+
+| 平台 | 高速 4 路 (WD7104) | 低速 32 路 (WD6522) | 默认搜索顺序 |
+| --- | --- | --- | --- |
+| **Windows x64** | `WDOSC.dll` | `WDDAQ2.dll` | `WD7104_LIB_PATH` / `WD6522_LIB_PATH` → 程序同目录 → `./drivers/` → `PATH` |
+| **Linux x64/ARM64** | `libWDOSC.so` | `libWDDAQ2.so` | `WD7104_LIB_PATH` / `WD6522_LIB_PATH` → 程序同目录 → `./drivers/` → `../lib/` → `/usr/local/lib/` → `LD_LIBRARY_PATH` |
+
+## 协议与对接约定
+
+- 通信协议唯一代码定义：`src/network/frame_def.h`（须与下位机 `wd6522_service_c_v3/frame_def.h` 及安卓版 `LAN-upper-android/src/network/frame_def.h` 逐字节一致）。
+- 默认通信端口：TCP/UDP `9000`；默认设备 IP：`192.168.0.100`；SMB 共享名：`WD6522_RECORDS`。
+- 权威协议规范与指令表见 `docs/protocol/`。

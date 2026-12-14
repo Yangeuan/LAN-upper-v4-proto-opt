@@ -23,6 +23,7 @@
 #include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QStorageInfo>
 #include <QTextStream>
 #include <QtEndian>
 #include <algorithm>
@@ -1555,6 +1556,20 @@ SmbStorageInfo readSmbStorageInfo(const QString &root)
     info.shareRoot = trimmed;
     QFile file(QDir(trimmed).filePath(QStringLiteral("storage_info.json")));
     if (!file.open(QIODevice::ReadOnly)) {
+        const bool isUnc = trimmed.startsWith(QLatin1String("//")) || trimmed.startsWith(QLatin1String("\\\\"));
+        if (!isUnc && QFileInfo(trimmed).isDir()) {
+            const QStorageInfo storage(trimmed);
+            if (storage.isValid() && storage.bytesTotal() > 0) {
+                info.totalBytes = quint64(storage.bytesTotal());
+                info.freeBytes = storage.bytesAvailable() > 0 ? quint64(storage.bytesAvailable()) : 0ULL;
+                info.usedBytes = info.totalBytes > info.freeBytes ? info.totalBytes - info.freeBytes : 0ULL;
+                info.reserveBytes = 0ULL;
+                info.usableBytes = info.freeBytes;
+                info.updatedUtc = QDateTime::currentDateTimeUtc();
+                info.valid = true;
+                return info;
+            }
+        }
         info.error = QStringLiteral("无法读取共享目录容量信息：%1").arg(file.errorString());
         return info;
     }

@@ -64,9 +64,19 @@ int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
     QCoreApplication::setOrganizationName(QStringLiteral("WDDAQ"));
+#ifdef SCOPE_EDITION_LOCAL
+    QCoreApplication::setApplicationName(QStringLiteral("WDScopeLocalV4"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("1.0"));
+    QGuiApplication::setApplicationDisplayName(QStringLiteral("加固型存储示波器（本机直连版）"));
+    const QString logFileName = QStringLiteral("ScopeLocal.log");
+    const MainWindow::Edition edition = MainWindow::Edition::LocalPcie;
+#else
     QCoreApplication::setApplicationName(QStringLiteral("WD6522ScopeV4"));
     QCoreApplication::setApplicationVersion(QStringLiteral("1.0"));
     QGuiApplication::setApplicationDisplayName(QStringLiteral("加固型分布式存储示波器"));
+    const QString logFileName = QStringLiteral("LAN-upper.log");
+    const MainWindow::Edition edition = MainWindow::Edition::Network;
+#endif
     app.setWindowIcon(QIcon(QStringLiteral(":/ui/app.ico")));
 
     QTranslator qtTranslator;
@@ -77,14 +87,14 @@ int main(int argc, char *argv[])
     }
     const QString logDirectory = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
     QDir().mkpath(logDirectory);
-    applicationLog.setFileName(QDir(logDirectory).filePath(QStringLiteral("LAN-upper.log")));
+    applicationLog.setFileName(QDir(logDirectory).filePath(logFileName));
     applicationLog.open(QIODevice::WriteOnly | QIODevice::Append);
     qInstallMessageHandler(writeApplicationLog);
     qInfo().noquote() << QStringLiteral("Log file: %1").arg(applicationLog.fileName());
 
     // 应用硬朗工业仪表深色主题。
     MainWindow::applyIndustrialTheme(app);
-    MainWindow w;
+    MainWindow w(nullptr, edition);
     w.resize(1600, 900);
     w.show();
 

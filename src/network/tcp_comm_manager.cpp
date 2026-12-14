@@ -22,7 +22,7 @@ constexpr int kRxBufferCapacity  = 2 * 1024 * 1024;
 }
 
 TcpCommManager::TcpCommManager(WaveformModel *model, QObject *parent)
-    : QObject(parent), m_model(model)
+    : ScopeDeviceBackend(parent), m_model(model)
 {
     qRegisterMetaType<board_caps_t>("board_caps_t");
     qRegisterMetaType<active_cfg_resp_t>("active_cfg_resp_t");

@@ -11,7 +11,7 @@
 #include <QTimer>
 #include <array>
 
-class TcpCommManager;
+class ScopeDeviceBackend;
 class WaveformModel;
 
 struct AcqExtConfig {
@@ -51,7 +51,7 @@ class AcquisitionController : public QObject
 public:
     enum class DataMode : uint8_t { Network = FRAME_SAVE_OFF, Smb = FRAME_SAVE_SMB_SEGMENT };
 
-    AcquisitionController(TcpCommManager *comm, WaveformModel *model, QObject *parent = nullptr);
+    AcquisitionController(ScopeDeviceBackend *comm, WaveformModel *model, QObject *parent = nullptr);
     ~AcquisitionController();
     void setDeviceAddress(const QString &address) { m_deviceAddress = address; }
     void setSharePath(const QString &path) { m_sharePath = path; }
@@ -128,7 +128,7 @@ private:
     quint64 configuredPoints() const { return quint64(m_module.sample_len_k) * FRAME_CAPTURE_UNIT_POINTS; }
     bool hasSmbRecord() const { return m_dataMode == DataMode::Smb && m_record.recordId != 0; }
 
-    TcpCommManager *m_comm;
+    ScopeDeviceBackend *m_comm;
     WaveformModel *m_model;
     State m_state = State::Idle;
     DataMode m_dataMode = DataMode::Network;

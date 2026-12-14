@@ -3,10 +3,10 @@
 #include "dataparser.h"
 #include "plotarea.h"
 #include "replay_timeline_bar.h"
+#include "scope_device_backend.h"
 #include "scope_dsp.h"
 #include "scope_icons.h"
 #include "scope_thread_pools.h"
-#include "tcp_comm_manager.h"
 #include "waveformmodel.h"
 #include "waveformwidget.h"
 #include "voltageconverter.h"
@@ -1283,11 +1283,11 @@ void RecordReplayPanel::applyChannelNamesToRecord(const SmbRecordInfo &info,
     }
 }
 
-void RecordReplayPanel::bindDevice(TcpCommManager *comm)
+void RecordReplayPanel::bindDevice(ScopeDeviceBackend *comm)
 {
     m_comm = comm;
-    connect(comm, &TcpCommManager::connectionStateChanged, this, [this]() {
-        if (m_deletePending && !m_comm->isConnected()) {
+    connect(comm, &ScopeDeviceBackend::connectionStateChanged, this, [this]() {
+        if (m_deletePending && !m_comm->isLocalBackend() && !m_comm->isConnected()) {
             const QString msg = m_deleteTotal > 1
                 ? QStringLiteral("设备连接断开，批量删除已停止（已完成 %1/%2）").arg(m_deleteSucceeded).arg(m_deleteTotal)
                 : QStringLiteral("设备连接断开，删除结果待确认");
@@ -1296,7 +1296,7 @@ void RecordReplayPanel::bindDevice(TcpCommManager *comm)
             updateRecordActions();
         }
     });
-    connect(comm, &TcpCommManager::commandResponse, this,
+    connect(comm, &ScopeDeviceBackend::commandResponse, this,
             [this](uint8_t cmd, uint16_t seq, const QByteArray &) {
         if (!m_deletePending || cmd != CMD_DELETE_DATA || seq != m_deleteSeq) return;
         m_roundPrefetchCache.invalidateDirectory(m_deleteDirectory);
@@ -1316,7 +1316,7 @@ void RecordReplayPanel::bindDevice(TcpCommManager *comm)
         ++m_deleteSucceeded;
         startNextDelete();
     });
-    connect(comm, &TcpCommManager::commandFailed, this, [this](uint16_t seq, int32_t status) {
+    connect(comm, &ScopeDeviceBackend::commandFailed, this, [this](uint16_t seq, int32_t status) {
         if (!m_deletePending || seq != m_deleteSeq) return;
         const QString reason = status == FRAME_STATUS_BAD_STATE ? QStringLiteral("仍在保存")
             : status == FRAME_STATUS_NO_RECORD ? QStringLiteral("记录不存在")
@@ -1435,15 +1435,21 @@ const SmbRecordInfo *RecordReplayPanel::currentSelectedRecord() const
 QVector<const SmbRecordInfo *> RecordReplayPanel::selectedDeletableRecords() const
 {
     QVector<const SmbRecordInfo *> result;
-    if (!m_comm || !m_comm->isConnected() || m_listReader.isRunning() ||
+    if (!m_comm || (!m_comm->isLocalBackend() && !m_comm->isConnected()) || m_listReader.isRunning() ||
         m_exportReader.isRunning() || m_deletePending || m_downloadPending ||
         m_listRoot != m_root->text().trimmed() || !m_recordView || !m_recordModel)
         return result;
 
     QString root = QDir::fromNativeSeparators(m_listRoot);
     while (root.endsWith('/')) root.chop(1);
-    const QString allowed = QStringLiteral("//%1/WD6522_RECORDS").arg(m_comm->peerAddress().toString());
-    if (root.compare(allowed, Qt::CaseInsensitive) != 0) return result;
+    QString allowed;
+    if (m_comm->isLocalBackend()) {
+        allowed = QDir::fromNativeSeparators(QDir::cleanPath(m_comm->localStorageRoot()));
+        while (allowed.endsWith('/')) allowed.chop(1);
+    } else {
+        allowed = QStringLiteral("//%1/WD6522_RECORDS").arg(m_comm->peerAddress().toString());
+    }
+    if (allowed.isEmpty() || root.compare(allowed, Qt::CaseInsensitive) != 0) return result;
 
     QSet<QString> seenDirs;
     for (const QModelIndex &idx : m_recordView->selectionModel()->selectedIndexes()) {
@@ -1519,7 +1525,9 @@ void RecordReplayPanel::deleteSelectedRecords()
 {
     const auto targets = selectedDeletableRecords();
     if (targets.isEmpty()) return;
+    const bool isLocal = m_comm && m_comm->isLocalBackend();
     const auto device = m_comm->peerAddress();
+    const QString targetName = isLocal ? QStringLiteral("本机存储") : device.toString();
 
     QString prompt;
     if (targets.size() == 1) {
@@ -1527,7 +1535,7 @@ void RecordReplayPanel::deleteSelectedRecords()
         const QString detail = record->triggerRun
             ? QStringLiteral("，包括其中的全部 %1 轮触发波形").arg(record->completedRounds) : QString();
         prompt = QStringLiteral("永久删除 %1 上的测试 #%2%3？")
-            .arg(device.toString()).arg(record->recordId).arg(detail);
+            .arg(targetName).arg(record->recordId).arg(detail);
     } else {
         QStringList ids;
         for (int i = 0; i < qMin(8, targets.size()); ++i)
@@ -1535,7 +1543,7 @@ void RecordReplayPanel::deleteSelectedRecords()
         QString idList = ids.join(QStringLiteral("、"));
         if (targets.size() > 8) idList += QStringLiteral(" 等共 %1 条").arg(targets.size());
         prompt = QStringLiteral("永久删除 %1 上选中的 %2 条设备记录（%3）？")
-            .arg(device.toString()).arg(targets.size()).arg(idList);
+            .arg(targetName).arg(targets.size()).arg(idList);
     }
 
     if (QMessageBox::question(this, QStringLiteral("删除设备记录"), prompt,
@@ -1543,7 +1551,7 @@ void RecordReplayPanel::deleteSelectedRecords()
         return;
 
     const auto confirmed = selectedDeletableRecords();
-    if (confirmed.isEmpty() || !m_comm || !m_comm->isConnected() || m_comm->peerAddress() != device)
+    if (confirmed.isEmpty() || !m_comm || (!isLocal && (!m_comm->isConnected() || m_comm->peerAddress() != device)))
         return;
 
     m_deleteQueue.clear();
@@ -1562,7 +1570,7 @@ void RecordReplayPanel::startNextDelete()
         finishDeleteQueue();
         return;
     }
-    if (!m_comm || !m_comm->isConnected()) {
+    if (!m_comm || (!m_comm->isLocalBackend() && !m_comm->isConnected())) {
         finishDeleteQueue(QStringLiteral("设备连接断开，删除未完成"));
         return;
     }

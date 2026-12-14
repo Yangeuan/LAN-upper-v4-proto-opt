@@ -6,6 +6,7 @@
 #include "device_storage_controller.h"
 #include "dock_title_bar.h"
 #include "fft_panel.h"
+#include "local_pcie_backend.h"
 #include "measure_panel.h"
 #include "parameterpanel.h"
 #include "plotarea.h"
@@ -214,7 +215,7 @@ void MainWindow::sendTimeProbe(bool apply)
         request.apply_offset_ns = m_bestOffset;
         request.est_rtt_ns = quint32(qMin<qint64>(m_bestRtt, UINT32_MAX));
     }
-    request.client_send_epoch_ns = m_probeStamp = TcpCommManager::currentUtcEpochNs();
+    request.client_send_epoch_ns = m_probeStamp = ScopeDeviceBackend::currentUtcEpochNs();
     m_comm->sendSyncTime(request);
 }
 
@@ -650,12 +651,17 @@ void MainWindow::resetBoardCapsToDefault()
     updateAcquisitionControls();
 }
 
-MainWindow::MainWindow(QWidget *parent)
-    : QMainWindow(parent)
+MainWindow::MainWindow(QWidget *parent, Edition edition, ScopeDeviceBackend *injectedBackend)
+    : QMainWindow(parent), m_edition(edition)
 {
-    setWindowTitle(QStringLiteral("加固型分布式存储示波器"));
-    WorkspacePresetIo::migrateLegacyNetworkSettings();
-    {
+    if (injectedBackend && injectedBackend->isLocalBackend()) {
+        m_edition = Edition::LocalPcie;
+    }
+    setWindowTitle(isLocalEdition()
+        ? QStringLiteral("加固型存储示波器（本机直连版）")
+        : QStringLiteral("加固型分布式存储示波器"));
+    if (!isLocalEdition()) {
+        WorkspacePresetIo::migrateLegacyNetworkSettings();
         const QSettings settings;
         m_deviceAddress = settings.value(QStringLiteral("network/address"), m_deviceAddress).toString();
         m_devicePort = static_cast<quint16>(settings.value(QStringLiteral("network/port"), m_devicePort).toUInt());
@@ -665,29 +671,36 @@ MainWindow::MainWindow(QWidget *parent)
     m_model       = new WaveformModel(this, WD6522_CHANNEL_COUNT, true);
     m_replayModel = new WaveformModel(this, WD6522_CHANNEL_COUNT, false);
 
-    m_comm = new TcpCommManager(m_model, this);
-    connect(m_comm, &TcpCommManager::uploadArrived, this, &MainWindow::onUploadArrived);
-    connect(m_comm, &TcpCommManager::previewDataArrived, this,
+    if (injectedBackend) {
+        m_comm = injectedBackend;
+        if (!m_comm->parent()) m_comm->setParent(this);
+    } else if (isLocalEdition()) {
+        m_comm = new LocalPcieBackend(m_model, this);
+    } else {
+        m_comm = new TcpCommManager(m_model, this);
+    }
+    connect(m_comm, &ScopeDeviceBackend::uploadArrived, this, &MainWindow::onUploadArrived);
+    connect(m_comm, &ScopeDeviceBackend::previewDataArrived, this,
             [this](uint32_t, uint64_t firstPoint, uint64_t, uint16_t, uint16_t pointCount, uint8_t flags, uint8_t) {
         if ((flags & FRAME_PREVIEW_FLAG_CONTINUOUS) &&
             !(flags & (FRAME_PREVIEW_FLAG_ROUND_START | FRAME_PREVIEW_FLAG_ROUND_END)) &&
             !m_finiteAcquisition)
             m_latestStreamPoint = qMax(m_latestStreamPoint, firstPoint + pointCount);
     });
-    connect(m_comm, &TcpCommManager::errorOccurred, this, [this](const QString &msg) {
+    connect(m_comm, &ScopeDeviceBackend::errorOccurred, this, [this](const QString &msg) {
         statusBar()->showMessage(msg, 5000);
         appendLog(msg);
     });
-    connect(m_comm, &TcpCommManager::connectionStateChanged,
+    connect(m_comm, &ScopeDeviceBackend::connectionStateChanged,
             this, &MainWindow::onConnectionStateChanged);
-    connect(m_comm, &TcpCommManager::queryIpResponded, this, [this](const ip_config_t &config) {
+    connect(m_comm, &ScopeDeviceBackend::queryIpResponded, this, [this](const ip_config_t &config) {
         const QString address = QStringLiteral("%1.%2.%3.%4")
             .arg(config.ip[0]).arg(config.ip[1]).arg(config.ip[2]).arg(config.ip[3]);
         appendLog(QStringLiteral("设备网卡 IP：%1").arg(address));
         statusBar()->showMessage(QStringLiteral("TCP 已连接到 %1:%2，设备网卡 IP %3")
                                  .arg(m_deviceAddress).arg(m_devicePort).arg(address), 5000);
     });
-    connect(m_comm, &TcpCommManager::deviceInfoResponded, this, [this](const device_info_t &info) {
+    connect(m_comm, &ScopeDeviceBackend::deviceInfoResponded, this, [this](const device_info_t &info) {
         if (info.card_range > FRAME_CARD_RANGE_WD7104 || info.analog_channels == 0) {
             appendLog(QStringLiteral("设备返回了无效的板卡信息"));
             return;
@@ -718,7 +731,7 @@ MainWindow::MainWindow(QWidget *parent)
         appendLog(QStringLiteral("输入量程类型：%1，模拟通道 %2")
                       .arg(cardDesc).arg(info.analog_channels));
     });
-    connect(m_comm, &TcpCommManager::boardCapsResponded, this, [this](const board_caps_t &caps) {
+    connect(m_comm, &ScopeDeviceBackend::boardCapsResponded, this, [this](const board_caps_t &caps) {
         if (m_hasBoardCaps && m_boardCaps.board_id != caps.board_id) {
             cacheBoardLocalUiState(m_boardCaps.board_id);
         }
@@ -831,14 +844,14 @@ MainWindow::MainWindow(QWidget *parent)
         appendLog(infoMsg);
         statusBar()->showMessage(infoMsg, 6000);
     });
-    connect(m_comm, &TcpCommManager::activeCfgResponded, this, &MainWindow::applyActiveCfgResponse);
-    connect(m_comm, &TcpCommManager::hostTelemetryResponded, this, [this](const host_telemetry_t &t) {
+    connect(m_comm, &ScopeDeviceBackend::activeCfgResponded, this, &MainWindow::applyActiveCfgResponse);
+    connect(m_comm, &ScopeDeviceBackend::hostTelemetryResponded, this, [this](const host_telemetry_t &t) {
         if (m_storageController) {
             m_storageController->setHostTelemetry(
                 t, connectedBoardId(), QStringLiteral("%1:%2").arg(m_deviceAddress).arg(m_devicePort));
         }
     });
-    connect(m_comm, &TcpCommManager::hostControlResponded, this, [this](uint8_t action, int32_t status) {
+    connect(m_comm, &ScopeDeviceBackend::hostControlResponded, this, [this](uint8_t action, int32_t status) {
         const uint8_t effectiveAction = action ? action : m_hostControlAction;
         m_hostControlInFlight = false;
         m_hostControlSeq = 0;
@@ -863,7 +876,7 @@ MainWindow::MainWindow(QWidget *parent)
             updateBoardControls();
         }
     });
-    connect(m_comm, &TcpCommManager::commandResponse, this,
+    connect(m_comm, &ScopeDeviceBackend::commandResponse, this,
             [this](uint8_t cmd, uint16_t seq, const QByteArray &payload) {
         if (m_saveDefaultStep != SaveDefaultStep::Idle && seq == m_saveDefaultSeq &&
             payload.size() == int(sizeof(status_resp_t)) &&
@@ -872,7 +885,7 @@ MainWindow::MainWindow(QWidget *parent)
             advanceSaveDefaultStep();
         }
     });
-    connect(m_comm, &TcpCommManager::commandFailed, this, [this](uint16_t seq, int32_t status) {
+    connect(m_comm, &ScopeDeviceBackend::commandFailed, this, [this](uint16_t seq, int32_t status) {
         if (m_boardSwitchPending && seq == m_boardSwitchSeq) {
             m_boardSwitchPending = false;
             m_boardSwitchSeq = 0;
@@ -920,8 +933,8 @@ MainWindow::MainWindow(QWidget *parent)
             });
     connect(m_acqController, &AcquisitionController::forceTriggerAvailabilityChanged,
             this, &MainWindow::updateTriggerControls);
-    connect(&m_timeStatusTimer, &QTimer::timeout, m_comm, &TcpCommManager::sendQueryTimeStatus);
-    connect(m_comm, &TcpCommManager::disconnected, this, [this] {
+    connect(&m_timeStatusTimer, &QTimer::timeout, m_comm, &ScopeDeviceBackend::sendQueryTimeStatus);
+    connect(m_comm, &ScopeDeviceBackend::disconnected, this, [this] {
         m_timeStatusTimer.stop();
         m_telemetryPollTimer.stop();
         m_hostTelemetrySupported = false;
@@ -934,25 +947,27 @@ MainWindow::MainWindow(QWidget *parent)
         m_lastRecStatsId = 0;
         m_hasLastTimeStatus = false;
         hideLiveRecordingBanner(false);
-        m_timeSyncLabel->setText(QStringLiteral("时间同步: 未连接"));
+        m_timeSyncLabel->setText(isLocalEdition()
+            ? QStringLiteral("时间基准: 本机系统时钟")
+            : QStringLiteral("时间同步: 未连接"));
         m_timeSyncLabel->setStyleSheet({});
         m_timeSyncLabel->setToolTip({});
     });
-    connect(m_comm, &TcpCommManager::startAcqResponded, this, [this](uint64_t recordId) {
+    connect(m_comm, &ScopeDeviceBackend::startAcqResponded, this, [this](uint64_t recordId) {
         if (!m_running || !m_sessionArchive || recordId == 0) return;
         m_lastRecStatsId = recordId;
         refreshLiveRecordingBannerTick();
     });
-    connect(m_comm, &TcpCommManager::triggerRoundPublished, this, [this](quint64 recordId, quint32 round) {
+    connect(m_comm, &ScopeDeviceBackend::triggerRoundPublished, this, [this](quint64 recordId, quint32 round) {
         if (!m_running || !m_sessionArchive) return;
         updateLiveRecordingBannerForTriggerRound(recordId, round);
     });
-    connect(m_comm, &TcpCommManager::recordStatsReceived, this, &MainWindow::handleRecordStats);
+    connect(m_comm, &ScopeDeviceBackend::recordStatsReceived, this, &MainWindow::handleRecordStats);
     m_liveRecTickTimer.setInterval(500);
     connect(&m_liveRecTickTimer, &QTimer::timeout, this, &MainWindow::refreshLiveRecordingBannerTick);
     m_autoSetProbeTimer.setSingleShot(true);
     connect(&m_autoSetProbeTimer, &QTimer::timeout, this, &MainWindow::completeAutoSetProbe);
-    connect(m_comm, &TcpCommManager::timeSyncResponded, this, [this](time_sync_resp_t r, qint64 t4) {
+    connect(m_comm, &ScopeDeviceBackend::timeSyncResponded, this, [this](time_sync_resp_t r, qint64 t4) {
         if (!m_probeStamp || r.client_send_epoch_ns != m_probeStamp) return;
         m_probeStamp = 0;
         if (!m_applyingOffset) {
@@ -971,7 +986,7 @@ MainWindow::MainWindow(QWidget *parent)
         }
         m_comm->sendQueryTimeStatus();
     });
-    connect(m_comm, &TcpCommManager::timeStatusResponded, this, [this](time_status_t s) {
+    connect(m_comm, &ScopeDeviceBackend::timeStatusResponded, this, [this](time_status_t s) {
         if (m_needCurrentOffset) {
             m_needCurrentOffset = false;
             if (!s.ptp_locked && s.time_source == FRAME_TIME_SOURCE_PC_SYNC) {
@@ -984,7 +999,7 @@ MainWindow::MainWindow(QWidget *parent)
         m_lastTimeStatus = s;
         refreshTimeSyncLabelFromCache();
     });
-    connect(m_comm, &TcpCommManager::triggerOptionsChanged, this, [this]() {
+    connect(m_comm, &ScopeDeviceBackend::triggerOptionsChanged, this, [this]() {
         if (m_comm->isConnected() && m_comm->supportsBoardCaps()) {
             m_comm->sendQueryBoardCaps();
         } else if (m_comm->isConnected() && m_hasBoardCaps) {
@@ -995,7 +1010,9 @@ MainWindow::MainWindow(QWidget *parent)
             m_timeStatusTimer.start(5000);
         } else if (m_comm->isConnected()) {
             m_timeStatusTimer.stop();
-            m_timeSyncLabel->setText(QStringLiteral("时间同步: 设备不支持"));
+            m_timeSyncLabel->setText(isLocalEdition()
+                ? QStringLiteral("时间基准: 本机系统时钟")
+                : QStringLiteral("时间同步: 设备不支持"));
         }
         if (!m_scopeTriggerPolicyChosen) m_scopeAutoTrigger = m_comm->supportsAutoForce();
         updateTriggerControls();
@@ -1348,6 +1365,7 @@ MainWindow::~MainWindow()
     if (m_measurementWorker.isRunning()) m_measurementWorker.waitForFinished();
     ++m_autoSetGeneration;
     if (m_autoSetWatcher.isRunning()) m_autoSetWatcher.waitForFinished();
+    if (m_comm) m_comm->disconnect(this);
     m_acqController->stop();
     m_comm->disconnectFromDevice();
     m_paramPanel->clearBinding();
@@ -1398,16 +1416,16 @@ const QVector<SmbShareEntry> &MainWindow::remoteShares() const
     return m_storageController->remoteShares();
 }
 
-void MainWindow::onConnectionStateChanged(TcpCommManager::ConnState state)
+void MainWindow::onConnectionStateChanged(ScopeDeviceBackend::ConnState state)
 {
     updateConnectionUI(state);
     updateTriggerControls();
-    if (state != TcpCommManager::Connected) {
+    if (state != ScopeDeviceBackend::Connected) {
         m_reconfigureTimer.stop();
         m_trigWaitHoldoffTimer.stop();
         resetBoardCapsToDefault();
     }
-    if (state != TcpCommManager::Connected && m_repeatCapture) {
+    if (state != ScopeDeviceBackend::Connected && m_repeatCapture) {
         m_repeatCapture = false;
         if (m_repeatTimer.isActive()) {
             m_repeatTimer.stop();
@@ -1415,8 +1433,37 @@ void MainWindow::onConnectionStateChanged(TcpCommManager::ConnState state)
         }
     }
 
+    if (isLocalEdition()) {
+        switch (state) {
+        case ScopeDeviceBackend::Connected: {
+            const QString msg = m_comm->backendStatusText().isEmpty()
+                ? QStringLiteral("本机采集卡已就绪") : m_comm->backendStatusText();
+            statusBar()->showMessage(msg, 4000);
+            appendLog(msg);
+            m_comm->sendQueryDeviceInfo();
+            m_comm->sendQueryTriggerOptions();
+            refreshDeviceStorageInfo(false);
+            break;
+        }
+        case ScopeDeviceBackend::Disconnected: {
+            const QString msg = m_comm->backendStatusText().isEmpty()
+                ? QStringLiteral("未检测到本地采集卡（离线回放/分析模式）") : m_comm->backendStatusText();
+            statusBar()->showMessage(msg, 5000);
+            appendLog(msg);
+            refreshDeviceStorageInfo(false);
+            break;
+        }
+        case ScopeDeviceBackend::Connecting:
+            statusBar()->showMessage(QStringLiteral("正在扫描本地 PCIe 采集卡..."), 2000);
+            break;
+        case ScopeDeviceBackend::Reconnecting:
+            break;
+        }
+        return;
+    }
+
     switch (state) {
-    case TcpCommManager::Connected:
+    case ScopeDeviceBackend::Connected:
         statusBar()->showMessage(QStringLiteral("设备已连接"), 3000);
         appendLog(QStringLiteral("设备连接成功"));
         if (!m_sharePath.isEmpty() && !sharePathMatchesHost(m_sharePath, m_deviceAddress)) {
@@ -1431,23 +1478,48 @@ void MainWindow::onConnectionStateChanged(TcpCommManager::ConnState state)
         refreshRemoteShares(m_deviceAddress);
         refreshDeviceStorageInfo(false);
         break;
-    case TcpCommManager::Disconnected:
+    case ScopeDeviceBackend::Disconnected:
         statusBar()->showMessage(QStringLiteral("设备已断开"), 3000);
         appendLog(QStringLiteral("设备已断开"));
         break;
-    case TcpCommManager::Connecting:
+    case ScopeDeviceBackend::Connecting:
         statusBar()->showMessage(QStringLiteral("正在连接设备..."), 2000);
         break;
-    case TcpCommManager::Reconnecting:
+    case ScopeDeviceBackend::Reconnecting:
         statusBar()->showMessage(QStringLiteral("设备连接断开，正在自动重连..."), 3000);
         appendLog(QStringLiteral("设备连接断开，正在自动重连..."));
         break;
     }
 }
 
-void MainWindow::updateConnectionUI(TcpCommManager::ConnState state)
+void MainWindow::updateConnectionUI(ScopeDeviceBackend::ConnState state)
 {
     if (!m_connStatusLabel) return;
+    if (isLocalEdition()) {
+        const bool connected = (state == ScopeDeviceBackend::Connected);
+        const bool scanning = (state == ScopeDeviceBackend::Connecting);
+        const QString statusTxt = connected ? QStringLiteral("● 本机就绪")
+            : (scanning ? QStringLiteral("● 扫描板卡中") : QStringLiteral("● 离线模式"));
+        const QString color = connected ? QStringLiteral("#4ADE80")
+            : (scanning ? QStringLiteral("#FBBF24") : QStringLiteral("#8FA6BF"));
+        m_connStatusLabel->setText(statusTxt);
+        m_connStatusLabel->setStyleSheet(QStringLiteral(
+            "color:%1; background:transparent; border:none; font-weight:600; font-size:11px; padding:0px 2px;")
+            .arg(color));
+        m_connButton->setText(QStringLiteral("重扫板卡"));
+        m_connButton->setToolTip(QStringLiteral("重新探测本机高速 4 路与低速 32 路采集卡"));
+        if (m_connSettingsBtn) {
+            const QString dir = QDir::toNativeSeparators(effectiveShareRoot());
+            const QString modeTag = m_hasBoardCaps
+                ? (m_boardCaps.board_id == FRAME_BOARD_ID_WD7104
+                    ? QStringLiteral("高速 4 路") : QStringLiteral("低速 %1 路").arg(m_deviceAnalogChannels))
+                : QStringLiteral("本地目录");
+            m_connSettingsBtn->setText(QStringLiteral("%1 ▾").arg(modeTag));
+            m_connSettingsBtn->setToolTip(QStringLiteral("点击选择本地录盘与回放根目录\n当前目录：%1").arg(dir));
+        }
+        return;
+    }
+
     struct StateInfo { const char *text; const char *color; };
     static const StateInfo kInfo[] = {
         {"未连接", "#8FA6BF"},
@@ -1456,8 +1528,8 @@ void MainWindow::updateConnectionUI(TcpCommManager::ConnState state)
         {"重连中", "#FBBF24"}
     };
     const int idx = qBound(0, static_cast<int>(state), 3);
-    const bool connected = (state == TcpCommManager::Connected);
-    const bool attempting = (state == TcpCommManager::Connecting || state == TcpCommManager::Reconnecting);
+    const bool connected = (state == ScopeDeviceBackend::Connected);
+    const bool attempting = (state == ScopeDeviceBackend::Connecting || state == ScopeDeviceBackend::Reconnecting);
     m_connStatusLabel->setText(QStringLiteral("● %1").arg(QString::fromUtf8(kInfo[idx].text)));
     m_connStatusLabel->setStyleSheet(QStringLiteral(
         "color:%1; background:transparent; border:none; font-weight:600; font-size:11px; padding:0px 2px;")
@@ -1483,12 +1555,26 @@ void MainWindow::updateConnectionUI(TcpCommManager::ConnState state)
 
 void MainWindow::onConnectBtnClicked()
 {
-    if (m_comm->connectionState() != TcpCommManager::Disconnected) m_comm->disconnectFromDevice();
+    if (isLocalEdition()) {
+        if (m_running) {
+            showStatusBarWarning(QStringLiteral("请先停止采集，再重新扫描本地板卡"), 3000);
+            return;
+        }
+        m_comm->rescanLocalBoards();
+        return;
+    }
+    if (m_comm->connectionState() != ScopeDeviceBackend::Disconnected) m_comm->disconnectFromDevice();
     else tryAutoConnect();
 }
 
 void MainWindow::tryAutoConnect()
 {
+    if (isLocalEdition()) {
+        m_acqController->setDeviceAddress(QStringLiteral("local"));
+        m_acqController->setSharePath(m_comm->localStorageRoot());
+        m_comm->connectToDevice(QHostAddress::LocalHost, 0);
+        return;
+    }
     QSettings settings;
     m_deviceAddress = settings.value(QStringLiteral("network/address"), m_deviceAddress).toString();
     m_devicePort = static_cast<quint16>(settings.value(QStringLiteral("network/port"), m_devicePort).toUInt());
@@ -1508,7 +1594,7 @@ void MainWindow::startStop()
     if (!m_running && m_remoteStandaloneActive && m_comm && m_comm->isConnected()) {
         m_comm->sendStopAcq();
         statusBar()->showMessage(QStringLiteral("已发送停止物理开关脱机录盘命令"), 3000);
-        QTimer::singleShot(150, m_comm, &TcpCommManager::sendQueryActiveCfg);
+        QTimer::singleShot(150, m_comm, &ScopeDeviceBackend::sendQueryActiveCfg);
         return;
     }
     if (m_running) {
@@ -5131,6 +5217,7 @@ bool MainWindow::sharePathMatchesHost(const QString &sharePath, const QString &h
 
 void MainWindow::refreshRemoteShares(const QString &hostOverride)
 {
+    if (isLocalEdition()) return;
     if (m_storageController)
         m_storageController->refreshRemoteShares(hostOverride);
 }
@@ -5176,7 +5263,7 @@ void MainWindow::applyConnectionAndShareSettings(const QString &address, quint16
     }
 
     if (forceConnect || endpointChanged || !m_comm->isConnected()) {
-        if (m_comm->connectionState() != TcpCommManager::Disconnected)
+        if (m_comm->connectionState() != ScopeDeviceBackend::Disconnected)
             m_comm->disconnectFromDevice();
         m_comm->connectToDevice(parsed, m_devicePort);
     }
@@ -5194,6 +5281,24 @@ void MainWindow::applyConnectionAndShareSettings(const QString &address, quint16
 
 void MainWindow::onNetworkSettingsClicked()
 {
+    if (isLocalEdition()) {
+        const QString currentDir = effectiveShareRoot();
+        const QString picked = QFileDialog::getExistingDirectory(
+            this, QStringLiteral("选择本地波形录盘与回放根目录"), currentDir);
+        if (picked.isEmpty()) return;
+        m_comm->setLocalStorageRoot(picked);
+        m_acqController->setSharePath(m_comm->localStorageRoot());
+        updateConnectionUI(m_comm->connectionState());
+        if (m_storageController) m_storageController->clearStorageInfo();
+        refreshDeviceStorageInfo(true);
+        if (m_stack->currentWidget() == m_replayPage &&
+            m_replayBrowser && m_replayBrowser->currentWidget() == m_recordPanel) {
+            openStoredRecordAt(effectiveShareRoot(), 0, false);
+        }
+        statusBar()->showMessage(
+            QStringLiteral("本地存储目录已切换为：%1").arg(QDir::toNativeSeparators(m_comm->localStorageRoot())), 4000);
+        return;
+    }
     const QString scanHost = m_storageController ? m_storageController->shareScanHost() : QString();
     ConnectionSettingsDialog dlg(m_deviceAddress, m_devicePort, m_sharePath,
                                  m_comm->connectionState(), remoteShares(), scanHost, this);
@@ -5214,6 +5319,7 @@ void MainWindow::onNetworkSettingsClicked()
 
 QString MainWindow::effectiveShareRoot() const
 {
+    if (isLocalEdition()) return m_comm ? m_comm->localStorageRoot() : QString();
     const QString share = m_sharePath.trimmed();
     if (!share.isEmpty()) return share;
     const QString address = m_deviceAddress.trimmed();

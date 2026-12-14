@@ -3,7 +3,7 @@
 #include "scope_dsp.h"
 #include "scope_thread_pools.h"
 
-#include "tcp_comm_manager.h"
+#include "scope_device_backend.h"
 #include "waveformmodel.h"
 #include "voltageconverter.h"
 
@@ -20,11 +20,11 @@ constexpr int kShareFinishTimeoutMs = 30000;
 constexpr int kCapturePreviewMs = 80;
 }
 
-AcquisitionController::AcquisitionController(TcpCommManager *comm, WaveformModel *model, QObject *parent)
+AcquisitionController::AcquisitionController(ScopeDeviceBackend *comm, WaveformModel *model, QObject *parent)
     : QObject(parent), m_comm(comm), m_model(model)
 {
     m_keepaliveTimer.setInterval(2000);
-    connect(&m_keepaliveTimer, &QTimer::timeout, m_comm, &TcpCommManager::sendKeepalive);
+    connect(&m_keepaliveTimer, &QTimer::timeout, m_comm, &ScopeDeviceBackend::sendKeepalive);
     m_softwareTriggerTimer.setSingleShot(true);
     m_softwareTriggerTimer.setTimerType(Qt::PreciseTimer);
     connect(&m_softwareTriggerTimer, &QTimer::timeout, this, [this]() {
@@ -39,12 +39,12 @@ AcquisitionController::AcquisitionController(TcpCommManager *comm, WaveformModel
     m_capturePreviewTimer.setSingleShot(true);
     m_capturePreviewTimer.setInterval(kCapturePreviewMs);
     connect(&m_capturePreviewTimer, &QTimer::timeout, this, &AcquisitionController::updateCapturePreview);
-    connect(m_comm, &TcpCommManager::commandResponse, this, &AcquisitionController::onCommandResponse);
-    connect(m_comm, &TcpCommManager::commandFailed, this, &AcquisitionController::onCommandFailed);
-    connect(m_comm, &TcpCommManager::uploadArrived, this, &AcquisitionController::onUploadArrived);
-    connect(m_comm, &TcpCommManager::previewDataArrived, this, &AcquisitionController::onPreviewDataArrived);
-    connect(m_comm, &TcpCommManager::triggeredAcqCompleted, this, &AcquisitionController::onAcquisitionDone);
-    connect(m_comm, &TcpCommManager::triggerEventReceived, this, [this](quint32 armId, quint8 event) {
+    connect(m_comm, &ScopeDeviceBackend::commandResponse, this, &AcquisitionController::onCommandResponse);
+    connect(m_comm, &ScopeDeviceBackend::commandFailed, this, &AcquisitionController::onCommandFailed);
+    connect(m_comm, &ScopeDeviceBackend::uploadArrived, this, &AcquisitionController::onUploadArrived);
+    connect(m_comm, &ScopeDeviceBackend::previewDataArrived, this, &AcquisitionController::onPreviewDataArrived);
+    connect(m_comm, &ScopeDeviceBackend::triggeredAcqCompleted, this, &AcquisitionController::onAcquisitionDone);
+    connect(m_comm, &ScopeDeviceBackend::triggerEventReceived, this, [this](quint32 armId, quint8 event) {
         if (m_state != State::Running || !isFinite() || !armId) return;
         m_armedTriggerId = event == FRAME_TRIGGER_EVENT_ARMED ? armId : 0;
         m_lastTriggerEvent = event;
@@ -54,7 +54,7 @@ AcquisitionController::AcquisitionController(TcpCommManager *comm, WaveformModel
             m_model->setExternalState(triggerEventText(event));
         emit forceTriggerAvailabilityChanged();
     });
-    connect(m_comm, &TcpCommManager::triggerRoundPublished, this, [this](quint64 recordId, quint32 round) {
+    connect(m_comm, &ScopeDeviceBackend::triggerRoundPublished, this, [this](quint64 recordId, quint32 round) {
         if (m_state != State::Running || !hasSmbRecord() || !isStoredTriggerRun() ||
             m_record.recordId != recordId || round <= m_record.notifiedRound) return;
         m_record.notifiedRound = round;
@@ -65,8 +65,8 @@ AcquisitionController::AcquisitionController(TcpCommManager *comm, WaveformModel
         }
         if (!m_sharePollTimer.isActive()) pollShare();
     });
-    connect(m_comm, &TcpCommManager::disconnected, this, &AcquisitionController::onDisconnected);
-    connect(m_comm, &TcpCommManager::connected, this, [this]() {
+    connect(m_comm, &ScopeDeviceBackend::disconnected, this, &AcquisitionController::onDisconnected);
+    connect(m_comm, &ScopeDeviceBackend::connected, this, [this]() {
         if (!hasSmbRecord() || m_sessionAddress != m_deviceAddress) return;
         if (m_state == State::Idle) resumeShareReading();
         if (m_state == State::Running) m_keepaliveTimer.start();

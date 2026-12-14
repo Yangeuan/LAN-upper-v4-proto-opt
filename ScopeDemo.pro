@@ -4,6 +4,10 @@ CONFIG   += c++14
 CONFIG   -= console
 
 TARGET = ScopeDemo
+local_pcie {
+    TARGET = ScopeLocal
+    DEFINES += SCOPE_EDITION_LOCAL=1
+}
 TEMPLATE = app
 
 DEFINES += QT_DEPRECATED_WARNINGS
@@ -21,6 +25,8 @@ msvc: QMAKE_CXXFLAGS += /utf-8
 INCLUDEPATH += \
     $$PWD/src \
     $$PWD/src/app \
+    $$PWD/src/backend \
+    $$PWD/src/local \
     $$PWD/src/network \
     $$PWD/src/core \
     $$PWD/src/storage \
@@ -42,6 +48,24 @@ SOURCES += \
     src/app/mainwindow_replay_io.cpp \
     src/app/workspace_preset_io.cpp \
     src/app/scope_thread_pools.cpp
+
+# --- backend: 采集后端抽象接口（网络版与本地直连版共用） ---
+HEADERS += \
+    src/backend/scope_device_backend.h
+
+SOURCES += \
+    src/backend/scope_device_backend.cpp
+
+# --- local: Windows / Linux 本机直连 PCIe 后端（高速 4 路 + 低速 32 路 + 本地 v2 录盘） ---
+HEADERS += \
+    src/local/local_v2_recorder.h \
+    src/local/pcie_driver_loader.h \
+    src/local/local_pcie_backend.h
+
+SOURCES += \
+    src/local/local_v2_recorder.cpp \
+    src/local/pcie_driver_loader.cpp \
+    src/local/local_pcie_backend.cpp
 
 # --- network: 通信协议帧定义、发现、TCP/UDP 与采集/存储控制 ---
 HEADERS += \

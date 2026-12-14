@@ -4,6 +4,7 @@
 #include "acquisition_controller.h"
 #include "connection_settings_dialog.h"
 #include "plotarea.h"
+#include "scope_device_backend.h"
 #include "scope_dsp.h"
 #include "serial_decoder.h"
 #include "spi_decoder.h"
@@ -77,13 +78,22 @@ public:
         ZenFullPlot
     };
 
-    explicit MainWindow(QWidget *parent = nullptr);
+    enum class Edition {
+        Network = 0,
+        LocalPcie
+    };
+
+    explicit MainWindow(QWidget *parent = nullptr, Edition edition = Edition::Network,
+                        ScopeDeviceBackend *injectedBackend = nullptr);
     ~MainWindow() override;
     static void applyIndustrialTheme(QApplication &app);
 
     // 公开检查与自动化验证接口
+    Edition edition() const { return m_edition; }
+    bool isLocalEdition() const { return m_edition == Edition::LocalPcie || (m_comm && m_comm->isLocalBackend()); }
     WaveformModel *model() const { return m_model; }
-    TcpCommManager *commManager() const { return m_comm; }
+    ScopeDeviceBackend *deviceBackend() const { return m_comm; }
+    TcpCommManager *commManager() const { return qobject_cast<TcpCommManager *>(m_comm); }
     AcquisitionController *acquisitionController() const { return m_acqController; }
     PlotArea *livePlotArea() const { return m_plotArea; }
     ParameterPanel *liveParamPanel() const { return m_paramPanel; }
@@ -200,7 +210,7 @@ private slots:
     void onWidgetCursorDragged(WaveformWidget *src, int cursorId, double ratioX, double ratioY);
     void onRefreshTimer();
     void syncRefreshTimerState();
-    void onConnectionStateChanged(TcpCommManager::ConnState state);
+    void onConnectionStateChanged(ScopeDeviceBackend::ConnState state);
     void onConnectBtnClicked();
     void tryAutoConnect();
 
@@ -308,7 +318,7 @@ private:
     int selectedScopeTrigPosPercent() const;
     void syncTriggerReferenceToPlots(bool snapViewport);
     bool activeHardwareCoversScopeView(int &outLen, int &outOff) const;
-    void updateConnectionUI(TcpCommManager::ConnState state);
+    void updateConnectionUI(ScopeDeviceBackend::ConnState state);
     void fillMeasureTable();
     void updateAcquisitionControls();
     void updateTriggerControls();
@@ -361,11 +371,12 @@ private:
     void syncTopConsoleGeometry();
     void syncTopConsoleCornerUi();
 
+    Edition m_edition = Edition::Network;
     WaveformModel *m_model = nullptr;
     WaveformModel *m_replayModel = nullptr;
     bool m_replayFileTriggerValid = false;
     WaveFileTrigger m_replayFileTrigger{};
-    TcpCommManager *m_comm = nullptr;
+    ScopeDeviceBackend *m_comm = nullptr;
     AcquisitionController *m_acqController = nullptr;
     ProtocolDecodeController *m_protocolController = nullptr;
     ProtocolErrorMonitor *m_errorMonitor = nullptr;

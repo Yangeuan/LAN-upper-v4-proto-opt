@@ -10,6 +10,7 @@
 #include <deque>
 #include <QPointer>
 #include "frame_def.h"
+#include "scope_device_backend.h"
 #include "waveformmodel.h"
 
 /**
@@ -20,127 +21,81 @@
  *   2. 内置自动重连：断线后每隔 reconnectIntervalMs 尝试重连
  *   3. 连接状态通过 connected() / disconnected() / connectionStateChanged() 信号通知上层
  */
-class TcpCommManager : public QObject
+class TcpCommManager : public ScopeDeviceBackend
 {
     Q_OBJECT
 public:
-    enum ConnState {
-        Disconnected = 0,
-        Connecting,
-        Connected,
-        Reconnecting
-    };
-    Q_ENUM(ConnState)
-
     explicit TcpCommManager(WaveformModel *model, QObject *parent = nullptr);
     ~TcpCommManager() override;
 
     // ---- 连接控制 ----
     /// 连接到设备（单端口）。started 后自动管理重连。
-    void connectToDevice(const QHostAddress &addr, quint16 port = FRAME_DEFAULT_PORT);
-    void disconnectFromDevice();
-    void expectPeerRestart(int delayMs = 3000);
-    bool isConnected() const { return m_state == Connected; }
-    QHostAddress peerAddress() const { return isConnected() && m_socket ? m_socket->peerAddress() : QHostAddress(); }
-    ConnState connectionState() const { return m_state; }
+    void connectToDevice(const QHostAddress &addr, quint16 port = FRAME_DEFAULT_PORT) override;
+    void disconnectFromDevice() override;
+    void expectPeerRestart(int delayMs = 3000) override;
+    bool isConnected() const override { return m_state == Connected; }
+    QHostAddress peerAddress() const override { return isConnected() && m_socket ? m_socket->peerAddress() : QHostAddress(); }
+    ConnState connectionState() const override { return m_state; }
 
     /// 设置自动重连参数
-    void setAutoReconnect(bool enabled) { m_autoReconnect = enabled; }
-    void setReconnectInterval(int ms) { m_reconnectIntervalMs = ms; }
-    void setConnectTimeout(int ms) { m_connectTimeoutMs = qMax(500, ms); }
-    void setHandshakeTimeout(int ms) { m_handshakeTimeoutMs = qMax(300, ms); }
-    void setHeartbeatInterval(int ms) { m_heartbeatIntervalMs = qMax(500, ms); m_heartbeatTimer.setInterval(m_heartbeatIntervalMs); }
-    void setDirectInterfaceBindEnabled(bool enabled) { m_directInterfaceBind = enabled; }
+    void setAutoReconnect(bool enabled) override { m_autoReconnect = enabled; }
+    void setReconnectInterval(int ms) override { m_reconnectIntervalMs = ms; }
+    void setConnectTimeout(int ms) override { m_connectTimeoutMs = qMax(500, ms); }
+    void setHandshakeTimeout(int ms) override { m_handshakeTimeoutMs = qMax(300, ms); }
+    void setHeartbeatInterval(int ms) override { m_heartbeatIntervalMs = qMax(500, ms); m_heartbeatTimer.setInterval(m_heartbeatIntervalMs); }
+    void setDirectInterfaceBindEnabled(bool enabled) override { m_directInterfaceBind = enabled; }
 
     // ---- 发送命令（异步，通过信号返回结果）----
-    void sendQueryIp();
-    void sendQueryDeviceInfo();
-    void sendQueryTriggerOptions();
-    bool supportsTimeSync() const { return m_supportsTimeSync; }
+    void sendQueryIp() override;
+    void sendQueryDeviceInfo() override;
+    void sendQueryTriggerOptions() override;
+    bool supportsTimeSync() const override { return m_supportsTimeSync; }
     static qint64 currentUtcEpochNs();
-    uint16_t sendSyncTime(const time_sync_req_t &request);
-    uint16_t sendQueryTimeStatus();
-    bool supportsAutoForce() const { return m_supportsAutoForce; }
-    bool supportsForceCapture() const { return m_supportsForceCapture; }
-    bool supportsLongCapture() const { return m_supportsLongCapture; }
-    bool supportsHardwareCoupling() const { return m_supportsHardwareCoupling; }
-    bool supportsExtTrigger() const { return m_supportsExtTrigger; }
-    bool supportsSmbPreview() const { return m_supportsSmbPreview; }
-    bool supportsBoardCaps() const { return m_supportsBoardCaps; }
-    void sendSetIp(const ip_config_t &cfg);
-    uint16_t sendQueryBoardCaps();
-    uint16_t sendSelectBoard(uint16_t boardId);
-    uint16_t sendSaveDefaultCfg();
-    uint16_t sendQueryActiveCfg();
-    uint16_t sendQueryHostTelemetry();
-    uint16_t sendHostControl(uint8_t action);
-    uint16_t sendSetSampleRateHz(uint32_t sampleRateHz);
-    uint16_t sendSetChFrontend(const ch_frontend_cfg_t &cfg);
-    uint16_t sendModuleCfg(const module_cfg_t &cfg, bool triggerEvents = false);
-    uint16_t sendStartAcq(bool force = false);
-    uint16_t sendStopAcq();
-    uint16_t sendSetChCfg(const ch_cfg_t &cfg);
-    uint16_t sendSetChCoupling(uint32_t acMask);
-    uint16_t sendSetTrigExt(const trig_ext_cfg_t &cfg);
-    uint16_t sendSetUploadMask(uint32_t chMask);
-    uint16_t sendSetSmbPreview(uint32_t previewMask, uint16_t intervalMs = 50, uint16_t maxPoints = 8192);
-    uint16_t sendSoftTrigger();
-    uint16_t sendForceTrigger(quint32 armId);
-    uint16_t sendSaveData(const save_cfg_t &cfg);
-    void setWaveformReceptionEnabled(bool enabled) { m_waveformEnabled = enabled; }
-    void setPreviewReceptionEnabled(bool enabled) { m_previewEnabled = enabled; }
-    uint16_t sendDeleteRecord(uint64_t recordId);
-    void sendQueryStorage();
-    void sendKeepalive();
-    void sendListRecords(uint64_t afterId, uint16_t maxCnt);
+    uint16_t sendSyncTime(const time_sync_req_t &request) override;
+    uint16_t sendQueryTimeStatus() override;
+    bool supportsAutoForce() const override { return m_supportsAutoForce; }
+    bool supportsForceCapture() const override { return m_supportsForceCapture; }
+    bool supportsLongCapture() const override { return m_supportsLongCapture; }
+    bool supportsHardwareCoupling() const override { return m_supportsHardwareCoupling; }
+    bool supportsExtTrigger() const override { return m_supportsExtTrigger; }
+    bool supportsSmbPreview() const override { return m_supportsSmbPreview; }
+    bool supportsBoardCaps() const override { return m_supportsBoardCaps; }
+    void sendSetIp(const ip_config_t &cfg) override;
+    uint16_t sendQueryBoardCaps() override;
+    uint16_t sendSelectBoard(uint16_t boardId) override;
+    uint16_t sendSaveDefaultCfg() override;
+    uint16_t sendQueryActiveCfg() override;
+    uint16_t sendQueryHostTelemetry() override;
+    uint16_t sendHostControl(uint8_t action) override;
+    uint16_t sendSetSampleRateHz(uint32_t sampleRateHz) override;
+    uint16_t sendSetChFrontend(const ch_frontend_cfg_t &cfg) override;
+    uint16_t sendModuleCfg(const module_cfg_t &cfg, bool triggerEvents = false) override;
+    uint16_t sendStartAcq(bool force = false) override;
+    uint16_t sendStopAcq() override;
+    uint16_t sendSetChCfg(const ch_cfg_t &cfg) override;
+    uint16_t sendSetChCoupling(uint32_t acMask) override;
+    uint16_t sendSetTrigExt(const trig_ext_cfg_t &cfg) override;
+    uint16_t sendSetUploadMask(uint32_t chMask) override;
+    uint16_t sendSetSmbPreview(uint32_t previewMask, uint16_t intervalMs = 50, uint16_t maxPoints = 8192) override;
+    uint16_t sendSoftTrigger() override;
+    uint16_t sendForceTrigger(quint32 armId) override;
+    uint16_t sendSaveData(const save_cfg_t &cfg) override;
+    void setWaveformReceptionEnabled(bool enabled) override { m_waveformEnabled = enabled; }
+    void setPreviewReceptionEnabled(bool enabled) override { m_previewEnabled = enabled; }
+    uint16_t sendDeleteRecord(uint64_t recordId) override;
+    void sendQueryStorage() override;
+    void sendKeepalive() override;
+    void sendListRecords(uint64_t afterId, uint16_t maxCnt) override;
     void sendDownloadFile(uint64_t recordId, uint32_t fileId,
-                          uint64_t offset, uint16_t maxBytes);
-    void sendTriggerAcq();
+                          uint64_t offset, uint16_t maxBytes) override;
+    void sendTriggerAcq() override;
 
     uint16_t nextSeq();
     void sendCommand(const QByteArray &frame);
 
     // ---- 统计 ----
-    quint64 totalPackets() const { return m_totalPackets; }
-    quint64 lostPackets() const { return m_lostPackets; }
-
-signals:
-    // 数据上传到达
-    void uploadArrived(uint32_t chMask, uint64_t firstPoint, uint64_t totalPoints,
-                      uint16_t pointCount);
-    void previewDataArrived(uint32_t chMask, uint64_t firstPoint, uint64_t totalPoints,
-                            uint16_t decim, uint16_t pointCount, uint8_t flags,
-                            uint8_t triggerEvent);
-
-    // 命令应答
-    void queryIpResponded(const ip_config_t &cfg);
-    void deviceInfoResponded(const device_info_t &info);
-    void boardCapsResponded(const board_caps_t &caps);
-    void activeCfgResponded(const active_cfg_resp_t &cfg);
-    void hostTelemetryResponded(const host_telemetry_t &telemetry);
-    void hostControlResponded(uint8_t action, int32_t status);
-    void timeSyncResponded(time_sync_resp_t response, qint64 received);
-    void timeStatusResponded(time_status_t status);
-    void triggerOptionsChanged();
-    void startAcqResponded(uint64_t recordId);
-    void storageInfoResponded(const storage_info_t &info);
-    void recordsListResponded(const QVector<record_ref_t> &records);
-    void commandFailed(uint16_t seq, int32_t status);
-
-    // 触发采集完成通知
-    void triggeredAcqCompleted(uint64_t recordId);
-    void triggerRoundPublished(quint64 recordId, quint32 round);
-    void triggerEventReceived(quint32 armId, quint8 event);
-    void recordStatsReceived(const record_stats_t &stats);
-
-    // 连接状态
-    void connected();
-    void disconnected();
-    void connectionStateChanged(ConnState state);
-    void errorOccurred(const QString &msg);
-
-    // 通用命令响应
-    void commandResponse(uint8_t cmd, uint16_t seq, const QByteArray &payload);
+    quint64 totalPackets() const override { return m_totalPackets; }
+    quint64 lostPackets() const override { return m_lostPackets; }
 
 private slots:
     void onSocketConnected();
@@ -252,9 +207,5 @@ private:
     quint64 m_totalPackets = 0;
     quint64 m_lostPackets = 0;
 };
-
-Q_DECLARE_METATYPE(board_caps_t)
-Q_DECLARE_METATYPE(active_cfg_resp_t)
-Q_DECLARE_METATYPE(host_telemetry_t)
 
 #endif // TCP_COMM_MANAGER_H
