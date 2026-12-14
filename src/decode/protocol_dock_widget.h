@@ -47,6 +47,7 @@ public:
     void syncSpiUi(const SpiDecoderConfig &cfg);
     SpiDecoderConfig spiConfig() const;
     void setSpiSignalInfo(double sampleRate, double measuredSclkHz, double samplesPerSclk);
+    void setBusOversampleInfo(ProtocolBusKind bus, double sampleRate);
     void setFullDecodeProgress(bool running, int percent, const QString &text = QString());
 
     void syncI2cUi(const I2cDecoderConfig &cfg);
@@ -78,6 +79,13 @@ public:
     QWidget *replayBox() const { return m_serReplayBox; }
     QWidget *liveMonitorBox() const { return m_liveMonitorBox; }
     QSplitter *splitter() const { return m_splitter; }
+    QCheckBox *serialModbusCheck() const { return m_serModbusCheck; }
+    QCheckBox *canDbcCheck() const { return m_canDbcCheck; }
+    QLineEdit *canDbcPathEdit() const { return m_canDbcPathEdit; }
+    QCheckBox *arinc429EngCheck() const { return m_a429EngCheck; }
+    QCheckBox *mil1553TxRuleCheck() const { return m_m1553TxRuleCheck; }
+    QCheckBox *monitorStopOnHitCheck() const { return m_monStopOnHitCheck; }
+    QLabel *oversampleLabelForBus(ProtocolBusKind bus) const;
 
 signals:
     void serialConfigChanged(const SerialDecoderConfig &cfg);
@@ -127,6 +135,7 @@ private:
     bool m_liveMode = true;
     bool m_recordReplay = false;
     ProtocolBusKind m_activeBus = ProtocolBusKind::Serial;
+    double m_lastKnownSampleRate = 0.0;
 
     QLabel *m_summaryLabel = nullptr;
     QPushButton *m_toggleCfgBtn = nullptr;
@@ -172,6 +181,7 @@ private:
     QPushButton *m_serRadixBtns[4]{};
     int m_serRadixIndex = 0;
     QDoubleSpinBox *m_serGapSpin = nullptr;
+    QCheckBox *m_serModbusCheck = nullptr;
     QCheckBox *m_serShowBusCheck = nullptr;
     QCheckBox *m_serShowThreshCheck = nullptr;
     QCheckBox *m_serShowDiffCheck = nullptr;
@@ -213,6 +223,7 @@ private:
     QWidget *m_i2cConfigBody = nullptr;
     QComboBox *m_i2cSclCombo = nullptr;
     QComboBox *m_i2cSdaCombo = nullptr;
+    QLabel *m_i2cOversampleLabel = nullptr;
     QDoubleSpinBox *m_i2cSclThreshSpin = nullptr;
     QDoubleSpinBox *m_i2cSdaThreshSpin = nullptr;
     QDoubleSpinBox *m_i2cHystSpin = nullptr;
@@ -227,10 +238,14 @@ private:
     QComboBox *m_canChACombo = nullptr;
     QComboBox *m_canChBCombo = nullptr;
     QComboBox *m_canBitrateCombo = nullptr;
+    QLabel *m_canOversampleLabel = nullptr;
     QDoubleSpinBox *m_canSamplePtSpin = nullptr;
     QDoubleSpinBox *m_canThreshSpin = nullptr;
     QDoubleSpinBox *m_canHystSpin = nullptr;
     QCheckBox *m_canInvertCheck = nullptr;
+    QCheckBox *m_canDbcCheck = nullptr;
+    QLineEdit *m_canDbcPathEdit = nullptr;
+    QPushButton *m_canDbcBrowseBtn = nullptr;
     QComboBox *m_canRadixCombo = nullptr;
     QCheckBox *m_canShowBusCheck = nullptr;
     QCheckBox *m_canShowThreshCheck = nullptr;
@@ -241,10 +256,12 @@ private:
     QComboBox *m_a429ChACombo = nullptr;
     QComboBox *m_a429ChBCombo = nullptr;
     QComboBox *m_a429BitrateCombo = nullptr;
+    QLabel *m_a429OversampleLabel = nullptr;
     QDoubleSpinBox *m_a429HighThreshSpin = nullptr;
     QDoubleSpinBox *m_a429LowThreshSpin = nullptr;
     QDoubleSpinBox *m_a429HystSpin = nullptr;
     QComboBox *m_a429ParityCombo = nullptr;
+    QCheckBox *m_a429EngCheck = nullptr;
     QComboBox *m_a429RadixCombo = nullptr;
     QCheckBox *m_a429ShowBusCheck = nullptr;
     QCheckBox *m_a429ShowThreshCheck = nullptr;
@@ -255,9 +272,11 @@ private:
     QComboBox *m_m1553ChACombo = nullptr;
     QComboBox *m_m1553ChBCombo = nullptr;
     QComboBox *m_m1553BitrateCombo = nullptr;
+    QLabel *m_m1553OversampleLabel = nullptr;
     QDoubleSpinBox *m_m1553HighThreshSpin = nullptr;
     QDoubleSpinBox *m_m1553LowThreshSpin = nullptr;
     QDoubleSpinBox *m_m1553HystSpin = nullptr;
+    QCheckBox *m_m1553TxRuleCheck = nullptr;
     QComboBox *m_m1553RadixCombo = nullptr;
     QCheckBox *m_m1553ShowBusCheck = nullptr;
     QCheckBox *m_m1553ShowThreshCheck = nullptr;
@@ -286,6 +305,9 @@ private:
     QWidget *m_monSpiFilterWrap = nullptr;
     QCheckBox *m_monIncompleteCheck = nullptr;
     QCheckBox *m_monGlitchCheck = nullptr;
+    QWidget *m_monGenericFilterWrap = nullptr;
+    QCheckBox *m_monGenericErrCheck = nullptr;
+    QCheckBox *m_monStopOnHitCheck = nullptr;
     QLineEdit *m_monHexEdit = nullptr;
     QCheckBox *m_monSaveAllChCheck = nullptr;
     QLineEdit *m_monDirEdit = nullptr;

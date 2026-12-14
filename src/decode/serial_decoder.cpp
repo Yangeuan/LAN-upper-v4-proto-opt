@@ -180,6 +180,48 @@ QString SerialDecodeResult::formatPacketAscii(quint64 idx, int maxFrames) const
     return {};
 }
 
+QString SerialDecodeResult::formatPacketModbus(quint64 idx, bool *outCrcError) const
+{
+    if (outCrcError) *outCrcError = false;
+    QVector<quint8> bytes;
+    if (store) {
+        CompactSerialPacket p{};
+        if (!store->readPacket(idx, p) || p.frameCount == 0)
+            return {};
+        const quint64 limit = std::min<quint64>(p.frameCount, 260ULL);
+        bytes.reserve(int(limit));
+        const quint64 totalF = store->frameCount();
+        quint64 cursor = p.firstFrameIdx;
+        std::vector<CompactSerialFrame> chunk(256);
+        while (quint64(bytes.size()) < limit && cursor < totalF) {
+            const quint64 got = store->readFrames(cursor, std::min<quint64>(256ULL, totalF - cursor), chunk.data());
+            if (got == 0) break;
+            bool pastEnd = false;
+            for (quint64 i = 0; i < got && quint64(bytes.size()) < limit; ++i) {
+                const auto &cf = chunk[size_t(i)];
+                if (cf.startSample > p.endSample) { pastEnd = true; break; }
+                if (cf.busId != p.busId) continue;
+                bytes.append(static_cast<quint8>(cf.value & 0xFFu));
+            }
+            if (pastEnd) break;
+            cursor += got;
+        }
+        return SerialDecoder::formatModbusRtuPacket(bytes, outCrcError);
+    }
+    if (idx >= quint64(packets.size()))
+        return {};
+    const auto &pkt = packets.at(int(idx));
+    const int limit = qMin(pkt.frameCount, 260);
+    bytes.reserve(limit);
+    for (int i = pkt.firstFrameIdx; i < frames.size() && bytes.size() < limit; ++i) {
+        const auto &fr = frames.at(i);
+        if (fr.startTimeMs > pkt.endTimeMs + 1e-6) break;
+        if (fr.busId != pkt.busId) continue;
+        bytes.append(static_cast<quint8>(fr.value & 0xFFu));
+    }
+    return SerialDecoder::formatModbusRtuPacket(bytes, outCrcError);
+}
+
 void SerialBusStreamDecoder::begin(int busId, const SerialDecoderConfig &cfg,
                                    double sampleRate, double baseTimeMs)
 {
@@ -1517,10 +1559,132 @@ int estimateBaudRate(const QVector<double> &samples, double sampleRate,
     return bestRelErr <= 0.12 ? bestStd : qRound(rawBaud);
 }
 
+quint16 computeModbusCrc16(const quint8 *data, int len)
+{
+    quint16 crc = 0xFFFFu;
+    if (!data || len <= 0) return crc;
+    for (int i = 0; i < len; ++i) {
+        crc ^= quint16(data[i]);
+        for (int b = 0; b < 8; ++b) {
+            if (crc & 0x0001u)
+                crc = quint16((crc >> 1) ^ 0xA001u);
+            else
+                crc = quint16(crc >> 1);
+        }
+    }
+    return crc;
+}
+
+QString formatModbusRtuPacket(const QVector<quint8> &bytes, bool *outCrcError)
+{
+    if (outCrcError) *outCrcError = false;
+    const int n = bytes.size();
+    if (n < 4) {
+        if (n > 0 && outCrcError) *outCrcError = true;
+        return n > 0 ? QStringLiteral("Modbus 短帧(%1B < 4B)").arg(n) : QString();
+    }
+
+    const quint16 calcCrc = computeModbusCrc16(bytes.constData(), n - 2);
+    const quint16 rxCrc = quint16(bytes.at(n - 2)) | (quint16(bytes.at(n - 1)) << 8);
+    const bool crcOk = (calcCrc == rxCrc);
+    if (!crcOk && outCrcError) *outCrcError = true;
+
+    const quint8 addr = bytes.at(0);
+    const quint8 fc = bytes.at(1);
+    const QString slaveStr = (addr == 0)
+        ? QStringLiteral("广播#0")
+        : QStringLiteral("从站#%1").arg(addr);
+
+    auto hex8 = [](quint8 v) -> QString {
+        return QStringLiteral("0x") + QStringLiteral("%1").arg(v, 2, 16, QLatin1Char('0')).toUpper();
+    };
+    auto hex16 = [](quint16 v) -> QString {
+        return QStringLiteral("0x") + QStringLiteral("%1").arg(v, 4, 16, QLatin1Char('0')).toUpper();
+    };
+
+    QString body;
+    if (fc & 0x80u) {
+        const quint8 baseFc = fc & 0x7Fu;
+        const quint8 exc = (n >= 5) ? bytes.at(2) : 0;
+        QString excName;
+        switch (exc) {
+        case 0x01: excName = QStringLiteral("非法功能码"); break;
+        case 0x02: excName = QStringLiteral("非法数据地址"); break;
+        case 0x03: excName = QStringLiteral("非法数据值"); break;
+        case 0x04: excName = QStringLiteral("从站设备故障"); break;
+        case 0x05: excName = QStringLiteral("确认处理中"); break;
+        case 0x06: excName = QStringLiteral("从站忙"); break;
+        default:   excName = QStringLiteral("异常%1").arg(hex8(exc)); break;
+        }
+        body = QStringLiteral("[异常 FC=%1] %2").arg(hex8(baseFc), excName);
+    } else {
+        auto rd16 = [&](int off) -> quint16 {
+            return (quint16(bytes.at(off)) << 8) | quint16(bytes.at(off + 1));
+        };
+        QString fcName;
+        switch (fc) {
+        case 0x01: fcName = QStringLiteral("01 读线圈"); break;
+        case 0x02: fcName = QStringLiteral("02 读离散输入"); break;
+        case 0x03: fcName = QStringLiteral("03 读保持寄存器"); break;
+        case 0x04: fcName = QStringLiteral("04 读输入寄存器"); break;
+        case 0x05: fcName = QStringLiteral("05 写单线圈"); break;
+        case 0x06: fcName = QStringLiteral("06 写单寄存器"); break;
+        case 0x0F: fcName = QStringLiteral("0F 写多线圈"); break;
+        case 0x10: fcName = QStringLiteral("10 写多寄存器"); break;
+        default:   fcName = QStringLiteral("FC=%1").arg(hex8(fc)); break;
+        }
+
+        if (fc >= 0x01 && fc <= 0x04) {
+            const quint8 byteCnt = bytes.at(2);
+            if (n >= 5 && int(byteCnt) == n - 5 && !(n == 8 && byteCnt != 3)) {
+                QStringList vals;
+                if (fc == 0x03 || fc == 0x04) {
+                    for (int k = 0; k + 1 < int(byteCnt) && vals.size() < 4; k += 2) {
+                        const quint16 rv = rd16(3 + k);
+                        vals << QStringLiteral("%1(%2)").arg(hex16(rv)).arg(rv);
+                    }
+                    if (byteCnt > 8) vals << QStringLiteral("…");
+                } else {
+                    for (int k = 0; k < int(byteCnt) && vals.size() < 4; ++k) {
+                        vals << hex8(bytes.at(3 + k));
+                    }
+                }
+                body = QStringLiteral("[%1] 响应 %2B (%3)").arg(fcName).arg(byteCnt).arg(vals.join(QLatin1Char(' ')));
+            } else if (n == 8) {
+                body = QStringLiteral("[%1] 请求 起始=%2 数量=%3")
+                    .arg(fcName, hex16(rd16(2)))
+                    .arg(rd16(4));
+            } else {
+                body = QStringLiteral("[%1] %2B").arg(fcName).arg(n);
+            }
+        } else if ((fc == 0x05 || fc == 0x06) && n == 8) {
+            body = QStringLiteral("[%1] 地址=%2 值=%3")
+                .arg(fcName, hex16(rd16(2)), hex16(rd16(4)));
+        } else if ((fc == 0x0F || fc == 0x10) && n == 8) {
+            body = QStringLiteral("[%1] 响应 起始=%2 数量=%3")
+                .arg(fcName, hex16(rd16(2)))
+                .arg(rd16(4));
+        } else if ((fc == 0x0F || fc == 0x10) && n >= 9) {
+            body = QStringLiteral("[%1] 请求 起始=%2 数量=%3 (%4B)")
+                .arg(fcName, hex16(rd16(2)))
+                .arg(rd16(4))
+                .arg(bytes.at(6));
+        } else {
+            body = QStringLiteral("[%1] %2B").arg(fcName).arg(n);
+        }
+    }
+
+    const QString crcTag = crcOk
+        ? QStringLiteral("CRC=OK")
+        : QStringLiteral("CRC错(收%1!=算%2)").arg(hex16(rxCrc), hex16(calcCrc));
+    return QStringLiteral("%1 %2 | %3").arg(slaveStr, body, crcTag);
+}
+
 QVector<SerialDecodedPacket> buildPackets(const QVector<SerialDecodedFrame> &frames,
                                           int baudRate, int dataBits,
                                           SerialParity parity, double stopBits,
-                                          double packetGapChars)
+                                          double packetGapChars,
+                                          bool decodeModbusRtu)
 {
     QVector<SerialDecodedPacket> packets;
     if (frames.isEmpty()) return packets;
@@ -1536,6 +1700,25 @@ QVector<SerialDecodedPacket> buildPackets(const QVector<SerialDecodedFrame> &fra
 
     auto finalizePacket = [&](SerialDecodedPacket &pkt) {
         pkt.hexText = pkt.hexText.trimmed();
+        if (decodeModbusRtu && pkt.frameCount > 0) {
+            QVector<quint8> mbBytes;
+            mbBytes.reserve(qMin(pkt.frameCount, 260));
+            for (int fi = pkt.firstFrameIdx; fi < frames.size() && mbBytes.size() < pkt.frameCount; ++fi) {
+                const auto &fr = frames.at(fi);
+                if (fr.busId != pkt.busId) continue;
+                mbBytes.append(static_cast<quint8>(fr.value & 0xFFu));
+                if (mbBytes.size() >= 260) break;
+            }
+            bool crcErr = false;
+            pkt.asciiText = formatModbusRtuPacket(mbBytes, &crcErr);
+            if (crcErr) {
+                ++pkt.errorCount;
+                pkt.statusText = (pkt.errorCount == 1)
+                    ? QStringLiteral("Modbus CRC错")
+                    : QStringLiteral("%1 处错误 (含CRC)").arg(pkt.errorCount);
+                return;
+            }
+        }
         if (pkt.errorCount == 0) pkt.statusText = QStringLiteral("正常");
         else pkt.statusText = QStringLiteral("%1 处错误").arg(pkt.errorCount);
     };
@@ -1650,7 +1833,8 @@ SerialDecodeResult decodeBuffer(const SerialDecoderConfig &cfg,
     }
 
     res.packets = buildPackets(res.frames, cfg.baudRate, cfg.dataBits,
-                               cfg.parity, cfg.stopBits, cfg.packetGapChars);
+                               cfg.parity, cfg.stopBits, cfg.packetGapChars,
+                               cfg.decodeModbusRtu);
     return res;
 }
 
@@ -1873,7 +2057,8 @@ SerialDecodeResult decodeRawCapture(
     }
 
     res.packets = buildPackets(res.frames, cfg.baudRate, cfg.dataBits,
-                               cfg.parity, cfg.stopBits, cfg.packetGapChars);
+                               cfg.parity, cfg.stopBits, cfg.packetGapChars,
+                               cfg.decodeModbusRtu);
     return res;
 }
 

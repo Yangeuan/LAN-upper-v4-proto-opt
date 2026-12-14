@@ -60,6 +60,7 @@ public:
     void setArinc429Config(const Arinc429DecoderConfig &cfg, bool syncPanels = true);
     const Mil1553DecoderConfig &mil1553Config() const { return m_mil1553Config; }
     void setMil1553Config(const Mil1553DecoderConfig &cfg, bool syncPanels = true);
+    GenericBusFullConfig currentGenericBusFullConfig() const;
 
     bool isActiveBusEnabled() const;
     void setActiveBusEnabled(bool enabled, bool syncPanels = true);
@@ -81,6 +82,7 @@ public:
 
 signals:
     void statusMessage(const QString &message, int timeoutMs);
+    void softTriggerHit(ProtocolBusKind bus, double startTimeMs, double endTimeMs, int frameIndex, const QString &summary);
 
 private:
     struct DecodeParamKey {
@@ -100,6 +102,7 @@ private:
         double hysteresisV = 0.20;
         bool invertLogic = false;
         double packetGapChars = 3.5;
+        bool decodeModbusRtu = false;
 
         bool operator==(const DecodeParamKey &o) const;
         static DecodeParamKey fromConfig(const SerialDecoderConfig &cfg);
@@ -117,6 +120,7 @@ private:
         double thresholdV = 1.65;
         double hysteresisV = 0.20;
         int radix = 0;
+        bool decodeModbusRtu = false;
         bool showBusOverlay = true;
         bool showDiffTrace = true;
         bool showThresholdLine = false;
@@ -239,6 +243,19 @@ private:
         quint64 generationId = 0;
     };
 
+    struct BusPinnedRecordCache {
+        bool valid = false;
+        ProtocolBusKind bus = ProtocolBusKind::I2c;
+        QString directory;
+        quint64 recordId = 0;
+        quint32 round = 0;
+        quint64 totalPoints = 0;
+        double triggerMs = 0.0;
+        QString cacheKey;
+        BusDecodeResult result;
+        quint64 generationId = 0;
+    };
+
     struct ActiveFullJob {
         bool running = false;
         ProtocolBusKind bus = ProtocolBusKind::Serial;
@@ -252,6 +269,8 @@ private:
         std::shared_ptr<std::atomic_bool> cancel;
         SerialDecoderConfig serCfg;
         SpiDecoderConfig spiCfg;
+        GenericBusFullConfig busCfg;
+        QString busCacheKey;
         DecodeParamKey serParamKey;
         SpiDecodeParamKey spiParamKey;
         std::array<double, 4> chScaleFingerprints{};
@@ -275,6 +294,9 @@ private:
                              bool forcePush = false);
     void pushGenericBusResultToSide(int sideIdx, ProtocolBusKind bus, bool enabled,
                                     const BusDecodeResult &res);
+    void checkSoftTriggerOnLiveSerial(const SerialDecoderConfig &cfg, const SerialDecodeResult &res);
+    void checkSoftTriggerOnLiveSpi(const SpiDecoderConfig &cfg, const SpiDecodeResult &res);
+    void checkSoftTriggerOnLiveBus(ProtocolBusKind bus, const BusDecodeResult &res);
     QList<int> requiredChannels(const SerialDecoderConfig &cfg) const;
     QList<int> requiredSpiChannels(const SpiDecoderConfig &cfg) const;
 
@@ -309,6 +331,7 @@ private:
 
     SpiWindowCacheEntry m_spiWindowCache[2]; // 0 = live, 1 = replay
     SpiPinnedRecordCache m_spiPinnedRecord;
+    BusPinnedRecordCache m_busPinnedRecord;
     SpiUiPushSignature m_spiLastUiPush[2];
     std::array<double, 4> m_spiInFlightChFp{};
     int m_spiInFlightAcqMode = 0;

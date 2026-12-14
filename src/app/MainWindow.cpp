@@ -3310,9 +3310,21 @@ void MainWindow::selectDecodeBus(DecodeBus bus, const QString &label)
         default:                  kind = ProtocolBusKind::Serial; break;
         }
         m_protocolController->setActiveBus(kind, true);
-        if (m_errorMonitor && m_errorMonitor->isRunning() &&
-            (kind == ProtocolBusKind::Serial || kind == ProtocolBusKind::Spi)) {
-            m_errorMonitor->updateProtocolConfig(kind, m_protocolController->config(), m_protocolController->spiConfig());
+        if (m_protocolDockWidget && (!m_stack || m_stack->currentWidget() == m_livePage)) {
+            const double sr = selectedSampleRateHz();
+            if (sr > 0.0) {
+                if (kind == ProtocolBusKind::Serial)
+                    m_protocolDockWidget->setSerialOversampleInfo(sr, m_protocolController->config().baudRate);
+                else if (isGenericBusKind(kind))
+                    m_protocolDockWidget->setBusOversampleInfo(kind, sr);
+            }
+        }
+        if (m_errorMonitor && m_errorMonitor->isRunning()) {
+            m_errorMonitor->updateProtocolConfig(
+                kind,
+                m_protocolController->config(),
+                m_protocolController->spiConfig(),
+                m_protocolController->currentGenericBusFullConfig());
         }
     }
     m_protocolDock->show();

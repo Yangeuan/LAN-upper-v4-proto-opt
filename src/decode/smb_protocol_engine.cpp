@@ -2848,4 +2848,539 @@ SpiDecodeResult decodeSpiRecording(
     return res;
 }
 
+// ============================================================================
+// 通用四总线（I²C / CAN / ARINC 429 / MIL-STD-1553B）全记录流式外存引擎
+// ============================================================================
+
+namespace {
+
+void materializeGenericBusLegacyVectors(BusDecodeResult &res)
+{
+    if (!res.store) return;
+    const quint64 n = res.store->frameCount();
+    if (n == 0 || n > kMaterializeLimit) return;
+    res.frames.clear();
+    res.frames.reserve(int(n));
+    for (quint64 i = 0; i < n; ++i)
+        res.frames.append(res.frameAt(i));
+}
+
+QVector<SegmentPlan> buildGenericBusActivityPlan(
+    const SmbReplayRecording &record,
+    const GenericBusFullConfig &cfg,
+    const std::array<SerialDecoder::ChannelScaling, 32> &scaling,
+    double sampleRate,
+    bool isNet,
+    const std::atomic_bool *cancel)
+{
+    const int nSeg = record.segments.size();
+    QVector<SegmentPlan> plans(nSeg);
+    if (nSeg == 0) return plans;
+
+    const int chA = cfg.primaryChannel();
+    const int chB = cfg.secondaryChannel();
+    const quint32 fileMask = record.info.channelMask;
+    const bool hasB = (chB >= 0 && chB < 32 && ((fileMask & (1u << chB)) != 0));
+    quint32 wantedMask = (chA >= 0 && chA < 32) ? (1u << chA) : 0u;
+    if (hasB) wantedMask |= (1u << chB);
+
+    double estBitrate = 100000.0;
+    if (cfg.bus == ProtocolBusKind::Can) estBitrate = qMax(5000, cfg.can.bitrate);
+    else if (cfg.bus == ProtocolBusKind::Arinc429) estBitrate = qMax(1000, cfg.a429.bitrate);
+    else if (cfg.bus == ProtocolBusKind::Mil1553) estBitrate = qMax(100000, cfg.m1553.bitrate);
+    const double spb = qMax(2.0, sampleRate / estBitrate);
+    const quint32 margin = qBound<quint32>(4096u, quint32(std::ceil(spb * 512.0)), 65536u);
+
+    auto scanOneSeg = [&](int s) {
+        if (isCancelled(cancel)) return;
+        const SmbReplaySegment &seg = record.segments.at(s);
+        SegmentPlan &pl = plans[s];
+        if (seg.pointCount == 0) return;
+
+        quint32 bucketPts = 0, bucketCnt = 0;
+        QVector<QVector<qint16>> mm;
+        if (!readSegmentOverviewChannels(record, seg, wantedMask, bucketPts, bucketCnt, mm) ||
+            bucketPts == 0 || bucketCnt == 0 ||
+            chA < 0 || chA >= mm.size() || mm.at(chA).size() < int(bucketCnt * 2u) ||
+            (hasB && (chB >= mm.size() || mm.at(chB).size() < int(bucketCnt * 2u)))) {
+            pl.hasOvw = false;
+            pl.fullyActive = true;
+            pl.spans.append(ActiveSpan{0u, seg.pointCount});
+            return;
+        }
+
+        pl.hasOvw = true;
+        const qint16 *pA = mm.at(chA).constData();
+        const qint16 *pB = hasB ? mm.at(chB).constData() : nullptr;
+
+        auto bucketStrictIdle = [&](quint32 b) -> bool {
+            double aLo = 0.0, aHi = 0.0;
+            bucketVoltageBounds(pA[b * 2u], pA[b * 2u + 1u], scaling[size_t(chA)], aLo, aHi);
+            double bLo = 0.0, bHi = 0.0;
+            if (pB)
+                bucketVoltageBounds(pB[b * 2u], pB[b * 2u + 1u], scaling[size_t(chB)], bLo, bHi);
+
+            switch (cfg.bus) {
+            case ProtocolBusKind::I2c: {
+                if (!pB) return false;
+                const double h = 0.5 * qMax(0.0, cfg.i2c.hysteresisV);
+                return (aLo >= cfg.i2c.sclThreshV + h) && (bLo >= cfg.i2c.sdaThreshV + h);
+            }
+            case ProtocolBusKind::Can: {
+                const double h = 0.5 * qMax(0.0, cfg.can.hysteresisV);
+                const double sigLo = pB ? (aLo - bHi) : aLo;
+                const double sigHi = pB ? (aHi - bLo) : aHi;
+                return cfg.can.invertLogic ? (sigHi <= cfg.can.thresholdV - h)
+                                           : (sigLo >= cfg.can.thresholdV + h);
+            }
+            case ProtocolBusKind::Arinc429: {
+                const double sigLo = pB ? (aLo - bHi) : aLo;
+                const double sigHi = pB ? (aHi - bLo) : aHi;
+                return (sigHi < cfg.a429.highThreshV) && (sigLo > cfg.a429.lowThreshV);
+            }
+            case ProtocolBusKind::Mil1553:
+            default: {
+                const double sigLo = pB ? (aLo - bHi) : aLo;
+                const double sigHi = pB ? (aHi - bLo) : aHi;
+                return (sigHi < cfg.m1553.highThreshV) && (sigLo > cfg.m1553.lowThreshV);
+            }
+            }
+        };
+
+        bool inRun = false;
+        quint32 runStart = 0;
+        for (quint32 b = 0; b < bucketCnt; ++b) {
+            const bool active = !bucketStrictIdle(b);
+            const quint32 bStart = quint32(qMin<quint64>(seg.pointCount, quint64(b) * bucketPts));
+            const quint32 bEnd   = quint32(qMin<quint64>(seg.pointCount, quint64(b + 1u) * bucketPts));
+            if (active) {
+                if (!inRun) {
+                    inRun = true;
+                    runStart = (bStart > margin) ? (bStart - margin) : 0u;
+                }
+            } else if (inRun) {
+                const quint32 runEnd = quint32(qMin<quint64>(seg.pointCount, quint64(bStart) + margin));
+                pl.spans.append(ActiveSpan{runStart, runEnd});
+                inRun = false;
+            }
+            if (b + 1u == bucketCnt && inRun) {
+                const quint32 runEnd = quint32(qMin<quint64>(seg.pointCount, quint64(bEnd) + margin));
+                pl.spans.append(ActiveSpan{runStart, runEnd});
+                inRun = false;
+            }
+        }
+        const quint64 covered = quint64(bucketCnt) * quint64(bucketPts);
+        if (covered < quint64(seg.pointCount)) {
+            const quint32 tailStart = (covered > margin) ? quint32(covered - margin) : 0u;
+            pl.spans.append(ActiveSpan{tailStart, seg.pointCount});
+        }
+    };
+
+    const int nWorkers = (!isNet && nSeg >= 16)
+        ? qBound(2, int(std::thread::hardware_concurrency()), 4) : 1;
+    if (nWorkers <= 1) {
+        for (int s = 0; s < nSeg; ++s) scanOneSeg(s);
+    } else {
+        std::atomic<int> nextSeg{0};
+        std::vector<std::thread> threads;
+        threads.reserve(size_t(nWorkers));
+        for (int w = 0; w < nWorkers; ++w) {
+            threads.emplace_back([&]() {
+                setWorkerLowPriority();
+                for (;;) {
+                    if (isCancelled(cancel)) break;
+                    const int s = nextSeg.fetch_add(1, std::memory_order_relaxed);
+                    if (s >= nSeg) break;
+                    scanOneSeg(s);
+                }
+            });
+        }
+        for (auto &t : threads) t.join();
+    }
+
+    propagateMarginsAndSummarize(record, plans, margin, false);
+    return plans;
+}
+
+} // namespace
+
+QString computeGenericBusCacheKey(
+    const SmbReplayRecording &record,
+    const GenericBusFullConfig &cfg,
+    const std::array<SerialDecoder::ChannelScaling, 32> &scaling)
+{
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    hashString(h, QStringLiteral("WD_GENERIC_BUS_V1"));
+    hashString(h, QFileInfo(record.info.directory).canonicalFilePath());
+    hashVal(h, record.info.recordId);
+    hashVal(h, record.round);
+    hashVal(h, record.totalPoints);
+    hashVal(h, record.info.effectiveSampleRateHz());
+    hashVal(h, int(record.segments.size()));
+    if (!record.segments.isEmpty()) {
+        const QFileInfo fiFirst(record.segments.first().filePath);
+        const QFileInfo fiLast(record.segments.last().filePath);
+        hashVal(h, fiFirst.size());
+        hashVal(h, fiLast.size());
+        hashVal(h, fiLast.lastModified().toMSecsSinceEpoch());
+    }
+
+    const int bKind = int(cfg.bus);
+    hashVal(h, bKind);
+    const int chA = cfg.primaryChannel();
+    const int chB = cfg.secondaryChannel();
+    hashVal(h, chA);
+    hashVal(h, chB);
+    if (chA >= 0 && chA < 32) {
+        hashVal(h, effectiveScale(scaling[size_t(chA)]));
+        hashVal(h, scaling[size_t(chA)].offset);
+    }
+    if (chB >= 0 && chB < 32) {
+        hashVal(h, effectiveScale(scaling[size_t(chB)]));
+        hashVal(h, scaling[size_t(chB)].offset);
+    }
+
+    switch (cfg.bus) {
+    case ProtocolBusKind::I2c:
+        hashVal(h, cfg.i2c.sclThreshV);
+        hashVal(h, cfg.i2c.sdaThreshV);
+        hashVal(h, cfg.i2c.hysteresisV);
+        hashVal(h, cfg.i2c.includeRwInAddress);
+        hashVal(h, int(cfg.i2c.radix));
+        break;
+    case ProtocolBusKind::Can:
+        hashVal(h, cfg.can.differential);
+        hashVal(h, cfg.can.bitrate);
+        hashVal(h, cfg.can.samplePointPct);
+        hashVal(h, cfg.can.thresholdV);
+        hashVal(h, cfg.can.hysteresisV);
+        hashVal(h, cfg.can.invertLogic);
+        hashVal(h, cfg.can.enableDbc);
+        hashString(h, cfg.can.dbcFilePath);
+        hashVal(h, int(cfg.can.radix));
+        break;
+    case ProtocolBusKind::Arinc429:
+        hashVal(h, cfg.a429.differential);
+        hashVal(h, cfg.a429.bitrate);
+        hashVal(h, cfg.a429.highThreshV);
+        hashVal(h, cfg.a429.lowThreshV);
+        hashVal(h, cfg.a429.hysteresisV);
+        hashVal(h, cfg.a429.oddParity);
+        hashVal(h, cfg.a429.decodeEngineeringUnits);
+        hashVal(h, int(cfg.a429.radix));
+        break;
+    case ProtocolBusKind::Mil1553:
+        hashVal(h, cfg.m1553.differential);
+        hashVal(h, cfg.m1553.bitrate);
+        hashVal(h, cfg.m1553.highThreshV);
+        hashVal(h, cfg.m1553.lowThreshV);
+        hashVal(h, cfg.m1553.hysteresisV);
+        hashVal(h, cfg.m1553.checkTransactionRules);
+        hashVal(h, int(cfg.m1553.radix));
+        break;
+    default:
+        break;
+    }
+
+    return QStringLiteral("gbus_") + QString::fromLatin1(h.result().toHex().left(28));
+}
+
+bool tryOpenCachedGenericBus(
+    const SmbReplayRecording &record,
+    const GenericBusFullConfig &cfg,
+    const std::array<SerialDecoder::ChannelScaling, 32> &scaling,
+    double triggerTimeMs,
+    BusDecodeResult &outResult,
+    QString *outCacheKey)
+{
+    const double sr = record.info.effectiveSampleRateHz();
+    if (!cfg.isValid(32) || sr <= 0.0 || record.segments.isEmpty())
+        return false;
+    const QString key = computeGenericBusCacheKey(record, cfg, scaling);
+    if (outCacheKey) *outCacheKey = key;
+    auto cached = BusDecodeStore::tryOpenCached(key, int(cfg.bus), -triggerTimeMs);
+    if (!cached)
+        return false;
+    outResult = BusDecodeResult{};
+    outResult.valid = true;
+    outResult.bus = cfg.bus;
+    outResult.fromDiskCache = true;
+    outResult.sampleRate = sr;
+    outResult.store = cached;
+    outResult.summaryNote = formatSummaryString(0.0, cached->totalSamples(), cached->skippedIdleSamples(),
+                                                false, true, 1);
+    materializeGenericBusLegacyVectors(outResult);
+    return true;
+}
+
+BusDecodeResult decodeGenericBusRecording(
+    const SmbReplayRecording &record,
+    const GenericBusFullConfig &cfg,
+    const std::array<SerialDecoder::ChannelScaling, 32> &scaling,
+    double triggerTimeMs,
+    const std::atomic_bool *cancel,
+    const std::function<void(const SerialDecoder::FullDecodeProgressInfo &info)> &onProgress,
+    const std::function<void(const std::shared_ptr<const BusDecodeStore> &store)> &onStoreReady,
+    bool usePersistentCache,
+    bool forceReparse)
+{
+    BusDecodeResult res;
+    res.bus = cfg.bus;
+    const double sr = record.info.effectiveSampleRateHz();
+    if (!cfg.isValid(32) || sr <= 0.0 || record.segments.isEmpty())
+        return res;
+
+    const quint32 fileMask = record.info.channelMask;
+    const int chA = cfg.primaryChannel();
+    const int chB = cfg.secondaryChannel();
+    if (chA < 0 || chA >= 32 || !(fileMask & (1u << chA)) ||
+        (chB >= 0 && !(fileMask & (1u << chB)))) {
+        res.summaryNote = QStringLiteral("记录文件中未包含当前总线所需通道");
+        return res;
+    }
+
+    res.valid = true;
+    res.sampleRate = sr;
+    const double baseTimeMs = -triggerTimeMs;
+    const bool allowCache = usePersistentCache && !record.segments.isEmpty();
+    const QString persistKey = computeGenericBusCacheKey(record, cfg, scaling);
+
+    if (allowCache && !forceReparse) {
+        auto cached = BusDecodeStore::tryOpenCached(persistKey, int(cfg.bus), baseTimeMs);
+        if (cached) {
+            res.store = cached;
+            res.fromDiskCache = true;
+            res.summaryNote = formatSummaryString(0.0, cached->totalSamples(), cached->skippedIdleSamples(),
+                                                  false, true, 1);
+            if (onStoreReady) onStoreReady(cached);
+            if (onProgress) {
+                SerialDecoder::FullDecodeProgressInfo pi;
+                pi.percent = 100;
+                pi.scannedSamples = cached->totalSamples();
+                pi.totalSamples = cached->totalSamples();
+                pi.skippedIdleSamples = cached->skippedIdleSamples();
+                pi.decodedItems = cached->frameCount();
+                pi.etaSeconds = 0.0;
+                pi.cacheHit = true;
+                pi.stageText = res.summaryNote;
+                onProgress(pi);
+            }
+            materializeGenericBusLegacyVectors(res);
+            return res;
+        }
+    }
+
+    QElapsedTimer totalTimer;
+    totalTimer.start();
+
+    const bool isNet = isNetworkPath(record.segments.first().filePath);
+    if (onProgress) {
+        SerialDecoder::FullDecodeProgressInfo pi;
+        pi.percent = 1;
+        pi.totalSamples = record.totalPoints;
+        pi.stageText = QStringLiteral("正在分析 %1 概览活跃区间...").arg(BusProtocolDecoders::busDisplayName(cfg.bus));
+        onProgress(pi);
+    }
+
+    const QVector<SegmentPlan> plans = buildGenericBusActivityPlan(record, cfg, scaling, sr, isNet, cancel);
+    if (isCancelled(cancel)) {
+        res.partial = true;
+        res.summaryNote = QStringLiteral("已中止");
+        return res;
+    }
+
+    quint64 totalRecordSamples = 0;
+    quint64 totalActiveSamples = 0;
+    quint64 totalSkippedSamples = 0;
+    for (int s = 0; s < record.segments.size(); ++s) {
+        totalRecordSamples += record.segments.at(s).pointCount;
+        totalActiveSamples += plans.at(s).activeSamples;
+        totalSkippedSamples += plans.at(s).skippedSamples;
+    }
+
+    const QString storeKey = allowCache ? persistKey : makeEphemeralKey("gbus");
+    const QString dbcPath = (cfg.bus == ProtocolBusKind::Can && cfg.can.enableDbc) ? cfg.can.dbcFilePath : QString();
+    auto store = std::make_shared<BusDecodeStore>();
+    if (!store->beginStreaming(storeKey, int(cfg.bus), sr, baseTimeMs,
+                               int(cfg.radix()), cfg.formatFlags(), dbcPath)) {
+        res.summaryNote = QStringLiteral("无法创建总线解码分页缓存文件");
+        return res;
+    }
+    if (onStoreReady) onStoreReady(store);
+
+    if (totalActiveSamples == 0) {
+        const double elapsed = double(totalTimer.elapsed());
+        store->flushProgress(totalRecordSamples, totalSkippedSamples, totalRecordSamples);
+        const QString note = formatSummaryString(elapsed, totalRecordSamples, totalSkippedSamples, false, false, 1);
+        if (allowCache) store->finalizeAndPersist(note, elapsed);
+        else            store->markPartialFinished(note, elapsed);
+        res.store = store;
+        res.summaryNote = note;
+        return res;
+    }
+
+    int wantedChs[2] = {chA, chB};
+    const int wantedCount = (chB >= 0) ? 2 : 1;
+    const double scA = effectiveScale(scaling[size_t(chA)]);
+    const double offA = scaling[size_t(chA)].offset;
+    const double scB = (chB >= 0) ? effectiveScale(scaling[size_t(chB)]) : 0.0;
+    const double offB = (chB >= 0) ? scaling[size_t(chB)].offset : 0.0;
+
+    double estBitrate = 100000.0;
+    if (cfg.bus == ProtocolBusKind::Can) estBitrate = qMax(5000, cfg.can.bitrate);
+    else if (cfg.bus == ProtocolBusKind::Arinc429) estBitrate = qMax(1000, cfg.a429.bitrate);
+    else if (cfg.bus == ProtocolBusKind::Mil1553) estBitrate = qMax(100000, cfg.m1553.bitrate);
+    const double spb = qMax(2.0, sr / estBitrate);
+    const int overlapPts = qBound(4096, int(std::ceil(spb * 800.0)), 65536);
+    constexpr int kChunkTriggerPts = 262144;
+
+    QVector<double> winA, winB;
+    winA.reserve(kChunkTriggerPts + overlapPts + 16384);
+    if (wantedCount == 2) winB.reserve(kChunkTriggerPts + overlapPts + 16384);
+    quint64 winStartGlobal = 0;
+    bool hasWin = false;
+    quint64 committedUpToSample = 0;
+
+    std::vector<CompactBusFrame> batch;
+    batch.reserve(2048);
+
+    auto flushWindow = [&](bool isFinalWindow) {
+        if (!hasWin || winA.size() < 8) {
+            winA.clear();
+            winB.clear();
+            hasWin = false;
+            return;
+        }
+        BusDecodeResult sub;
+        switch (cfg.bus) {
+        case ProtocolBusKind::I2c:
+            sub = BusProtocolDecoders::decodeI2c(cfg.i2c, sr, 0.0, winA, winB);
+            break;
+        case ProtocolBusKind::Can:
+            sub = BusProtocolDecoders::decodeCan(cfg.can, sr, 0.0, winA, winB);
+            break;
+        case ProtocolBusKind::Arinc429:
+            sub = BusProtocolDecoders::decodeArinc429(cfg.a429, sr, 0.0, winA, winB);
+            break;
+        case ProtocolBusKind::Mil1553:
+            sub = BusProtocolDecoders::decodeMil1553(cfg.m1553, sr, 0.0, winA, winB);
+            break;
+        default:
+            break;
+        }
+        if (sub.overviewTooCoarse) {
+            res.overviewTooCoarse = true;
+            res.summaryNote = sub.summaryNote;
+        }
+        const quint64 winEndGlobal = winStartGlobal + quint64(winA.size());
+        const quint64 safeEndLimit = isFinalWindow
+            ? winEndGlobal
+            : ((winEndGlobal > quint64(overlapPts / 2)) ? (winEndGlobal - quint64(overlapPts / 2)) : 0ULL);
+
+        batch.clear();
+        for (int i = 0; i < sub.frames.size(); ++i) {
+            BusDecodedFrame f = sub.frames.at(i);
+            f.startSample += winStartGlobal;
+            f.endSample += winStartGlobal;
+            if (f.startSample < committedUpToSample)
+                continue;
+            if (!isFinalWindow && f.endSample > safeEndLimit)
+                break;
+            batch.push_back(BusProtocolDecoders::packBusFrameToCompact(cfg.bus, f));
+            committedUpToSample = f.endSample;
+        }
+        if (!batch.empty())
+            store->appendFrames(batch.data(), quint64(batch.size()));
+
+        if (isFinalWindow) {
+            winA.clear();
+            winB.clear();
+            hasWin = false;
+        } else if (winA.size() > overlapPts) {
+            const int drop = winA.size() - overlapPts;
+            winA.remove(0, drop);
+            if (wantedCount == 2) winB.remove(0, drop);
+            winStartGlobal += quint64(drop);
+            if (committedUpToSample < winStartGlobal)
+                committedUpToSample = winStartGlobal;
+        }
+    };
+
+    SegmentReadScratch scratch;
+    std::atomic<quint64> bytesReadAcc{0};
+    quint64 activeScanned = 0;
+    qint64 lastProgMs = -1000;
+
+    for (int s = 0; s < record.segments.size(); ++s) {
+        if (isCancelled(cancel)) break;
+        const SmbReplaySegment &seg = record.segments.at(s);
+        const SegmentPlan &pl = plans.at(s);
+        if (pl.spans.isEmpty()) continue;
+
+        streamSegmentActiveSpans(
+            seg, wantedChs, wantedCount, pl.spans, isNet, scratch, cancel, bytesReadAcc,
+            [&](quint64 sliceFirstGlobal, int slicePts, const qint16 *const *ptrs) {
+                if (slicePts <= 0 || !ptrs[0]) return;
+                if (hasWin && sliceFirstGlobal != winStartGlobal + quint64(winA.size())) {
+                    // 跳过空闲区间出现不连续断点：先完结前一段活跃窗
+                    flushWindow(true);
+                }
+                if (!hasWin) {
+                    winStartGlobal = sliceFirstGlobal;
+                    hasWin = true;
+                }
+                const int oldSz = winA.size();
+                winA.resize(oldSz + slicePts);
+                ScopeSimd::convertI16ToDouble(ptrs[0], winA.data() + oldSz, slicePts, scA, offA);
+                if (wantedCount == 2 && ptrs[1]) {
+                    winB.resize(oldSz + slicePts);
+                    ScopeSimd::convertI16ToDouble(ptrs[1], winB.data() + oldSz, slicePts, scB, offB);
+                }
+                activeScanned += quint64(slicePts);
+                if (winA.size() >= kChunkTriggerPts + overlapPts)
+                    flushWindow(false);
+
+                const qint64 nowMs = totalTimer.elapsed();
+                if (onProgress && (nowMs - lastProgMs >= kProgressIntervalMs)) {
+                    lastProgMs = nowMs;
+                    store->flushProgress(qMin(totalRecordSamples, activeScanned + totalSkippedSamples),
+                                         totalSkippedSamples, totalRecordSamples);
+                    SerialDecoder::FullDecodeProgressInfo pi;
+                    pi.percent = qBound(2, int((activeScanned * 98ULL) / qMax<quint64>(1ULL, totalActiveSamples)), 99);
+                    pi.scannedSamples = activeScanned;
+                    pi.totalSamples = totalRecordSamples;
+                    pi.skippedIdleSamples = totalSkippedSamples;
+                    pi.bytesRead = bytesReadAcc.load(std::memory_order_relaxed);
+                    pi.decodedItems = store->frameCount();
+                    pi.throughputMBs = (nowMs > 0) ? (double(pi.bytesRead) / (1024.0 * 1024.0) / (double(nowMs) * 1e-3)) : 0.0;
+                    pi.stageText = QStringLiteral("全记录 %1 解码中 (%2 帧)")
+                        .arg(BusProtocolDecoders::busDisplayName(cfg.bus)).arg(pi.decodedItems);
+                    onProgress(pi);
+                }
+            });
+    }
+    if (!isCancelled(cancel))
+        flushWindow(true);
+
+    const bool cancelled = isCancelled(cancel);
+    const double elapsed = double(totalTimer.elapsed());
+    const QString note = res.overviewTooCoarse
+        ? res.summaryNote
+        : formatSummaryString(elapsed, totalRecordSamples, totalSkippedSamples, cancelled, false, 1);
+    store->flushProgress(cancelled ? qMin(totalRecordSamples, activeScanned + totalSkippedSamples)
+                                   : totalRecordSamples,
+                         totalSkippedSamples, totalRecordSamples);
+    if (!cancelled && allowCache && !res.overviewTooCoarse)
+        store->finalizeAndPersist(note, elapsed);
+    else
+        store->markPartialFinished(note, elapsed);
+
+    res.store = store;
+    res.partial = cancelled;
+    res.summaryNote = note;
+    if (!cancelled)
+        materializeGenericBusLegacyVectors(res);
+    return res;
+}
+
 } // namespace SmbProtocolEngine

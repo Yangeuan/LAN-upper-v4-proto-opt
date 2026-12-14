@@ -1,11 +1,20 @@
 #include "bus_protocol_decoders.h"
+#include "protocol_decode_store.h"
 #include "protocol_dock_widget.h"
+#include "protocol_error_monitor.h"
 #include "protocol_panel.h"
+#include "serial_decoder.h"
+#include "smb_protocol_engine.h"
+#include "smb_record_reader.h"
+#include "waveformmodel.h"
+#include "waveformwidget.h"
 
 #include <QApplication>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QTemporaryDir>
+#include <array>
 #include <cstdio>
 
 namespace {
@@ -369,6 +378,350 @@ void testPanelFilteringExportAndDockPages()
     CHECK(rptStr.contains(QStringLiteral("CAN")) && rptStr.contains(QStringLiteral("异常帧数：1")));
 }
 
+void testHighLevelSemanticsHla()
+{
+    std::printf("--- 6. High-Level Semantics (Modbus RTU, CAN DBC, A429 BNR, 1553B Tx Audit) ---\n");
+    using namespace BusProtocolDecoders;
+
+    // 6.1 Modbus RTU over RS-485 (FC03 Request, FC03 Response, FC83 Exception, Bad CRC)
+    auto appendModbusCrc = [](QByteArray pkt) -> QByteArray {
+        const quint16 crc = SerialDecoder::computeModbusCrc16(
+            reinterpret_cast<const quint8 *>(pkt.constData()), pkt.size());
+        pkt.append(char(crc & 0xFFu));
+        pkt.append(char((crc >> 8) & 0xFFu));
+        return pkt;
+    };
+
+    const QByteArray req03 = appendModbusCrc(QByteArray::fromHex("010300100002"));
+    const QByteArray rsp03 = appendModbusCrc(QByteArray::fromHex("01030400FA012C"));
+    const QByteArray exc83 = appendModbusCrc(QByteArray::fromHex("018302"));
+    QByteArray badCrc = appendModbusCrc(QByteArray::fromHex("010600201234"));
+    badCrc[badCrc.size() - 1] = char(quint8(badCrc.at(badCrc.size() - 1)) ^ 0xFFu);
+
+    auto decodeSingleModbus = [](const QByteArray &raw) -> SerialDecodeResult {
+        QVector<double> a, b, rxA, rxB;
+        SerialDecoder::synthesizeTestWaveform(
+            SerialProtocol::Rs485, raw, QByteArray(), 115200, 2000000.0,
+            SerialParity::None, 1.0, a, b, rxA, rxB);
+        SerialDecoderConfig sc;
+        sc.applyProtocolPreset(SerialProtocol::Rs485);
+        sc.enabled = true;
+        sc.differential = true;
+        sc.baudRate = 115200;
+        sc.decodeModbusRtu = true;
+        return SerialDecoder::decodeBuffer(sc, 2000000.0, 0.0, a, b);
+    };
+
+    const SerialDecodeResult mbReqRes = decodeSingleModbus(req03);
+    CHECK(mbReqRes.valid && mbReqRes.packetCount() == 1ULL);
+    bool crcErr = true;
+    const QString mbReqTxt = mbReqRes.formatPacketModbus(0, &crcErr);
+    CHECK(!crcErr);
+    CHECK(mbReqTxt.contains(QStringLiteral("从站#1")) && mbReqTxt.contains(QStringLiteral("0x0010")) &&
+          mbReqTxt.contains(QStringLiteral("CRC=OK")));
+
+    const SerialDecodeResult mbRspRes = decodeSingleModbus(rsp03);
+    CHECK(mbRspRes.valid && mbRspRes.packetCount() == 1ULL);
+    const QString mbRspTxt = mbRspRes.formatPacketModbus(0, &crcErr);
+    CHECK(!crcErr && mbRspTxt.contains(QStringLiteral("0x00FA(250)")) && mbRspTxt.contains(QStringLiteral("0x012C(300)")));
+
+    const SerialDecodeResult mbExcRes = decodeSingleModbus(exc83);
+    CHECK(mbExcRes.valid && mbExcRes.packetCount() == 1ULL);
+    const QString mbExcTxt = mbExcRes.formatPacketModbus(0, &crcErr);
+    CHECK(!crcErr && mbExcTxt.contains(QStringLiteral("异常")) && mbExcTxt.contains(QStringLiteral("非法数据地址")));
+
+    const SerialDecodeResult mbBadRes = decodeSingleModbus(badCrc);
+    CHECK(mbBadRes.valid && mbBadRes.packetCount() == 1ULL);
+    const QString mbBadTxt = mbBadRes.formatPacketModbus(0, &crcErr);
+    CHECK(crcErr && mbBadTxt.contains(QStringLiteral("CRC错")));
+    CHECK(mbBadRes.packetHeaderAt(0).errorCount > 0);
+
+    // Verify ProtocolPanel Modbus column header & CSV export
+    {
+        ProtocolPanel panel;
+        SerialDecoderConfig sc;
+        sc.applyProtocolPreset(SerialProtocol::Rs485);
+        sc.enabled = true;
+        sc.decodeModbusRtu = true;
+        panel.setPacketView(true);
+        panel.setDecodeResult(sc, mbReqRes);
+        CHECK(panel.tableView()->model()->headerData(5, Qt::Horizontal).toString().contains(QStringLiteral("Modbus")));
+    }
+
+    // 6.2 CAN Vector .dbc physical signal unpacking (Intel LE @1+ & Motorola BE @0-)
+    QTemporaryDir tmpDbcDir;
+    CHECK(tmpDbcDir.isValid());
+    const QString dbcPath = QDir(tmpDbcDir.path()).filePath(QStringLiteral("powertrain.dbc"));
+    {
+        QFile df(dbcPath);
+        CHECK(df.open(QIODevice::WriteOnly));
+        const QByteArray dbcText =
+            "VERSION \"\"\n\n"
+            "BO_ 291 EngineStatus: 8 ECU\n"
+            " SG_ EngineRPM : 0|16@1+ (0.25,0) [0|16383.75] \"rpm\" Vector__XXX\n"
+            " SG_ CoolantTemp : 23|16@0- (0.1,-40) [-40|215] \"degC\" Vector__XXX\n";
+        df.write(dbcText);
+        df.close();
+    }
+    // ID 291 = 0x123. EngineRPM raw = 8000 (0x1F40 -> LE bytes [0x40, 0x1F]) => 2000 rpm.
+    // CoolantTemp Motorola @0- startBit=23 (MSB of byte 2), 16-bit -> bytes [2,3] big-endian:
+    // raw = 1250 (0x04E2 -> bytes [0x04, 0xE2]) => 1250*0.1 - 40 = 85 degC!
+    CanSynthFrame dbcFrame;
+    dbcFrame.id = 0x123;
+    dbcFrame.data = {0x40, 0x1F, 0x04, 0xE2, 0x00, 0x00, 0x00, 0x00};
+    QVector<double> canA, canB;
+    synthesizeCanWaveform({dbcFrame}, 500000, 10000000.0, false, canA, canB);
+    CanDecoderConfig canCfg;
+    canCfg.enabled = true;
+    canCfg.bitrate = 500000;
+    canCfg.enableDbc = true;
+    canCfg.dbcFilePath = dbcPath;
+    const BusDecodeResult canRes = decodeCan(canCfg, 10000000.0, 0.0, canA);
+    CHECK(canRes.valid && canRes.frames.size() == 1);
+    if (canRes.frames.size() == 1) {
+        CHECK(canRes.frames[0].detailText.contains(QStringLiteral("EngineStatus")));
+        CHECK(canRes.frames[0].detailText.contains(QStringLiteral("EngineRPM=2000 rpm")));
+        CHECK(canRes.frames[0].detailText.contains(QStringLiteral("CoolantTemp=85 degC")));
+        // Also verify CompactBusFrame round-trip preserves DBC unpacking!
+        const CompactBusFrame cf = packBusFrameToCompact(ProtocolBusKind::Can, canRes.frames[0]);
+        const BusDecodedFrame unpacked = unpackCompactBusFrame(
+            cf, 0, 10000000.0, 0.0, SerialDisplayRadix::Hex, 1u, dbcPath);
+        CHECK(unpacked.detailText.contains(QStringLiteral("EngineRPM=2000 rpm")));
+        CHECK(unpacked.detailText.contains(QStringLiteral("CoolantTemp=85 degC")));
+    }
+
+    // 6.3 ARINC 429 Avionics BNR Engineering Units
+    // Label 203 (Altitude, 17 sig bits, scale 131072 ft):
+    // bit18 = sign(0), bits 17..1 = +20000 -> data19 = (20000 << 1) = 40000
+    QVector<Arinc429WordSpec> a429Words;
+    a429Words.append(Arinc429WordSpec{0203, 0, 40000u, 3, true, false});
+    QVector<double> a429A, a429B;
+    synthesizeArinc429Waveform(a429Words, 100000, 2000000.0, true, a429A, a429B);
+    Arinc429DecoderConfig a429Cfg;
+    a429Cfg.enabled = true;
+    a429Cfg.decodeEngineeringUnits = true;
+    const BusDecodeResult a429Res = decodeArinc429(a429Cfg, 2000000.0, 0.0, a429A, a429B);
+    CHECK(a429Res.valid && a429Res.frames.size() == 1);
+    if (a429Res.frames.size() == 1) {
+        CHECK(a429Res.frames[0].detailText.contains(QStringLiteral("气压高度=20000")));
+        CHECK(a429Res.frames[0].detailText.contains(QStringLiteral("NO(正常)")));
+    }
+
+    // 6.4 MIL-STD-1553B Transaction Audit (RT Turnaround > 12us & Word Count Mismatch)
+    QVector<Mil1553WordSpec> mWords;
+    // Msg1: RT=4 T=1(TX) SA=1 WC=2, RT responds after 16.0 us (>12us violation!) with only 1 Data word (<2 violation!)
+    Mil1553WordSpec mCmd1;
+    mCmd1.kind = Mil1553WordKind::Command;
+    mCmd1.payload16 = packMil1553Command(4, true, 1, 2);
+    mCmd1.gapAfterUs = 16.0;
+    mWords.append(mCmd1);
+
+    Mil1553WordSpec mSts1;
+    mSts1.kind = Mil1553WordKind::Status;
+    mSts1.payload16 = quint16(4u << 11);
+    mSts1.gapAfterUs = 0.0;
+    mWords.append(mSts1);
+
+    Mil1553WordSpec mDat1;
+    mDat1.kind = Mil1553WordKind::Data;
+    mDat1.payload16 = 0x1111u;
+    mDat1.gapAfterUs = 25.0; // ends transaction early with 1 word instead of 2!
+    mWords.append(mDat1);
+
+    // Msg2: Next command starts -> triggers WC audit on Msg1!
+    Mil1553WordSpec mCmd2;
+    mCmd2.kind = Mil1553WordKind::Command;
+    mCmd2.payload16 = packMil1553Command(2, true, 1, 1);
+    mCmd2.gapAfterUs = 6.0;
+    mWords.append(mCmd2);
+
+    Mil1553WordSpec mSts2;
+    mSts2.kind = Mil1553WordKind::Status;
+    mSts2.payload16 = quint16(2u << 11);
+    mWords.append(mSts2);
+
+    Mil1553WordSpec mDat2;
+    mDat2.kind = Mil1553WordKind::Data;
+    mDat2.payload16 = 0x2222u;
+    mDat2.gapAfterUs = 25.0;
+    mWords.append(mDat2);
+
+    // Msg3: Unanswered Command at EOF -> must flag RT无状态响应!
+    Mil1553WordSpec mCmd3;
+    mCmd3.kind = Mil1553WordKind::Command;
+    mCmd3.payload16 = packMil1553Command(7, true, 3, 1);
+    mWords.append(mCmd3);
+
+    QVector<double> m1553A, m1553B;
+    synthesizeMil1553Waveform(mWords, 1000000, 20000000.0, true, m1553A, m1553B);
+    Mil1553DecoderConfig mCfg;
+    mCfg.enabled = true;
+    mCfg.checkTransactionRules = true;
+    const BusDecodeResult mRes = decodeMil1553(mCfg, 20000000.0, 0.0, m1553A, m1553B);
+    CHECK(mRes.valid && mRes.frames.size() == 7);
+    if (mRes.frames.size() == 7) {
+        // Msg1 STS has both RT response timeout (>12us) and word-count mismatch (1/2); Msg2 is clean; Msg3 CMD has no-response error!
+        CHECK(!mRes.frames[0].hasError);
+        CHECK(mRes.frames[1].hasError &&
+              mRes.frames[1].statusText.contains(QStringLiteral("RT响应超时")) &&
+              mRes.frames[1].statusText.contains(QStringLiteral("字数不符")));
+        CHECK(!mRes.frames[3].hasError && !mRes.frames[4].hasError && !mRes.frames[5].hasError);
+        CHECK(mRes.frames[6].hasError && mRes.frames[6].statusText.contains(QStringLiteral("无状态响应")));
+    }
+}
+
+void testOutOfCoreWddecMonitorSoftTriggerAndNyquist()
+{
+    std::printf("--- 7. Nyquist Guardrails, 6-Bus ErrorMonitor, Soft-Trigger & .wddec Out-of-Core Engine ---\n");
+    using namespace BusProtocolDecoders;
+
+    // 7.1 Nyquist Guardrail UI verification (WD6522 1 MSa/s vs WD7104 10 MSa/s)
+    {
+        auto *lp = new ProtocolPanel;
+        auto *rp = new ProtocolPanel;
+        ProtocolDockWidget dock(lp, rp);
+
+        // Replay & Live Monitor boxes must now be visible for all 6 buses!
+        dock.setActiveBus(ProtocolBusKind::Mil1553);
+        dock.setLiveMode(true);
+        dock.setRecordReplayMode(false);
+        CHECK(!dock.liveMonitorBox()->isHidden());
+        dock.setLiveMode(false);
+        dock.setRecordReplayMode(true);
+        CHECK(!dock.replayBox()->isHidden());
+
+        // 1 MSa/s on 1 Mbps 1553B -> 1.0x/bit -> Red Nyquist warning (#F05454)
+        dock.setBusOversampleInfo(ProtocolBusKind::Mil1553, 1000000.0);
+        QLabel *lbl1553 = dock.oversampleLabelForBus(ProtocolBusKind::Mil1553);
+        CHECK(lbl1553 != nullptr);
+        if (lbl1553) {
+            CHECK(lbl1553->text().contains(QStringLiteral("欠采样")));
+            CHECK(lbl1553->styleSheet().contains(QStringLiteral("#F05454")));
+        }
+
+        // 10 MSa/s on 1 Mbps 1553B -> 10.0x/bit -> Cyan healthy (#7FE0FF)
+        dock.setBusOversampleInfo(ProtocolBusKind::Mil1553, 10000000.0);
+        if (lbl1553) {
+            CHECK(lbl1553->text().contains(QStringLiteral("充足")));
+            CHECK(lbl1553->styleSheet().contains(QStringLiteral("#7FE0FF")));
+        }
+
+        // 1 MSa/s on 500 kbps CAN -> 2.0x/bit -> Red Nyquist warning (#F05454)
+        dock.setActiveBus(ProtocolBusKind::Can);
+        dock.setBusOversampleInfo(ProtocolBusKind::Can, 1000000.0);
+        QLabel *lblCan = dock.oversampleLabelForBus(ProtocolBusKind::Can);
+        CHECK(lblCan && lblCan->styleSheet().contains(QStringLiteral("#F05454")));
+    }
+
+    // 7.2 End-to-End 7x24h ProtocolErrorMonitor + Soft-Trigger + .wddec Out-of-Core Replay across all 4 buses
+    QTemporaryDir tmpRoot;
+    CHECK(tmpRoot.isValid());
+    const QString cacheDir = QDir(tmpRoot.path()).filePath(QStringLiteral("wddec_cache"));
+    ProtocolDecodeCache::setCacheDirectoryOverride(cacheDir);
+
+    const ProtocolBusKind testBuses[4] = {
+        ProtocolBusKind::I2c,
+        ProtocolBusKind::Can,
+        ProtocolBusKind::Arinc429,
+        ProtocolBusKind::Mil1553
+    };
+
+    for (int bi = 0; bi < 4; ++bi) {
+        const ProtocolBusKind bus = testBuses[bi];
+        WaveformModel model(nullptr, 4, true);
+        GenericBusFullConfig busCfg;
+        busCfg.bus = bus;
+        busCfg.i2c.enabled = (bus == ProtocolBusKind::I2c);
+        busCfg.can.enabled = (bus == ProtocolBusKind::Can);
+        busCfg.a429.enabled = (bus == ProtocolBusKind::Arinc429);
+        busCfg.m1553.enabled = (bus == ProtocolBusKind::Mil1553);
+
+        ProtocolErrorMonitorConfig monCfg;
+        monCfg.saveRootDir = QDir(tmpRoot.path()).filePath(QStringLiteral("mon_%1").arg(int(bus)));
+        monCfg.preTriggerMs = 3.0;
+        monCfg.postTriggerMs = 5.0;
+        monCfg.cooldownMs = 100.0;
+        monCfg.catchGenericBusErr = true;
+        monCfg.stopAcquisitionOnHit = true;
+
+        ProtocolErrorMonitor monitor;
+        int softStopHits = 0;
+        QObject::connect(&monitor, &ProtocolErrorMonitor::softTriggerStopRequested,
+                         [&softStopHits](ProtocolBusKind, const QString &, const QString &) {
+            ++softStopHits;
+        });
+
+        QString err;
+        CHECK(monitor.start(&model, bus, SerialDecoderConfig{}, SpiDecoderConfig{}, monCfg, &err, busCfg));
+        CHECK(monitor.injectSimulatedError(&model, &err));
+        CHECK(monitor.waitForPendingSaves(5000));
+        CHECK(softStopHits == 1);
+        CHECK(monitor.events().size() == 1);
+        if (monitor.events().isEmpty()) {
+            monitor.stop();
+            continue;
+        }
+
+        const ProtocolErrorEvent ev = monitor.events().first();
+        CHECK(ev.busKind == bus);
+        CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("decoded_snippet.csv"))));
+        CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("error_event.json"))));
+
+        // Open captured WD22 v2 recording & run Out-of-Core SmbProtocolEngine::decodeGenericBusRecording!
+        const auto recs = listSmbRecords(ev.recordDir);
+        CHECK(recs.size() == 1);
+        if (!recs.isEmpty()) {
+            const SmbReplayRecording rep = openSmbReplay(recs.first(), 0);
+            CHECK(rep.error.isEmpty());
+            std::array<SerialDecoder::ChannelScaling, 32> scaling{};
+            for (int c = 0; c < 32; ++c) {
+                scaling[size_t(c)].scale = rep.info.channelScaleVPerLsb(c);
+                scaling[size_t(c)].offset = rep.info.channelOffsetV(c);
+            }
+
+            const BusDecodeResult fullRes = SmbProtocolEngine::decodeGenericBusRecording(
+                rep, busCfg, scaling, 0.0, nullptr, nullptr, nullptr, true, true);
+            CHECK(fullRes.valid);
+            CHECK(fullRes.isPaged());
+            CHECK(fullRes.frameCount() >= 2ULL);
+            CHECK(fullRes.totalErrorFrameCount() >= 1ULL);
+
+            // Verify 0 ms .wddec persistent cache hit!
+            BusDecodeResult cachedRes;
+            CHECK(SmbProtocolEngine::tryOpenCachedGenericBus(rep, busCfg, scaling, 0.0, cachedRes));
+            CHECK(cachedRes.valid && cachedRes.fromDiskCache && cachedRes.isPaged());
+            CHECK(cachedRes.frameCount() == fullRes.frameCount());
+            CHECK(cachedRes.totalErrorFrameCount() == fullRes.totalErrorFrameCount());
+
+            // Verify virtualized paged ProtocolPanel & WaveformWidget overlay rendering (with empty legacy frames vector!)
+            BusDecodeResult purePaged = cachedRes;
+            purePaged.frames.clear();
+            CHECK(purePaged.isPaged() && purePaged.frames.isEmpty() && purePaged.frameCount() >= 2ULL);
+
+            ProtocolPanel panel;
+            panel.setBusDecodeResult(bus, true, purePaged);
+            CHECK(panel.rowCount() == int(purePaged.frameCount()));
+            panel.setErrorsOnly(true);
+            CHECK(panel.rowCount() == int(purePaged.totalErrorFrameCount()));
+
+            const QString pagedCsv = QDir(tmpRoot.path()).filePath(QStringLiteral("paged_%1.csv").arg(int(bus)));
+            CHECK(panel.exportCsvToFile(pagedCsv, &err));
+            CHECK(QFileInfo(pagedCsv).size() > 64);
+
+            WaveformWidget plot(&model);
+            plot.resize(800, 320);
+            plot.setBusDecodeOverlay(bus, true, true, false,
+                                     busCfg.primaryChannel(), busCfg.secondaryChannel(),
+                                     1.65, -1.65, purePaged);
+            const QPixmap snap = plot.grab();
+            CHECK(!snap.isNull());
+        }
+        monitor.stop();
+    }
+
+    ProtocolDecodeCache::setCacheDirectoryOverride(QString());
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -381,6 +734,8 @@ int main(int argc, char **argv)
     testArinc429Decoder();
     testMil1553Decoder();
     testPanelFilteringExportAndDockPages();
+    testHighLevelSemanticsHla();
+    testOutOfCoreWddecMonitorSoftTriggerAndNyquist();
 
     std::printf("\n========================================\n");
     std::printf("Bus Decoders Tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

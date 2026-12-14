@@ -24,6 +24,24 @@ bool fuzzyEq(double a, double b)
     return std::fabs(a - b) <= 1e-12 * qMax(1.0, qMax(std::fabs(a), std::fabs(b)));
 }
 
+QVector<quint32> parseHexTokens(QString raw)
+{
+    QVector<quint32> out;
+    raw = raw.trimmed();
+    if (raw.isEmpty()) return out;
+    raw.replace(QLatin1Char(','), QLatin1Char(' '));
+    raw.replace(QLatin1Char(';'), QLatin1Char(' '));
+    const QStringList parts = raw.split(QLatin1Char(' '), QString::SkipEmptyParts);
+    for (QString tok : parts) {
+        if (tok.startsWith(QStringLiteral("0x"), Qt::CaseInsensitive))
+            tok = tok.mid(2);
+        bool ok = false;
+        const quint32 v = tok.toUInt(&ok, 16);
+        if (ok) out.append(v);
+    }
+    return out;
+}
+
 std::array<double, 4> recordChannelFingerprintsByChannels(const WaveformModel *model,
                                                           const SmbReplayRecording *rec,
                                                           const int chs[4])
@@ -232,7 +250,8 @@ bool ProtocolDecodeController::DecodeParamKey::operator==(const DecodeParamKey &
            fuzzyEq(thresholdV, o.thresholdV) &&
            fuzzyEq(hysteresisV, o.hysteresisV) &&
            invertLogic == o.invertLogic &&
-           fuzzyEq(packetGapChars, o.packetGapChars);
+           fuzzyEq(packetGapChars, o.packetGapChars) &&
+           decodeModbusRtu == o.decodeModbusRtu;
 }
 
 ProtocolDecodeController::DecodeParamKey
@@ -255,6 +274,7 @@ ProtocolDecodeController::DecodeParamKey::fromConfig(const SerialDecoderConfig &
     k.hysteresisV = cfg.hysteresisV;
     k.invertLogic = cfg.invertLogic;
     k.packetGapChars = cfg.packetGapChars;
+    k.decodeModbusRtu = cfg.decodeModbusRtu;
     return k;
 }
 
@@ -271,6 +291,7 @@ bool ProtocolDecodeController::DisplayOverlayKey::operator==(const DisplayOverla
            fuzzyEq(thresholdV, o.thresholdV) &&
            fuzzyEq(hysteresisV, o.hysteresisV) &&
            radix == o.radix &&
+           decodeModbusRtu == o.decodeModbusRtu &&
            showBusOverlay == o.showBusOverlay &&
            showDiffTrace == o.showDiffTrace &&
            showThresholdLine == o.showThresholdLine;
@@ -291,6 +312,7 @@ ProtocolDecodeController::DisplayOverlayKey::fromConfig(const SerialDecoderConfi
     k.thresholdV = cfg.thresholdV;
     k.hysteresisV = cfg.hysteresisV;
     k.radix = int(cfg.radix);
+    k.decodeModbusRtu = cfg.decodeModbusRtu;
     k.showBusOverlay = cfg.showBusOverlay;
     k.showDiffTrace = cfg.showDiffTrace;
     k.showThresholdLine = cfg.showThresholdLine;
@@ -454,6 +476,8 @@ ProtocolDecodeController::ProtocolDecodeController(QObject *parent)
             pushResultToSide(side, m_config, res, cacheEntry.generationId, true);
             if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr)
                 dock->setSerialOversampleInfo(res.sampleRate, cfg.baudRate);
+            if (forLive)
+                checkSoftTriggerOnLiveSerial(m_config, res);
         }
         if (m_windowPending) {
             m_windowPending = false;
@@ -510,6 +534,8 @@ ProtocolDecodeController::ProtocolDecodeController(QObject *parent)
             pushSpiResultToSide(side, m_spiConfig, res, cacheEntry.generationId, true);
             if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr)
                 dock->setSpiSignalInfo(res.sampleRate, res.measuredSclkHz, res.samplesPerSclk);
+            if (forLive)
+                checkSoftTriggerOnLiveSpi(m_spiConfig, res);
         }
         if (m_spiWindowPending) {
             m_spiWindowPending = false;
@@ -528,6 +554,10 @@ ProtocolDecodeController::ProtocolDecodeController(QObject *parent)
         const bool stillLive = m_host.isLivePage ? m_host.isLivePage() : forLive;
         if (rev == m_windowRev && m_activeBus == bus && forLive == stillLive && isActiveBusEnabled()) {
             pushGenericBusResultToSide(side, bus, true, res);
+            if (auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr)
+                dock->setBusOversampleInfo(bus, res.sampleRate);
+            if (forLive)
+                checkSoftTriggerOnLiveBus(bus, res);
         }
         if (m_busWindowPending) {
             m_busWindowPending = false;
@@ -575,6 +605,7 @@ void ProtocolDecodeController::invalidateCache()
     m_spiWindowCache[0] = {};
     m_spiWindowCache[1] = {};
     m_spiPinnedRecord = {};
+    m_busPinnedRecord = {};
     m_spiLastUiPush[0] = {};
     m_spiLastUiPush[1] = {};
     m_knownDiskCacheMissKeys.clear();
@@ -771,6 +802,8 @@ void ProtocolDecodeController::setActiveBus(ProtocolBusKind bus, bool syncPanels
         empty.bus = bus;
         pushGenericBusResultToSide(0, bus, false, empty);
         pushGenericBusResultToSide(1, bus, false, empty);
+        if (dock)
+            dock->setBusOversampleInfo(bus, 0.0);
     } else if (bus == ProtocolBusKind::Spi) {
         SpiDecodeResult empty;
         const quint64 emptyGen = ++m_nextResultGenId;
@@ -878,6 +911,148 @@ void ProtocolDecodeController::setMil1553Config(const Mil1553DecoderConfig &cfg,
         BusDecodeResult empty; empty.bus = ProtocolBusKind::Mil1553;
         pushGenericBusResultToSide(0, ProtocolBusKind::Mil1553, false, empty);
         pushGenericBusResultToSide(1, ProtocolBusKind::Mil1553, false, empty);
+    }
+}
+
+GenericBusFullConfig ProtocolDecodeController::currentGenericBusFullConfig() const
+{
+    GenericBusFullConfig fc;
+    fc.bus = m_activeBus;
+    fc.i2c = m_i2cConfig;
+    fc.can = m_canConfig;
+    fc.a429 = m_arinc429Config;
+    fc.m1553 = m_mil1553Config;
+    return fc;
+}
+
+void ProtocolDecodeController::checkSoftTriggerOnLiveSerial(const SerialDecoderConfig &cfg,
+                                                            const SerialDecodeResult &res)
+{
+    auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr;
+    if (!dock || !res.hasAnyFrames()) return;
+    const ProtocolErrorMonitorConfig mc = dock->monitorConfig();
+    if (!mc.stopAcquisitionOnHit) return;
+
+    const QVector<quint32> pat = parseHexTokens(mc.matchHexPattern);
+    const quint64 n = res.frameCount();
+    int matchPos[2] = {0, 0};
+    for (quint64 i = 0; i < n; ++i) {
+        const SerialDecodedFrame f = res.frameAt(i);
+        QString reason;
+        if (mc.catchBreak && f.isBreak) reason = QStringLiteral("BREAK");
+        else if (mc.catchParityErr && f.parityError) reason = QStringLiteral("校验错误");
+        else if (mc.catchFramingErr && f.framingError) reason = QStringLiteral("帧格式错");
+        else if (!pat.isEmpty()) {
+            const int b = (f.busId == 1) ? 1 : 0;
+            if (f.value == pat.at(matchPos[b])) {
+                ++matchPos[b];
+            } else {
+                matchPos[b] = (f.value == pat.at(0)) ? 1 : 0;
+            }
+            if (matchPos[b] >= pat.size())
+                reason = QStringLiteral("特征匹配");
+        }
+        if (!reason.isEmpty()) {
+            const QString summary = QStringLiteral("%1 0x%2 · %3")
+                .arg(f.busLabel(cfg.protocol), f.formatValue(SerialDisplayRadix::Hex, cfg.dataBits), reason);
+            emit softTriggerHit(ProtocolBusKind::Serial, f.startTimeMs, f.endTimeMs,
+                                int(qMin<quint64>(i, 0x7FFFFFFFULL)), summary);
+            return;
+        }
+    }
+    if (cfg.decodeModbusRtu && mc.catchParityErr) {
+        const quint64 np = res.packetCount();
+        for (quint64 pIdx = 0; pIdx < np; ++pIdx) {
+            bool mbErr = false;
+            const QString mbTxt = res.formatPacketModbus(pIdx, &mbErr);
+            if (mbErr) {
+                const SerialDecodedPacket p = res.packetHeaderAt(pIdx);
+                emit softTriggerHit(ProtocolBusKind::Serial, p.startTimeMs, p.endTimeMs,
+                                    p.firstFrameIdx, QStringLiteral("Modbus CRC错 · %1").arg(mbTxt));
+                return;
+            }
+        }
+    }
+}
+
+void ProtocolDecodeController::checkSoftTriggerOnLiveSpi(const SpiDecoderConfig &cfg,
+                                                         const SpiDecodeResult &res)
+{
+    auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr;
+    if (!dock || !res.hasAnyWords()) return;
+    const ProtocolErrorMonitorConfig mc = dock->monitorConfig();
+    if (!mc.stopAcquisitionOnHit) return;
+
+    const QVector<quint32> pat = parseHexTokens(mc.matchHexPattern);
+    const quint64 n = res.wordCount();
+    int mosiPos = 0, misoPos = 0;
+    for (quint64 i = 0; i < n; ++i) {
+        const SpiDecodedWord w = res.wordAt(i);
+        QString reason;
+        if (mc.catchIncompleteWord && w.incompleteWord) reason = QStringLiteral("SPI残缺字");
+        else if (mc.catchClkGlitch && w.clkGlitchWarning) reason = QStringLiteral("SPI时钟毛刺");
+        else if (!pat.isEmpty()) {
+            if (w.hasMosi) {
+                mosiPos = (w.mosiValue == pat.at(mosiPos)) ? (mosiPos + 1) : ((w.mosiValue == pat.at(0)) ? 1 : 0);
+                if (mosiPos >= pat.size()) reason = QStringLiteral("特征匹配");
+            }
+            if (reason.isEmpty() && w.hasMiso) {
+                misoPos = (w.misoValue == pat.at(misoPos)) ? (misoPos + 1) : ((w.misoValue == pat.at(0)) ? 1 : 0);
+                if (misoPos >= pat.size()) reason = QStringLiteral("特征匹配");
+            }
+        }
+        if (!reason.isEmpty()) {
+            const QString summary = QStringLiteral("SPI Tx#%1 (%2b) · %3")
+                .arg(w.transactionId + 1).arg(cfg.wordBits).arg(reason);
+            emit softTriggerHit(ProtocolBusKind::Spi, w.startTimeMs, w.endTimeMs,
+                                int(qMin<quint64>(i, 0x7FFFFFFFULL)), summary);
+            return;
+        }
+    }
+}
+
+void ProtocolDecodeController::checkSoftTriggerOnLiveBus(ProtocolBusKind bus,
+                                                         const BusDecodeResult &res)
+{
+    auto *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr;
+    if (!dock || !res.hasAnyFrames()) return;
+    const ProtocolErrorMonitorConfig mc = dock->monitorConfig();
+    if (!mc.stopAcquisitionOnHit) return;
+
+    const QVector<quint32> pat = parseHexTokens(mc.matchHexPattern);
+    const quint64 n = res.frameCount();
+    for (quint64 i = 0; i < n; ++i) {
+        const BusDecodedFrame f = res.frameAt(i);
+        QString reason;
+        if (mc.catchGenericBusErr && f.hasError) {
+            reason = f.statusText.isEmpty() ? QStringLiteral("协议错误") : f.statusText;
+        } else if (!pat.isEmpty()) {
+            bool hit = false;
+            if (pat.size() == 1) {
+                if (f.primaryId == pat.at(0) || f.payloadValues.contains(pat.at(0)))
+                    hit = true;
+            } else {
+                QVector<quint32> seq;
+                seq.reserve(1 + f.payloadValues.size());
+                seq.append(f.primaryId);
+                for (quint32 v : f.payloadValues) seq.append(v);
+                for (int s = 0; s + pat.size() <= seq.size(); ++s) {
+                    bool ok = true;
+                    for (int k = 0; k < pat.size(); ++k) {
+                        if (seq.at(s + k) != pat.at(k)) { ok = false; break; }
+                    }
+                    if (ok) { hit = true; break; }
+                }
+            }
+            if (hit) reason = QStringLiteral("特征匹配");
+        }
+        if (!reason.isEmpty()) {
+            const QString summary = QStringLiteral("%1 %2 %3 · %4")
+                .arg(f.typeTag, f.idText, f.dataText, reason).simplified();
+            emit softTriggerHit(bus, f.startTimeMs, f.endTimeMs,
+                                int(qMin<quint64>(i, 0x7FFFFFFFULL)), summary);
+            return;
+        }
     }
 }
 
@@ -1008,6 +1183,7 @@ void ProtocolDecodeController::runGenericBusWindowDecode()
     WaveformModel *model = m_host.currentModel ? m_host.currentModel() : nullptr;
     PlotArea *area = m_host.currentPlotArea ? m_host.currentPlotArea() : nullptr;
     WaveformWidget *plot = area ? area->activeWidget() : nullptr;
+    ProtocolDockWidget *dock = m_host.protocolDockWidget ? m_host.protocolDockWidget() : nullptr;
     if (!model || !plot) return;
 
     const ProtocolBusKind bus = m_activeBus;
@@ -1046,18 +1222,95 @@ void ProtocolDecodeController::runGenericBusWindowDecode()
         return;
     }
 
+    // 级联缓存 1：SMB 长记录正在后台流式全记录解码、已钉住全记录结果，或本地已有 .wddec 持久化缓存（0 ms 秒开）
+    if (plot->isRecordReplay()) {
+        if (const auto rec = plot->replayRecordShared()) {
+            std::array<SerialDecoder::ChannelScaling, 32> scaling{};
+            for (int ch = 0; ch < 32; ++ch) {
+                const auto &cd = model->channel(ch);
+                const double probe = cd.probe > 0 ? cd.probe : 1.0;
+                scaling[ch].scale = rec->info.channelScaleVPerLsb(ch) * probe;
+                scaling[ch].offset = rec->info.channelOffsetV(ch) * probe;
+                scaling[ch].inverted = cd.inverted;
+                scaling[ch].grounded = (cd.coupling == CouplingMode::GND);
+            }
+            const GenericBusFullConfig fullCfg = currentGenericBusFullConfig();
+            const QString diskKey = SmbProtocolEngine::computeGenericBusCacheKey(*rec, fullCfg, scaling);
+
+            if (m_activeFullJob.running &&
+                m_activeFullJob.bus == bus &&
+                m_activeFullJob.directory == rec->info.directory &&
+                m_activeFullJob.recordId == rec->info.recordId &&
+                m_activeFullJob.round == rec->round &&
+                m_activeFullJob.busCacheKey == diskKey) {
+                return;
+            }
+            if (m_busPinnedRecord.valid &&
+                m_busPinnedRecord.bus == bus &&
+                m_busPinnedRecord.directory == rec->info.directory &&
+                m_busPinnedRecord.recordId == rec->info.recordId &&
+                m_busPinnedRecord.round == rec->round &&
+                m_busPinnedRecord.totalPoints == rec->totalPoints &&
+                fuzzyEq(m_busPinnedRecord.triggerMs, plot->recordTriggerMs()) &&
+                m_busPinnedRecord.cacheKey == diskKey) {
+                ++m_cacheHits;
+                ++m_windowRev;
+                if (dock) dock->setBusOversampleInfo(bus, rec->info.effectiveSampleRateHz());
+                pushGenericBusResultToSide(side, bus, true, m_busPinnedRecord.result);
+                return;
+            }
+            if (!m_knownDiskCacheMissKeys.contains(diskKey)) {
+                BusDecodeResult cachedRes;
+                if (SmbProtocolEngine::tryOpenCachedGenericBus(*rec, fullCfg, scaling,
+                                                               plot->recordTriggerMs(), cachedRes)) {
+                    ++m_cacheHits;
+                    ++m_windowRev;
+                    m_busPinnedRecord.valid = true;
+                    m_busPinnedRecord.bus = bus;
+                    m_busPinnedRecord.directory = rec->info.directory;
+                    m_busPinnedRecord.recordId = rec->info.recordId;
+                    m_busPinnedRecord.round = rec->round;
+                    m_busPinnedRecord.totalPoints = rec->totalPoints;
+                    m_busPinnedRecord.triggerMs = plot->recordTriggerMs();
+                    m_busPinnedRecord.cacheKey = diskKey;
+                    m_busPinnedRecord.result = cachedRes;
+                    m_busPinnedRecord.generationId = ++m_nextResultGenId;
+                    if (dock) {
+                        dock->setBusOversampleInfo(bus, rec->info.effectiveSampleRateHz());
+                        dock->setFullDecodeProgress(
+                            false, 100,
+                            QStringLiteral("已自动复用历史解析缓存：%1 条 %2 记录（0 ms 秒开）")
+                                .arg(cachedRes.frameCount())
+                                .arg(BusProtocolDecoders::busDisplayName(bus)));
+                    }
+                    pushGenericBusResultToSide(side, bus, true, cachedRes);
+                    return;
+                }
+                if (m_knownDiskCacheMissKeys.size() > 256)
+                    m_knownDiskCacheMissKeys.clear();
+                m_knownDiskCacheMissKeys.insert(diskKey);
+            }
+        }
+    }
+
     const WaveDataView::ChannelWindow ext =
         WaveDataView::extractChannels(model, plot, reqChs, 16, 1000000, true);
     if (!ext.ok) {
+        if (dock && ext.sampleRate > 0.0)
+            dock->setBusOversampleInfo(bus, ext.sampleRate);
         BusDecodeResult empty;
         empty.bus = bus;
+        empty.sampleRate = ext.sampleRate;
         empty.overviewTooCoarse = ext.overviewTooCoarse;
         empty.summaryNote = ext.overviewTooCoarse
-            ? QStringLiteral("概览降采样区间不解码，请放大至 1:1 采样窗口")
+            ? QStringLiteral("概览降采样区间不解码，请放大至 1:1 采样窗口或点击“全记录后台解码”")
             : QStringLiteral("当前窗口无足够采样数据");
         pushGenericBusResultToSide(side, bus, true, empty);
         return;
     }
+
+    if (dock)
+        dock->setBusOversampleInfo(bus, ext.sampleRate);
 
     const quint64 rev = m_windowRev;
     const double rate = ext.sampleRate;
@@ -2039,6 +2292,11 @@ void ProtocolDecodeController::startFullRecordDecode(bool forceReparse)
         emit statusMessage(QStringLiteral("请先配置有效的 SPI 通道映射后再执行全记录解码"), 3000);
         return;
     }
+    if (isGenericBusKind(m_activeBus) && !currentGenericBusFullConfig().isValid(32)) {
+        emit statusMessage(QStringLiteral("请先配置有效的 %1 通道映射后再执行全记录解码")
+                               .arg(BusProtocolDecoders::busDisplayName(m_activeBus)), 3000);
+        return;
+    }
 
     // 绝不在 GUI 线程 waitForFinished()：通过原子取消令牌 + 单调 jobId 毫秒级无缝切换新任务
     if (m_activeFullJob.cancel)
@@ -2047,12 +2305,18 @@ void ProtocolDecodeController::startFullRecordDecode(bool forceReparse)
     m_debounceTimer.stop();
     m_windowPending = false;
     m_spiWindowPending = false;
+    m_busWindowPending = false;
     ++m_windowRev;
     m_knownDiskCacheMissKeys.clear();
 
     if (forceReparse) {
         // 强制重解前先释放旧的外存句柄，确保 Windows 下直接覆写 .wddec 文件无冲突
-        if (m_activeBus == ProtocolBusKind::Spi) {
+        if (isGenericBusKind(m_activeBus)) {
+            m_busPinnedRecord = {};
+            BusDecodeResult empty;
+            empty.bus = m_activeBus;
+            pushGenericBusResultToSide(1, m_activeBus, true, empty);
+        } else if (m_activeBus == ProtocolBusKind::Spi) {
             m_spiPinnedRecord = {};
             SpiDecodeResult empty;
             pushSpiResultToSide(1, m_spiConfig, empty, ++m_nextResultGenId, true);
@@ -2080,6 +2344,134 @@ void ProtocolDecodeController::startFullRecordDecode(bool forceReparse)
         }
         return txt;
     };
+
+    if (isGenericBusKind(m_activeBus)) {
+        const ProtocolBusKind bus = m_activeBus;
+        GenericBusFullConfig fullCfg = currentGenericBusFullConfig();
+        fullCfg.bus = bus;
+        fullCfg.i2c.enabled = (bus == ProtocolBusKind::I2c);
+        fullCfg.can.enabled = (bus == ProtocolBusKind::Can);
+        fullCfg.a429.enabled = (bus == ProtocolBusKind::Arinc429);
+        fullCfg.m1553.enabled = (bus == ProtocolBusKind::Mil1553);
+
+        std::array<SerialDecoder::ChannelScaling, 32> scaling{};
+        for (int ch = 0; ch < 32; ++ch) {
+            const auto &cd = rpModel->channel(ch);
+            const double probe = cd.probe > 0 ? cd.probe : 1.0;
+            scaling[ch].scale = rec->info.channelScaleVPerLsb(ch) * probe;
+            scaling[ch].offset = rec->info.channelOffsetV(ch) * probe;
+            scaling[ch].inverted = cd.inverted;
+            scaling[ch].grounded = (cd.coupling == CouplingMode::GND);
+        }
+        const QString diskKey = SmbProtocolEngine::computeGenericBusCacheKey(*rec, fullCfg, scaling);
+
+        m_activeFullJob = ActiveFullJob{};
+        m_activeFullJob.running = true;
+        m_activeFullJob.bus = bus;
+        m_activeFullJob.jobId = jobId;
+        m_activeFullJob.directory = rec->info.directory;
+        m_activeFullJob.recordId = rec->info.recordId;
+        m_activeFullJob.round = rec->round;
+        m_activeFullJob.totalPoints = rec->totalPoints;
+        m_activeFullJob.triggerMs = trigMs;
+        m_activeFullJob.record = rec;
+        m_activeFullJob.cancel = cancelFlag;
+        m_activeFullJob.busCfg = fullCfg;
+        m_activeFullJob.busCacheKey = diskKey;
+        m_activeFullJob.streamingGenId = ++m_nextResultGenId;
+
+        if (dock) {
+            dock->setFullDecodeProgress(
+                true, 0,
+                QStringLiteral("正在准备全记录 %1 解码...").arg(BusProtocolDecoders::busDisplayName(bus)));
+        }
+
+        QtConcurrent::run(ScopeThreadPools::protocolDecodePool(),
+                          [self, jobId, rec, bus, fullCfg, scaling, trigMs, cancelFlag, formatEtaText, forceReparse]() {
+            const BusDecodeResult res = SmbProtocolEngine::decodeGenericBusRecording(
+                *rec, fullCfg, scaling, trigMs, cancelFlag.get(),
+                [self, jobId, bus, formatEtaText](const SerialDecoder::FullDecodeProgressInfo &info) {
+                    if (!self) return;
+                    const QString rich = formatEtaText(info);
+                    QMetaObject::invokeMethod(self, [self, jobId, bus, info, rich]() {
+                        if (!self || !self->m_activeFullJob.running || self->m_activeFullJob.jobId != jobId)
+                            return;
+                        if (auto *d = self->m_host.protocolDockWidget ? self->m_host.protocolDockWidget() : nullptr)
+                            d->setFullDecodeProgress(true, info.percent, rich);
+                        if (self->m_activeBus == bus) {
+                            if (auto *pp = self->m_host.replayProtocolPanel ? self->m_host.replayProtocolPanel() : nullptr)
+                                pp->refreshStreamingProgress(QStringLiteral("后台解码中 %1%").arg(info.percent));
+                            if (auto *area = self->m_host.replayPlotArea ? self->m_host.replayPlotArea() : nullptr) {
+                                for (auto *w : area->widgets())
+                                    if (w) w->update();
+                            }
+                        }
+                    }, Qt::QueuedConnection);
+                },
+                [self, jobId, bus](const std::shared_ptr<const BusDecodeStore> &store) {
+                    if (!self || !store) return;
+                    QMetaObject::invokeMethod(self, [self, jobId, bus, store]() {
+                        if (!self || !self->m_activeFullJob.running || self->m_activeFullJob.jobId != jobId)
+                            return;
+                        BusDecodeResult liveRes;
+                        liveRes.valid = true;
+                        liveRes.partial = true;
+                        liveRes.bus = bus;
+                        liveRes.sampleRate = store->sampleRate();
+                        liveRes.summaryNote = QStringLiteral("后台流式解码中...");
+                        liveRes.store = store;
+                        if (self->m_activeBus == bus)
+                            self->pushGenericBusResultToSide(1, bus, true, liveRes);
+                    }, Qt::QueuedConnection);
+                },
+                true, forceReparse);
+
+            if (!self) return;
+            QMetaObject::invokeMethod(self, [self, jobId, bus, res, cancelFlag]() {
+                if (!self || self->m_activeFullJob.jobId != jobId) return;
+                self->m_knownDiskCacheMissKeys.clear();
+                const ActiveFullJob doneJob = self->m_activeFullJob;
+                self->m_activeFullJob.running = false;
+                self->m_activeFullJob.record.reset();
+
+                const bool cancelled = cancelFlag && cancelFlag->load(std::memory_order_relaxed);
+                ProtocolDockWidget *d = self->m_host.protocolDockWidget ? self->m_host.protocolDockWidget() : nullptr;
+
+                if (cancelled && !res.hasAnyFrames()) {
+                    if (d) d->setFullDecodeProgress(false, 0, QStringLiteral("全记录解码已取消"));
+                    return;
+                }
+
+                ++self->m_windowRev;
+                self->m_busPinnedRecord.valid = res.valid;
+                self->m_busPinnedRecord.bus = bus;
+                self->m_busPinnedRecord.directory = doneJob.directory;
+                self->m_busPinnedRecord.recordId = doneJob.recordId;
+                self->m_busPinnedRecord.round = doneJob.round;
+                self->m_busPinnedRecord.totalPoints = doneJob.totalPoints;
+                self->m_busPinnedRecord.triggerMs = doneJob.triggerMs;
+                self->m_busPinnedRecord.cacheKey = doneJob.busCacheKey;
+                self->m_busPinnedRecord.result = res;
+                self->m_busPinnedRecord.generationId = ++self->m_nextResultGenId;
+
+                if (d) {
+                    const QString busName = BusProtocolDecoders::busDisplayName(bus);
+                    const QString statusTxt = cancelled
+                        ? QStringLiteral("全记录 %1 解码已中止（保留 %2 条记录）").arg(busName).arg(res.frameCount())
+                        : QStringLiteral("全记录 %1 解码完成：共 %2 条%3")
+                              .arg(busName)
+                              .arg(res.frameCount())
+                              .arg(res.summaryNote.isEmpty() ? QString() : QStringLiteral(" · %1").arg(res.summaryNote));
+                    d->setFullDecodeProgress(false, cancelled ? 0 : 100, statusTxt);
+                    if (self->m_activeBus == bus)
+                        d->setBusOversampleInfo(bus, res.sampleRate);
+                }
+                if (self->m_activeBus == bus)
+                    self->pushGenericBusResultToSide(1, bus, true, res);
+            }, Qt::QueuedConnection);
+        });
+        return;
+    }
 
     if (m_activeBus == ProtocolBusKind::Spi) {
         SpiDecoderConfig cfg = m_spiConfig;

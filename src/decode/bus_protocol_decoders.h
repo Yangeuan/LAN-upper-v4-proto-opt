@@ -1,12 +1,14 @@
 #ifndef BUS_PROTOCOL_DECODERS_H
 #define BUS_PROTOCOL_DECODERS_H
 
+#include "protocol_decode_store.h"
 #include "spi_decoder.h"
 
 #include <QByteArray>
 #include <QMetaType>
 #include <QString>
 #include <QVector>
+#include <memory>
 
 // ============================================================================
 // 通用总线解码结果结构（统一服务 I²C / CAN 2.0A&B / ARINC 429 / MIL-STD-1553B）
@@ -54,19 +56,29 @@ struct BusDecodeResult {
     bool valid = false;
     bool overviewTooCoarse = false;
     bool partial = false;
+    bool fromDiskCache = false;
     ProtocolBusKind bus = ProtocolBusKind::I2c;
     double sampleRate = 0.0;
     QString summaryNote;
     QVector<BusDecodedFrame> frames;
+    std::shared_ptr<const BusDecodeStore> store;
 
     int totalErrorFrames() const
     {
+        if (store)
+            return int(qMin<quint64>(store->errorFrameCount(), 0x7FFFFFFFULL));
         int n = 0;
         for (const auto &f : frames) {
             if (f.hasError) ++n;
         }
         return n;
     }
+    bool isPaged() const { return store != nullptr; }
+    quint64 frameCount() const { return store ? store->frameCount() : quint64(frames.size()); }
+    quint64 totalErrorFrameCount() const { return store ? store->errorFrameCount() : quint64(totalErrorFrames()); }
+    bool hasAnyFrames() const { return frameCount() > 0; }
+    BusDecodedFrame frameAt(quint64 idx) const;
+    quint64 lowerBoundFrameByTime(double timeMs) const;
 };
 Q_DECLARE_METATYPE(BusDecodeResult)
 
@@ -110,6 +122,8 @@ struct CanDecoderConfig {
     double thresholdV = 1.50;
     double hysteresisV = 0.20;
     bool invertLogic = false; // true = 高电平为显性(0)（例如 CAN_H-CAN_L 差分时显性约 +2V）
+    bool enableDbc = false;
+    QString dbcFilePath;
     SerialDisplayRadix radix = SerialDisplayRadix::Hex;
     bool showBusOverlay = true;
     bool showThresholdLine = false;
@@ -140,6 +154,7 @@ struct Arinc429DecoderConfig {
     double lowThreshV = -3.0;
     double hysteresisV = 0.5;
     bool oddParity = true;
+    bool decodeEngineeringUnits = true;
     SerialDisplayRadix radix = SerialDisplayRadix::Hex;
     bool showBusOverlay = true;
     bool showThresholdLine = false;
@@ -169,6 +184,7 @@ struct Mil1553DecoderConfig {
     double highThreshV = 2.0;
     double lowThreshV = -2.0;
     double hysteresisV = 0.3;
+    bool checkTransactionRules = true;
     SerialDisplayRadix radix = SerialDisplayRadix::Hex;
     bool showBusOverlay = true;
     bool showThresholdLine = false;
@@ -188,6 +204,76 @@ struct Mil1553DecoderConfig {
     }
 };
 Q_DECLARE_METATYPE(Mil1553DecoderConfig)
+
+struct GenericBusFullConfig {
+    ProtocolBusKind bus = ProtocolBusKind::I2c;
+    I2cDecoderConfig i2c;
+    CanDecoderConfig can;
+    Arinc429DecoderConfig a429;
+    Mil1553DecoderConfig m1553;
+
+    bool isValid(int maxCh = 32) const
+    {
+        switch (bus) {
+        case ProtocolBusKind::I2c:      return i2c.isValid(maxCh);
+        case ProtocolBusKind::Can:      return can.isValid(maxCh);
+        case ProtocolBusKind::Arinc429: return a429.isValid(maxCh);
+        case ProtocolBusKind::Mil1553:  return m1553.isValid(maxCh);
+        default:                        return false;
+        }
+    }
+    quint32 requiredChannelMask() const
+    {
+        switch (bus) {
+        case ProtocolBusKind::I2c:      return i2c.requiredChannelMask();
+        case ProtocolBusKind::Can:      return can.requiredChannelMask();
+        case ProtocolBusKind::Arinc429: return a429.requiredChannelMask();
+        case ProtocolBusKind::Mil1553:  return m1553.requiredChannelMask();
+        default:                        return 0u;
+        }
+    }
+    int primaryChannel() const
+    {
+        switch (bus) {
+        case ProtocolBusKind::I2c:      return i2c.sclCh;
+        case ProtocolBusKind::Can:      return can.chA;
+        case ProtocolBusKind::Arinc429: return a429.chA;
+        case ProtocolBusKind::Mil1553:  return m1553.chA;
+        default:                        return 0;
+        }
+    }
+    int secondaryChannel() const
+    {
+        switch (bus) {
+        case ProtocolBusKind::I2c:      return i2c.sdaCh;
+        case ProtocolBusKind::Can:      return can.differential ? can.chB : -1;
+        case ProtocolBusKind::Arinc429: return a429.differential ? a429.chB : -1;
+        case ProtocolBusKind::Mil1553:  return m1553.differential ? m1553.chB : -1;
+        default:                        return -1;
+        }
+    }
+    SerialDisplayRadix radix() const
+    {
+        switch (bus) {
+        case ProtocolBusKind::I2c:      return i2c.radix;
+        case ProtocolBusKind::Can:      return can.radix;
+        case ProtocolBusKind::Arinc429: return a429.radix;
+        case ProtocolBusKind::Mil1553:  return m1553.radix;
+        default:                        return SerialDisplayRadix::Hex;
+        }
+    }
+    quint32 formatFlags() const
+    {
+        switch (bus) {
+        case ProtocolBusKind::I2c:      return i2c.includeRwInAddress ? 1u : 0u;
+        case ProtocolBusKind::Can:      return can.enableDbc ? 1u : 0u;
+        case ProtocolBusKind::Arinc429: return a429.decodeEngineeringUnits ? 1u : 0u;
+        case ProtocolBusKind::Mil1553:  return m1553.checkTransactionRules ? 1u : 0u;
+        default:                        return 0u;
+        }
+    }
+};
+Q_DECLARE_METATYPE(GenericBusFullConfig)
 
 // ============================================================================
 // 解码器与波形合成测试接口
@@ -222,7 +308,45 @@ void synthesizeI2cWaveform(const QVector<I2cSynthTx> &txs,
                            double highV = 3.3,
                            double lowV = 0.0);
 
-// ---- 2. CAN 2.0A / 2.0B ----
+// ---- 2. CAN 2.0A / 2.0B & DBC 物理信号解包 ----
+struct CanDbcSignal {
+    QString name;
+    int startBit = 0;
+    int bitLength = 8;
+    bool littleEndian = true; // @1 = Intel LE, @0 = Motorola BE
+    bool isSigned = false;    // - = signed, + = unsigned
+    double factor = 1.0;
+    double offset = 0.0;
+    QString unit;
+};
+
+struct CanDbcMessage {
+    quint32 canId = 0;
+    bool isExtended = false;
+    int dlc = 8;
+    QString name;
+    QVector<CanDbcSignal> signalsList;
+};
+
+class CanDbcDatabase {
+public:
+    bool parseDbcText(const QString &dbcContent, QString *errOut = nullptr);
+    bool loadFromFile(const QString &filePath, QString *errOut = nullptr);
+    void clear() { m_messages.clear(); }
+    bool isEmpty() const { return m_messages.isEmpty(); }
+    int messageCount() const { return m_messages.size(); }
+    int totalSignalCount() const;
+    const CanDbcMessage *findMessage(quint32 canId, bool isExtended) const;
+    QString unpackFrameSignals(quint32 canId,
+                               bool isExtended,
+                               const QVector<quint32> &payloadBytes,
+                               QString *outMsgName = nullptr) const;
+private:
+    QVector<CanDbcMessage> m_messages;
+};
+
+QString formatArinc429Engineering(quint8 labelOctal, quint32 data19, quint8 ssm);
+
 struct CanSynthFrame {
     quint32 id = 0x123;
     bool extended = false;
@@ -306,6 +430,16 @@ void synthesizeMil1553Waveform(const QVector<Mil1553WordSpec> &words,
 
 // Raw16 通道换算直通辅助（供 ProtocolDecodeController 复用）
 QVector<double> rawToPhys(const SerialDecoder::RawChannelInput &in);
+
+// 紧凑 32B 外存记录双向无损打包与按需格式化（供百 GB 全记录流式解码与 .wddec 秒开复用）
+CompactBusFrame packBusFrameToCompact(ProtocolBusKind bus, const BusDecodedFrame &f);
+BusDecodedFrame unpackCompactBusFrame(const CompactBusFrame &cf,
+                                      quint64 index,
+                                      double sampleRate,
+                                      double baseTimeMs,
+                                      SerialDisplayRadix radix,
+                                      quint32 formatFlags = 1u,
+                                      const QString &dbcPath = QString());
 
 } // namespace BusProtocolDecoders
 

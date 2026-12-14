@@ -195,13 +195,18 @@ bool runFilterSyncOrAsyncSerial(
                 return false;
             const SerialDecodedPacket p = res.packetHeaderAt(i);
             if (!matchBus(p.busId)) continue;
-            if (errorsOnly && p.errorCount == 0) continue;
+            bool mbCrcErr = false;
+            const QString mbStr = (cfg.decodeModbusRtu && (errorsOnly || hasFilter))
+                ? res.formatPacketModbus(i, &mbCrcErr)
+                : QString();
+            if (errorsOnly && p.errorCount == 0 && !mbCrcErr) continue;
             if (hasFilter) {
                 const QString hexStr = res.formatPacketHex(i, cfg.dataBits, 4096);
                 const QString ascStr = res.formatPacketAscii(i, 4096);
                 if (!hexStr.contains(filter, Qt::CaseInsensitive) &&
                     !ascStr.contains(filter, Qt::CaseInsensitive) &&
-                    !p.statusText.contains(filter, Qt::CaseInsensitive))
+                    !p.statusText.contains(filter, Qt::CaseInsensitive) &&
+                    !(cfg.decodeModbusRtu && mbStr.contains(filter, Qt::CaseInsensitive)))
                     continue;
             }
             if (outMatched.size() >= ProtocolTableModel::kMaxFilteredRows) {
@@ -362,6 +367,77 @@ bool runFilterSyncOrAsyncSpi(
             break;
         }
         outMatched.append(i);
+    }
+    return true;
+}
+
+bool runFilterSyncOrAsyncBus(
+    const BusDecodeResult &res,
+    bool errorsOnly,
+    const QString &filter,
+    QVector<quint64> &outMatched,
+    bool &outTruncated,
+    const std::atomic_bool *cancel = nullptr)
+{
+    outMatched.clear();
+    outTruncated = false;
+
+    const bool hasFilter = !filter.isEmpty();
+    const quint64 total = res.frameCount();
+    outMatched.reserve(int(qMin<quint64>(total, 65536ULL)));
+
+    if (res.store && errorsOnly && !hasFilter) {
+        std::vector<CompactBusFrame> chunk(64);
+        for (quint64 blk = 0; blk < total; blk += 64ULL) {
+            if ((blk & 0x3FFFULL) == 0 && cancel && cancel->load(std::memory_order_relaxed))
+                return false;
+            const quint64 blkEnd = std::min<quint64>(total, blk + 64ULL);
+            if (!res.store->anyErrorInRange(blk, blkEnd))
+                continue;
+            const quint64 got = res.store->readFrames(blk, blkEnd - blk, chunk.data());
+            for (quint64 k = 0; k < got; ++k) {
+                if (!chunk[size_t(k)].hasError()) continue;
+                if (outMatched.size() >= ProtocolTableModel::kMaxFilteredRows) {
+                    outTruncated = true;
+                    return true;
+                }
+                outMatched.append(blk + k);
+            }
+        }
+        return true;
+    }
+
+    for (quint64 i = 0; i < total; ) {
+        if ((i & 0x3FFULL) == 0 && cancel && cancel->load(std::memory_order_relaxed))
+            return false;
+        if (res.store && errorsOnly && (i & 63ULL) == 0) {
+            const quint64 blkEnd = std::min<quint64>(total, i + 64ULL);
+            if (!res.store->anyErrorInRange(i, blkEnd)) {
+                i = blkEnd;
+                continue;
+            }
+        }
+        const BusDecodedFrame f = res.frameAt(i);
+        if (errorsOnly && !f.hasError) {
+            ++i;
+            continue;
+        }
+        if (hasFilter) {
+            if (!f.typeTag.contains(filter, Qt::CaseInsensitive) &&
+                !f.idText.contains(filter, Qt::CaseInsensitive) &&
+                !f.dataText.contains(filter, Qt::CaseInsensitive) &&
+                !f.detailText.contains(filter, Qt::CaseInsensitive) &&
+                !f.statusText.contains(filter, Qt::CaseInsensitive)) {
+                ++i;
+                continue;
+            }
+        }
+        if (outMatched.size() >= ProtocolTableModel::kMaxFilteredRows) {
+            outTruncated = true;
+            break;
+        }
+        outMatched.append(i);
+        ++i;
     }
     return true;
 }
@@ -686,8 +762,23 @@ bool exportCsvSnapshotToFile(
         writeBuf.append(serRes.formatPacketHex(i, serCfg.dataBits, 0).toUtf8());
         writeBuf.append("\",\"");
         writeBuf.append(csvEscapeUtf8(serRes.formatPacketAscii(i, 0)));
-        writeBuf.append("\",\"");
-        writeBuf.append(csvEscapeUtf8(p.statusText));
+        if (serCfg.decodeModbusRtu) {
+            bool mbCrcErr = false;
+            const QString mbTxt = serRes.formatPacketModbus(i, &mbCrcErr);
+            writeBuf.append("\",\"");
+            writeBuf.append(csvEscapeUtf8(mbTxt));
+            QString st = p.statusText;
+            if (mbCrcErr && !st.contains(QStringLiteral("Modbus"))) {
+                st = (p.errorCount > 0 && st != QStringLiteral("OK"))
+                    ? (st + QStringLiteral(" · Modbus CRC错"))
+                    : QStringLiteral("Modbus CRC错");
+            }
+            writeBuf.append("\",\"");
+            writeBuf.append(csvEscapeUtf8(st));
+        } else {
+            writeBuf.append("\",\"");
+            writeBuf.append(csvEscapeUtf8(p.statusText));
+        }
         writeBuf.append('"');
         appendUtc(writeBuf, p.startTimeMs);
         writeBuf.append('\n');
@@ -727,7 +818,9 @@ bool exportCsvSnapshotToFile(
     };
 
     if (packetView && nPkts > 0) {
-        writeBuf.append(QStringLiteral("序号,起始时间(ms),结束时间(ms),总线,字节数,HEX报文,ASCII,状态").toUtf8());
+        writeBuf.append((serCfg.decodeModbusRtu
+            ? QStringLiteral("序号,起始时间(ms),结束时间(ms),总线,字节数,HEX报文,ASCII,Modbus_RTU,状态")
+            : QStringLiteral("序号,起始时间(ms),结束时间(ms),总线,字节数,HEX报文,ASCII,状态")).toUtf8());
         writeBuf.append(utcHeader);
         writeBuf.append('\n');
         if (mode == CsvExportMode::FilteredIndices) {
@@ -1125,7 +1218,7 @@ ProtocolTableModel::ProtocolTableModel(QObject *parent)
 quint64 ProtocolTableModel::totalSourceCount() const
 {
     if (isGenericBusKind(m_busKind))
-        return quint64(m_busResult.frames.size());
+        return m_busResult.frameCount();
     if (m_busKind == ProtocolBusKind::Spi)
         return m_packetView ? m_spiResult.transactionCount() : m_spiResult.wordCount();
     return m_packetView ? m_result.packetCount() : m_result.frameCount();
@@ -1166,6 +1259,21 @@ void ProtocolTableModel::setSpiDataIdentity(const SpiDecoderConfig &cfg,
     m_spiCfg = cfg;
     m_spiResult = result;
     m_packetView = packetView;
+    m_errorsOnly = errorsOnly;
+    m_visibleIndices.clear();
+    m_filterTruncated = false;
+    m_useIdentityMap = true;
+    m_identityRowCount = int(qMin<quint64>(totalSourceCount(), quint64(kMaxDisplayRows)));
+    endResetModel();
+}
+
+void ProtocolTableModel::setBusDataIdentity(ProtocolBusKind bus,
+                                            const BusDecodeResult &result,
+                                            bool errorsOnly)
+{
+    beginResetModel();
+    m_busKind = bus;
+    m_busResult = result;
     m_errorsOnly = errorsOnly;
     m_visibleIndices.clear();
     m_filterTruncated = false;
@@ -1263,32 +1371,20 @@ void ProtocolTableModel::setBusDataAndFilter(ProtocolBusKind bus,
                                              const QString &filterText)
 {
     const QString filter = filterText.trimmed();
+    if (filter.isEmpty() && !errorsOnly) {
+        setBusDataIdentity(bus, result, errorsOnly);
+        return;
+    }
+
     beginResetModel();
     m_busKind = bus;
     m_busResult = result;
     m_errorsOnly = errorsOnly;
+    m_useIdentityMap = false;
+    m_identityRowCount = 0;
     m_filterTruncated = false;
     m_visibleIndices.clear();
-    if (filter.isEmpty() && !errorsOnly) {
-        m_useIdentityMap = true;
-        m_identityRowCount = result.frames.size();
-    } else {
-        m_useIdentityMap = false;
-        m_identityRowCount = 0;
-        for (int i = 0; i < result.frames.size(); ++i) {
-            const auto &f = result.frames.at(i);
-            if (errorsOnly && !f.hasError) continue;
-            if (!filter.isEmpty()) {
-                if (!f.typeTag.contains(filter, Qt::CaseInsensitive) &&
-                    !f.idText.contains(filter, Qt::CaseInsensitive) &&
-                    !f.dataText.contains(filter, Qt::CaseInsensitive) &&
-                    !f.detailText.contains(filter, Qt::CaseInsensitive) &&
-                    !f.statusText.contains(filter, Qt::CaseInsensitive))
-                    continue;
-            }
-            m_visibleIndices.append(quint64(i));
-        }
-    }
+    runFilterSyncOrAsyncBus(m_busResult, m_errorsOnly, filter, m_visibleIndices, m_filterTruncated);
     endResetModel();
 }
 
@@ -1345,6 +1441,8 @@ QVariant ProtocolTableModel::headerData(int section, Qt::Orientation orientation
         return QString::fromUtf8(kSpiWordHeaders[section]);
     }
     if (m_packetView) {
+        if (m_cfg.decodeModbusRtu && section == 5)
+            return QStringLiteral("Modbus RTU 语义");
         static const char *kPacketHeaders[] = {
             "#", "起始时间", "总线", "字节数", "HEX 报文", "ASCII", "状态"
         };
@@ -1426,8 +1524,8 @@ QString ProtocolTableModel::spiCellText(int row, int col) const
 QString ProtocolTableModel::busCellText(int row, int col) const
 {
     const quint64 idx = sourceIndex64AtRow(row);
-    if (idx >= quint64(m_busResult.frames.size())) return QString();
-    const auto &f = m_busResult.frames.at(int(idx));
+    if (idx >= m_busResult.frameCount()) return QString();
+    const BusDecodedFrame f = m_busResult.frameAt(idx);
     switch (col) {
     case 0: return QString::number(idx + 1ULL);
     case 1: return formatTimestampMs(f.startTimeMs, m_baseEpochNs);
@@ -1459,8 +1557,21 @@ QString ProtocolTableModel::cellText(int row, int col) const
             return (m_cfg.protocol == SerialProtocol::Rs485) ? QStringLiteral("485") : QStringLiteral("BUS");
         case 3: return QString::number(p.frameCount);
         case 4: return m_result.formatPacketHex(idx, m_cfg.dataBits, 64);
-        case 5: return m_result.formatPacketAscii(idx, 64);
-        case 6: return p.statusText;
+        case 5:
+            if (m_cfg.decodeModbusRtu)
+                return m_result.formatPacketModbus(idx);
+            return m_result.formatPacketAscii(idx, 64);
+        case 6: {
+            if (!m_cfg.decodeModbusRtu || p.statusText.contains(QStringLiteral("Modbus")))
+                return p.statusText;
+            bool mbCrcErr = false;
+            m_result.formatPacketModbus(idx, &mbCrcErr);
+            if (!mbCrcErr)
+                return p.statusText;
+            return (p.errorCount > 0 && p.statusText != QStringLiteral("OK"))
+                ? (p.statusText + QStringLiteral(" · Modbus CRC错"))
+                : QStringLiteral("Modbus CRC错");
+        }
         default: return QString();
         }
     }
@@ -1502,8 +1613,8 @@ QVariant ProtocolTableModel::data(const QModelIndex &index, int role) const
     }
 
     if (isGenericBusKind(m_busKind)) {
-        if (idx >= quint64(m_busResult.frames.size())) return QVariant();
-        const auto &f = m_busResult.frames.at(int(idx));
+        if (idx >= m_busResult.frameCount()) return QVariant();
+        const BusDecodedFrame f = m_busResult.frameAt(idx);
         if (role == Qt::ToolTipRole && col >= 2)
             return QStringLiteral("%1 | %2 | %3\n%4").arg(f.typeTag, f.idText, f.dataText, f.detailText);
         if (role == Qt::TextAlignmentRole) {
@@ -1568,15 +1679,22 @@ QVariant ProtocolTableModel::data(const QModelIndex &index, int role) const
             if (col == 0 || col == 2 || col == 3) return int(Qt::AlignCenter);
             return int(Qt::AlignVCenter | Qt::AlignLeft);
         }
-        if (role == Qt::BackgroundRole && p.errorCount > 0)
+        bool mbCrcErr = false;
+        if (m_cfg.decodeModbusRtu && (role == Qt::BackgroundRole || role == Qt::ForegroundRole))
+            m_result.formatPacketModbus(idx, &mbCrcErr);
+        const bool pktErr = (p.errorCount > 0) || mbCrcErr;
+        if (role == Qt::BackgroundRole && pktErr)
             return QBrush(QColor(0x3D, 0x15, 0x1B));
         if (role == Qt::ForegroundRole) {
             if (col == 2)
                 return QBrush(p.busId == 1 ? QColor(QStringLiteral("#6EDBA8"))
                                            : QColor(QStringLiteral("#79D0EE")));
+            if (col == 5 && m_cfg.decodeModbusRtu)
+                return QBrush(mbCrcErr ? QColor(QStringLiteral("#FF8A8A"))
+                                       : QColor(QStringLiteral("#6EDBA8")));
             if (col == 6)
-                return QBrush(p.errorCount > 0 ? QColor(QStringLiteral("#FF8A8A"))
-                                               : QColor(QStringLiteral("#8598AE")));
+                return QBrush(pktErr ? QColor(QStringLiteral("#FF8A8A"))
+                                     : QColor(QStringLiteral("#8598AE")));
         }
         return QVariant();
     }
@@ -1684,7 +1802,7 @@ int ProtocolTableModel::findRowForSpiWord(int wordIndex) const
 
 int ProtocolTableModel::findRowForBusFrame(int frameIndex) const
 {
-    if (!isGenericBusKind(m_busKind) || frameIndex < 0 || frameIndex >= m_busResult.frames.size())
+    if (!isGenericBusKind(m_busKind) || frameIndex < 0 || quint64(frameIndex) >= m_busResult.frameCount())
         return -1;
     const quint64 target = quint64(frameIndex);
     if (m_useIdentityMap)
@@ -1701,8 +1819,8 @@ bool ProtocolTableModel::rowMatchesFilter(int row, const QString &needle) const
     if (idx == std::numeric_limits<quint64>::max()) return false;
     if (needle.isEmpty()) return true;
     if (isGenericBusKind(m_busKind)) {
-        if (idx >= quint64(m_busResult.frames.size())) return false;
-        const auto &f = m_busResult.frames.at(int(idx));
+        if (idx >= m_busResult.frameCount()) return false;
+        const BusDecodedFrame f = m_busResult.frameAt(idx);
         return f.typeTag.contains(needle, Qt::CaseInsensitive) ||
                f.idText.contains(needle, Qt::CaseInsensitive) ||
                f.dataText.contains(needle, Qt::CaseInsensitive) ||
@@ -1741,8 +1859,13 @@ bool ProtocolTableModel::rowMatchesFilter(int row, const QString &needle) const
     if (m_packetView) {
         const QString hexStr = m_result.formatPacketHex(idx, m_cfg.dataBits, 4096);
         const QString ascStr = m_result.formatPacketAscii(idx, 4096);
-        return hexStr.contains(needle, Qt::CaseInsensitive) ||
-               ascStr.contains(needle, Qt::CaseInsensitive);
+        if (hexStr.contains(needle, Qt::CaseInsensitive) ||
+            ascStr.contains(needle, Qt::CaseInsensitive))
+            return true;
+        if (m_cfg.decodeModbusRtu &&
+            m_result.formatPacketModbus(idx).contains(needle, Qt::CaseInsensitive))
+            return true;
+        return false;
     }
     const SerialDecodedFrame f = m_result.frameAt(idx);
     return f.formatValue(SerialDisplayRadix::Hex, m_cfg.dataBits).contains(needle, Qt::CaseInsensitive) ||
@@ -1939,7 +2062,7 @@ bool ProtocolPanel::isErrorsOnly() const
 bool ProtocolPanel::hasExportableData() const
 {
     if (isGenericBusKind(m_activeBus))
-        return !m_model.busResult().frames.isEmpty();
+        return m_model.busResult().hasAnyFrames();
     return (m_activeBus == ProtocolBusKind::Spi)
         ? m_model.spiResult().hasAnyWords()
         : m_model.result().hasAnyFrames();
@@ -1951,7 +2074,7 @@ void ProtocolPanel::refreshExportMenuState()
     const bool hasData = hasExportableData();
     const quint64 totalRows = m_model.totalSourceCount();
     const quint64 errCnt = isGenericBusKind(m_activeBus)
-        ? quint64(m_model.busResult().totalErrorFrames())
+        ? m_model.busResult().totalErrorFrameCount()
         : (isSpi ? m_model.spiResult().totalErrorWordCount()
                  : m_model.result().totalErrorFrameCount());
     if (m_actExportAll) {
@@ -2000,8 +2123,8 @@ void ProtocolPanel::setActiveBusMode(ProtocolBusKind bus)
     m_activeBus = bus;
     updateToolbarForBus();
     if (isGenericBusKind(bus)) {
-        if (m_exportBtn) m_exportBtn->setEnabled(!m_model.busResult().frames.isEmpty());
-        if (m_summaryLabel && !m_busEnabled && m_model.busResult().frames.isEmpty()) {
+        if (m_exportBtn) m_exportBtn->setEnabled(m_model.busResult().hasAnyFrames());
+        if (m_summaryLabel && !m_busEnabled && !m_model.busResult().hasAnyFrames()) {
             m_summaryLabel->setStyleSheet(QStringLiteral("color:#8598AE; font-size:11px;"));
             m_summaryLabel->setText(QStringLiteral("未启用 %1 解码").arg(BusProtocolDecoders::busDisplayName(bus)));
         }
@@ -2037,26 +2160,33 @@ void ProtocolPanel::updateSummaryText(const QString &overrideStatus)
     if (!m_summaryLabel) return;
     if (isGenericBusKind(m_activeBus)) {
         const auto &result = m_model.busResult();
-        const int errCnt = result.totalErrorFrames();
+        const quint64 totalCnt = result.frameCount();
+        const quint64 errCnt = result.totalErrorFrameCount();
         const QString busName = BusProtocolDecoders::busDisplayName(m_activeBus);
-        if (!m_busEnabled) {
+        if (!m_busEnabled && !result.hasAnyFrames()) {
             m_summaryLabel->setStyleSheet(QStringLiteral("color:#8598AE; font-size:11px;"));
             m_summaryLabel->setText(QStringLiteral("未启用 %1 解码").arg(busName));
         } else if (result.overviewTooCoarse) {
             m_summaryLabel->setStyleSheet(QStringLiteral("color:#E8B66D; font-size:11px;"));
             m_summaryLabel->setText(result.summaryNote.isEmpty()
-                ? QStringLiteral("当前视窗处于降采样概览态，请放大视窗后解码")
+                ? QStringLiteral("当前视窗处于降采样概览态，请放大视窗或点击“全记录后台解码”")
                 : result.summaryNote);
         } else {
             QString txt = result.summaryNote.isEmpty()
-                ? QStringLiteral("%1：共 %2 条 · 异常 %3").arg(busName).arg(result.frames.size()).arg(errCnt)
-                : result.summaryNote;
+                ? QStringLiteral("%1：共 %2 条 · 异常 %3").arg(busName).arg(totalCnt).arg(errCnt)
+                : (result.isPaged()
+                    ? QStringLiteral("%1：共 %2 条 · 异常 %3 · %4").arg(busName).arg(totalCnt).arg(errCnt).arg(result.summaryNote)
+                    : result.summaryNote);
             if (!overrideStatus.isEmpty()) txt += QStringLiteral(" · %1").arg(overrideStatus);
+            if (m_model.isDisplayCapped())
+                txt += QStringLiteral("（表显上限 5000 万行，可用搜索/CSV 导出全量）");
+            else if (m_model.isFilterTruncated())
+                txt += QStringLiteral("（筛选上限 200 万行）");
             const char *col = errCnt > 0 ? "#E07A84" : "#65C69F";
             m_summaryLabel->setStyleSheet(QStringLiteral("color:%1; font-size:11px;").arg(QLatin1String(col)));
             m_summaryLabel->setText(txt);
         }
-        if (m_exportBtn) m_exportBtn->setEnabled(!result.frames.isEmpty());
+        if (m_exportBtn) m_exportBtn->setEnabled(result.hasAnyFrames());
         return;
     }
     if (m_activeBus == ProtocolBusKind::Spi) {
@@ -2232,11 +2362,19 @@ void ProtocolPanel::setBusDecodeResult(ProtocolBusKind bus, bool enabled, const 
 
     const QString filter = m_searchEdit ? m_searchEdit->text().trimmed() : QString();
     const bool errorsOnly = m_errorsOnlyCheck && m_errorsOnlyCheck->isChecked();
+    const bool unfiltered = filter.isEmpty() && !errorsOnly;
+    const quint64 totalRows = result.frameCount();
+
     m_syncing = true;
-    m_model.setBusDataAndFilter(bus, result, errorsOnly, filter);
+    if (unfiltered || totalRows <= kSyncFilterThreshold) {
+        m_model.setBusDataAndFilter(bus, result, errorsOnly, filter);
+    } else {
+        m_model.setBusDataIdentity(bus, result, errorsOnly);
+        startAsyncFilter(++m_filterJobId, filter);
+    }
     applyColumnSizing();
     m_syncing = false;
-    updateSummaryText();
+    updateSummaryText(m_filteringInFlight ? QStringLiteral("正在后台筛选...") : QString());
 }
 
 void ProtocolPanel::selectBusFrame(int frameIndex)
@@ -2273,7 +2411,13 @@ void ProtocolPanel::rebuildTable()
     m_syncing = true;
     if (isGenericBusKind(m_activeBus)) {
         const auto res = m_model.busResult();
-        m_model.setBusDataAndFilter(m_activeBus, res, errorsOnly, filter);
+        const bool unfiltered = filter.isEmpty() && !errorsOnly;
+        if (unfiltered || res.frameCount() <= kSyncFilterThreshold) {
+            m_model.setBusDataAndFilter(m_activeBus, res, errorsOnly, filter);
+        } else {
+            m_model.setBusDataIdentity(m_activeBus, res, errorsOnly);
+            startAsyncFilter(++m_filterJobId, filter);
+        }
     } else if (m_activeBus == ProtocolBusKind::Spi) {
         const auto &res = m_model.spiResult();
         const bool unfiltered = filter.isEmpty() && !errorsOnly;
@@ -2314,6 +2458,27 @@ void ProtocolPanel::startAsyncFilter(quint64 jobId, const QString &filterText)
     const int busFilter = m_busFilter;
     const bool errorsOnly = m_errorsOnlyCheck && m_errorsOnlyCheck->isChecked();
     QPointer<ProtocolPanel> self(this);
+
+    if (isGenericBusKind(bus)) {
+        const BusDecodeResult res = m_model.busResult();
+        QtConcurrent::run(ScopeThreadPools::computePool(),
+                          [self, jobId, res, errorsOnly, filterText, cancel]() {
+            QVector<quint64> matched;
+            bool truncated = false;
+            const bool ok = runFilterSyncOrAsyncBus(res, errorsOnly, filterText,
+                                                    matched, truncated, cancel.get());
+            if (!ok || !self) return;
+            QMetaObject::invokeMethod(self, [self, jobId, matched, truncated]() mutable {
+                if (!self || self->m_filterJobId != jobId) return;
+                self->m_filteringInFlight = false;
+                self->m_syncing = true;
+                self->m_model.applyFilteredIndices(std::move(matched), truncated);
+                self->m_syncing = false;
+                self->updateSummaryText();
+            }, Qt::QueuedConnection);
+        });
+        return;
+    }
 
     if (bus == ProtocolBusKind::Spi) {
         const SpiDecoderConfig cfg = m_spiCfg;
@@ -2455,9 +2620,10 @@ void ProtocolPanel::emitJumpForRow(int row)
     if (srcIdx == std::numeric_limits<quint64>::max()) return;
     if (isGenericBusKind(m_activeBus)) {
         const auto &res = m_model.busResult();
-        if (srcIdx < quint64(res.frames.size())) {
-            const auto &f = res.frames.at(int(srcIdx));
-            emit jumpToTimeRangeRequested(f.startTimeMs, f.endTimeMs, int(srcIdx));
+        if (srcIdx < res.frameCount()) {
+            const BusDecodedFrame f = res.frameAt(srcIdx);
+            const int fInt = (srcIdx < quint64(std::numeric_limits<int>::max())) ? int(srcIdx) : -1;
+            emit jumpToTimeRangeRequested(f.startTimeMs, f.endTimeMs, fInt);
         }
         return;
     }
@@ -2544,39 +2710,129 @@ static bool exportGenericBusCsvToFile(const BusDecodeResult &res,
                                       const QString &path,
                                       bool errorsOnly,
                                       const QVector<quint64> *filteredIndices,
-                                      QString *errOut)
+                                      QString *errOut,
+                                      const std::atomic_bool *cancel = nullptr,
+                                      const std::function<void(int percent)> &onProgress = nullptr)
 {
+    if (path.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("输出路径为空");
+        return false;
+    }
+    const quint64 total = res.frameCount();
+    if (total == 0) {
+        if (errOut) *errOut = QStringLiteral("无解码数据可导出");
+        return false;
+    }
+    if (errorsOnly && res.totalErrorFrameCount() == 0) {
+        if (errOut) *errOut = QStringLiteral("当前解码结果中无异常记录可导出");
+        return false;
+    }
+    if (filteredIndices && filteredIndices->isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("当前筛选条件下无匹配数据可导出");
+        return false;
+    }
+
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
         if (errOut) *errOut = file.errorString();
         return false;
     }
-    QByteArray out("\xEF\xBB\xBF");
-    out.append("Index,StartTime,EndTime,Type,AddressOrID,Data,Detail,Status\r\n");
+    QByteArray writeBuf("\xEF\xBB\xBF");
+    writeBuf.reserve(262144);
+    writeBuf.append("Index,StartTime,EndTime,Type,AddressOrID,Data,Detail,Status\r\n");
 
-    auto writeRow = [&](int idx) {
-        if (idx < 0 || idx >= res.frames.size()) return;
-        const auto &f = res.frames.at(idx);
-        if (errorsOnly && !f.hasError) return;
-        out.append(QByteArray::number(idx + 1)).append(",\"");
-        out.append(csvEscapeUtf8(formatTimestampMs(f.startTimeMs, baseEpochNs))).append("\",\"");
-        out.append(csvEscapeUtf8(formatTimestampMs(f.endTimeMs, baseEpochNs))).append("\",\"");
-        out.append(csvEscapeUtf8(f.typeTag)).append("\",\"");
-        out.append(csvEscapeUtf8(f.idText)).append("\",\"");
-        out.append(csvEscapeUtf8(f.dataText)).append("\",\"");
-        out.append(csvEscapeUtf8(f.detailText)).append("\",\"");
-        out.append(csvEscapeUtf8(f.statusText)).append("\"\r\n");
+    auto flushBuf = [&]() -> bool {
+        if (writeBuf.isEmpty()) return true;
+        const bool ok = (file.write(writeBuf) == writeBuf.size());
+        writeBuf.clear();
+        return ok;
     };
 
+    quint64 writtenRows = 0;
+    auto writeRow = [&](quint64 idx) -> bool {
+        if (idx >= total) return true;
+        const BusDecodedFrame f = res.frameAt(idx);
+        if (errorsOnly && !f.hasError) return true;
+        writeBuf.append(QByteArray::number(idx + 1ULL)).append(",\"");
+        writeBuf.append(csvEscapeUtf8(formatTimestampMs(f.startTimeMs, baseEpochNs))).append("\",\"");
+        writeBuf.append(csvEscapeUtf8(formatTimestampMs(f.endTimeMs, baseEpochNs))).append("\",\"");
+        writeBuf.append(csvEscapeUtf8(f.typeTag)).append("\",\"");
+        writeBuf.append(csvEscapeUtf8(f.idText)).append("\",\"");
+        writeBuf.append(csvEscapeUtf8(f.dataText)).append("\",\"");
+        writeBuf.append(csvEscapeUtf8(f.detailText)).append("\",\"");
+        writeBuf.append(csvEscapeUtf8(f.statusText)).append("\"\r\n");
+        ++writtenRows;
+        if (writeBuf.size() >= 245760 && !flushBuf()) {
+            if (errOut) *errOut = file.errorString();
+            return false;
+        }
+        return true;
+    };
+
+    int lastPct = -1;
     if (filteredIndices) {
-        for (quint64 idx : *filteredIndices) writeRow(int(idx));
+        const quint64 nSel = quint64(filteredIndices->size());
+        for (quint64 pos = 0; pos < nSel; ++pos) {
+            if ((pos & 0x3FFULL) == 0) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) {
+                    file.cancelWriting();
+                    if (errOut) *errOut = QStringLiteral("已取消导出");
+                    return false;
+                }
+                if (onProgress) {
+                    const int pct = int((pos * 100ULL) / qMax<quint64>(1ULL, nSel));
+                    if (pct != lastPct) { lastPct = pct; onProgress(pct); }
+                }
+            }
+            if (!writeRow(filteredIndices->at(int(pos))))
+                return false;
+        }
+    } else if (errorsOnly && res.store) {
+        for (quint64 blk = 0; blk < total; blk += 64ULL) {
+            if ((blk & 0x7FFULL) == 0) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) {
+                    file.cancelWriting();
+                    if (errOut) *errOut = QStringLiteral("已取消导出");
+                    return false;
+                }
+                if (onProgress) {
+                    const int pct = int((blk * 100ULL) / qMax<quint64>(1ULL, total));
+                    if (pct != lastPct) { lastPct = pct; onProgress(pct); }
+                }
+            }
+            const quint64 blkEnd = std::min<quint64>(total, blk + 64ULL);
+            if (!res.store->anyErrorInRange(blk, blkEnd))
+                continue;
+            for (quint64 i = blk; i < blkEnd; ++i) {
+                if (!writeRow(i)) return false;
+            }
+        }
     } else {
-        for (int i = 0; i < res.frames.size(); ++i) writeRow(i);
+        for (quint64 i = 0; i < total; ++i) {
+            if ((i & 0x3FFULL) == 0) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) {
+                    file.cancelWriting();
+                    if (errOut) *errOut = QStringLiteral("已取消导出");
+                    return false;
+                }
+                if (onProgress) {
+                    const int pct = int((i * 100ULL) / qMax<quint64>(1ULL, total));
+                    if (pct != lastPct) { lastPct = pct; onProgress(pct); }
+                }
+            }
+            if (!writeRow(i)) return false;
+        }
     }
-    if (file.write(out) != out.size() || !file.commit()) {
+    if (writtenRows == 0 && (errorsOnly || filteredIndices)) {
+        file.cancelWriting();
+        if (errOut) *errOut = QStringLiteral("当前条件下无匹配的记录可导出");
+        return false;
+    }
+    if (!flushBuf() || !file.commit()) {
         if (errOut) *errOut = file.errorString();
         return false;
     }
+    if (onProgress) onProgress(100);
     return true;
 }
 
@@ -2586,22 +2842,46 @@ static bool exportGenericBusReportToFile(ProtocolBusKind bus,
                                          const QString &path,
                                          QString *errOut)
 {
+    const quint64 nFrames = res.frameCount();
+    const quint64 nErrs = res.totalErrorFrameCount();
+    if (nFrames == 0) {
+        if (errOut) *errOut = QStringLiteral("当前无解码数据可生成诊断报告");
+        return false;
+    }
     QStringList lines;
     lines << QStringLiteral("====================================================================");
     lines << QStringLiteral("  %1 协议解码诊断报告").arg(BusProtocolDecoders::busDisplayName(bus));
     lines << QStringLiteral("====================================================================");
     lines << QStringLiteral("生成时间：%1").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
     lines << QStringLiteral("采样率：%1 Hz").arg(res.sampleRate, 0, 'f', 1);
-    lines << QStringLiteral("解码帧数：%1  |  异常帧数：%2").arg(res.frames.size()).arg(res.totalErrorFrames());
+    lines << QStringLiteral("解码帧数：%1  |  异常帧数：%2").arg(nFrames).arg(nErrs);
     if (!res.summaryNote.isEmpty()) lines << QStringLiteral("摘要：%1").arg(res.summaryNote);
     lines << QString();
     lines << QStringLiteral("--- 前 50 条解码记录 ---");
-    const int lim = qMin(50, res.frames.size());
-    for (int i = 0; i < lim; ++i) {
-        const auto &f = res.frames.at(i);
+    const quint64 lim = qMin<quint64>(50ULL, nFrames);
+    for (quint64 i = 0; i < lim; ++i) {
+        const BusDecodedFrame f = res.frameAt(i);
         lines << QStringLiteral("#%1 [%2] %3 | %4 | %5 | %6 | %7")
-            .arg(i + 1)
+            .arg(i + 1ULL)
             .arg(formatTimestampMs(f.startTimeMs, baseEpochNs), f.typeTag, f.idText, f.dataText, f.detailText, f.statusText);
+    }
+    if (nErrs > 0) {
+        lines << QString();
+        lines << QStringLiteral("--- 异常记录抽样（最多 100 条） ---");
+        int sampled = 0;
+        for (quint64 blk = 0; blk < nFrames && sampled < 100; blk += 64ULL) {
+            const quint64 blkEnd = qMin<quint64>(nFrames, blk + 64ULL);
+            if (res.store && !res.store->anyErrorInRange(blk, blkEnd))
+                continue;
+            for (quint64 i = blk; i < blkEnd && sampled < 100; ++i) {
+                const BusDecodedFrame f = res.frameAt(i);
+                if (!f.hasError) continue;
+                lines << QStringLiteral("  #%1 [%2] %3 | %4 | %5 | %6")
+                    .arg(i + 1ULL)
+                    .arg(formatTimestampMs(f.startTimeMs, baseEpochNs), f.typeTag, f.idText, f.dataText, f.statusText);
+                ++sampled;
+            }
+        }
     }
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
@@ -2624,7 +2904,7 @@ bool ProtocolPanel::exportCsvToFile(const QString &path,
                                     const std::function<void(int percent)> &onProgress) const
 {
     if (isGenericBusKind(m_activeBus))
-        return exportGenericBusCsvToFile(m_model.busResult(), m_baseEpochNs, path, false, nullptr, errOut);
+        return exportGenericBusCsvToFile(m_model.busResult(), m_baseEpochNs, path, false, nullptr, errOut, cancel, onProgress);
     return exportCsvSnapshotToFile(m_activeBus, m_packetView, m_baseEpochNs,
                                    m_cfg, m_model.result(), m_spiCfg, m_model.spiResult(),
                                    path, CsvExportMode::All, QVector<quint64>(),
@@ -2640,7 +2920,7 @@ bool ProtocolPanel::exportFilteredCsvToFile(const QString &path,
         return exportCsvToFile(path, errOut, cancel, onProgress);
     if (isGenericBusKind(m_activeBus)) {
         const auto idx = m_model.visibleIndices();
-        return exportGenericBusCsvToFile(m_model.busResult(), m_baseEpochNs, path, false, &idx, errOut);
+        return exportGenericBusCsvToFile(m_model.busResult(), m_baseEpochNs, path, false, &idx, errOut, cancel, onProgress);
     }
     return exportCsvSnapshotToFile(m_activeBus, m_packetView, m_baseEpochNs,
                                    m_cfg, m_model.result(), m_spiCfg, m_model.spiResult(),
@@ -2654,7 +2934,7 @@ bool ProtocolPanel::exportErrorsCsvToFile(const QString &path,
                                           const std::function<void(int percent)> &onProgress) const
 {
     if (isGenericBusKind(m_activeBus))
-        return exportGenericBusCsvToFile(m_model.busResult(), m_baseEpochNs, path, true, nullptr, errOut);
+        return exportGenericBusCsvToFile(m_model.busResult(), m_baseEpochNs, path, true, nullptr, errOut, cancel, onProgress);
     return exportCsvSnapshotToFile(m_activeBus, m_packetView, m_baseEpochNs,
                                    m_cfg, m_model.result(), m_spiCfg, m_model.spiResult(),
                                    path, CsvExportMode::ErrorsOnly, QVector<quint64>(),
@@ -2708,21 +2988,24 @@ void ProtocolPanel::exportCsv()
     const SerialDecodeResult serRes = m_model.result();
     const SpiDecoderConfig spiCfg = m_spiCfg;
     const SpiDecodeResult spiRes = m_model.spiResult();
+    const BusDecodeResult busRes = m_model.busResult();
     QPointer<ProtocolPanel> self(this);
     QPointer<QProgressDialog> safeDlg(dlg);
     QtConcurrent::run(ScopeThreadPools::backgroundIoPool(),
                       [self, safeDlg, activeBus, packetView, baseEpochNs,
-                       serCfg, serRes, spiCfg, spiRes, path, cancel]() {
+                       serCfg, serRes, spiCfg, spiRes, busRes, path, cancel]() {
         QString err;
-        const bool ok = exportCsvSnapshotToFile(
-            activeBus, packetView, baseEpochNs, serCfg, serRes, spiCfg, spiRes,
-            path, CsvExportMode::All, QVector<quint64>(), &err, cancel.get(),
-            [safeDlg](int pct) {
-                if (!safeDlg) return;
-                QMetaObject::invokeMethod(safeDlg, [safeDlg, pct]() {
-                    if (safeDlg) safeDlg->setValue(pct);
-                }, Qt::QueuedConnection);
-            });
+        auto progCb = [safeDlg](int pct) {
+            if (!safeDlg) return;
+            QMetaObject::invokeMethod(safeDlg, [safeDlg, pct]() {
+                if (safeDlg) safeDlg->setValue(pct);
+            }, Qt::QueuedConnection);
+        };
+        const bool ok = isGenericBusKind(activeBus)
+            ? exportGenericBusCsvToFile(busRes, baseEpochNs, path, false, nullptr, &err, cancel.get(), progCb)
+            : exportCsvSnapshotToFile(
+                activeBus, packetView, baseEpochNs, serCfg, serRes, spiCfg, spiRes,
+                path, CsvExportMode::All, QVector<quint64>(), &err, cancel.get(), progCb);
         QMetaObject::invokeMethod(self ? static_cast<QObject *>(self) : static_cast<QObject *>(qApp),
                                   [self, safeDlg, ok, err, cancel]() {
             if (safeDlg) {
@@ -2780,21 +3063,24 @@ void ProtocolPanel::exportFilteredCsv()
     const SerialDecodeResult serRes = m_model.result();
     const SpiDecoderConfig spiCfg = m_spiCfg;
     const SpiDecodeResult spiRes = m_model.spiResult();
+    const BusDecodeResult busRes = m_model.busResult();
     QPointer<ProtocolPanel> self(this);
     QPointer<QProgressDialog> safeDlg(dlg);
     QtConcurrent::run(ScopeThreadPools::backgroundIoPool(),
                       [self, safeDlg, activeBus, packetView, baseEpochNs,
-                       serCfg, serRes, spiCfg, spiRes, path, indices, cancel]() {
+                       serCfg, serRes, spiCfg, spiRes, busRes, path, indices, cancel]() {
         QString err;
-        const bool ok = exportCsvSnapshotToFile(
-            activeBus, packetView, baseEpochNs, serCfg, serRes, spiCfg, spiRes,
-            path, CsvExportMode::FilteredIndices, indices, &err, cancel.get(),
-            [safeDlg](int pct) {
-                if (!safeDlg) return;
-                QMetaObject::invokeMethod(safeDlg, [safeDlg, pct]() {
-                    if (safeDlg) safeDlg->setValue(pct);
-                }, Qt::QueuedConnection);
-            });
+        auto progCb = [safeDlg](int pct) {
+            if (!safeDlg) return;
+            QMetaObject::invokeMethod(safeDlg, [safeDlg, pct]() {
+                if (safeDlg) safeDlg->setValue(pct);
+            }, Qt::QueuedConnection);
+        };
+        const bool ok = isGenericBusKind(activeBus)
+            ? exportGenericBusCsvToFile(busRes, baseEpochNs, path, false, &indices, &err, cancel.get(), progCb)
+            : exportCsvSnapshotToFile(
+                activeBus, packetView, baseEpochNs, serCfg, serRes, spiCfg, spiRes,
+                path, CsvExportMode::FilteredIndices, indices, &err, cancel.get(), progCb);
         QMetaObject::invokeMethod(self ? static_cast<QObject *>(self) : static_cast<QObject *>(qApp),
                                   [self, safeDlg, ok, err, cancel]() {
             if (safeDlg) {
@@ -2812,7 +3098,7 @@ void ProtocolPanel::exportErrorsCsv()
     if (!hasExportableData()) return;
     const bool isSpi = (m_activeBus == ProtocolBusKind::Spi);
     const quint64 errCnt = isGenericBusKind(m_activeBus)
-        ? quint64(m_model.busResult().totalErrorFrames())
+        ? m_model.busResult().totalErrorFrameCount()
         : (isSpi ? m_model.spiResult().totalErrorWordCount()
                  : m_model.result().totalErrorFrameCount());
     if (errCnt == 0) {
@@ -2853,21 +3139,24 @@ void ProtocolPanel::exportErrorsCsv()
     const SerialDecodeResult serRes = m_model.result();
     const SpiDecoderConfig spiCfg = m_spiCfg;
     const SpiDecodeResult spiRes = m_model.spiResult();
+    const BusDecodeResult busRes = m_model.busResult();
     QPointer<ProtocolPanel> self(this);
     QPointer<QProgressDialog> safeDlg(dlg);
     QtConcurrent::run(ScopeThreadPools::backgroundIoPool(),
                       [self, safeDlg, activeBus, packetView, baseEpochNs,
-                       serCfg, serRes, spiCfg, spiRes, path, cancel]() {
+                       serCfg, serRes, spiCfg, spiRes, busRes, path, cancel]() {
         QString err;
-        const bool ok = exportCsvSnapshotToFile(
-            activeBus, packetView, baseEpochNs, serCfg, serRes, spiCfg, spiRes,
-            path, CsvExportMode::ErrorsOnly, QVector<quint64>(), &err, cancel.get(),
-            [safeDlg](int pct) {
-                if (!safeDlg) return;
-                QMetaObject::invokeMethod(safeDlg, [safeDlg, pct]() {
-                    if (safeDlg) safeDlg->setValue(pct);
-                }, Qt::QueuedConnection);
-            });
+        auto progCb = [safeDlg](int pct) {
+            if (!safeDlg) return;
+            QMetaObject::invokeMethod(safeDlg, [safeDlg, pct]() {
+                if (safeDlg) safeDlg->setValue(pct);
+            }, Qt::QueuedConnection);
+        };
+        const bool ok = isGenericBusKind(activeBus)
+            ? exportGenericBusCsvToFile(busRes, baseEpochNs, path, true, nullptr, &err, cancel.get(), progCb)
+            : exportCsvSnapshotToFile(
+                activeBus, packetView, baseEpochNs, serCfg, serRes, spiCfg, spiRes,
+                path, CsvExportMode::ErrorsOnly, QVector<quint64>(), &err, cancel.get(), progCb);
         QMetaObject::invokeMethod(self ? static_cast<QObject *>(self) : static_cast<QObject *>(qApp),
                                   [self, safeDlg, ok, err, cancel]() {
             if (safeDlg) {

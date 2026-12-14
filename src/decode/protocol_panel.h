@@ -53,6 +53,9 @@ public:
                             const SpiDecodeResult &result,
                             bool packetView,
                             bool errorsOnly);
+    void setBusDataIdentity(ProtocolBusKind bus,
+                            const BusDecodeResult &result,
+                            bool errorsOnly);
     void applyFilteredIndices(QVector<quint64> &&indices, bool truncated);
 
     // 后台流式解码期间增量追加行（beginInsertRows，零模型重置、零滚动跳动）

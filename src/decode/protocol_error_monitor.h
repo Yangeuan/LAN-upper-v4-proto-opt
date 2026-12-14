@@ -1,6 +1,7 @@
 #ifndef PROTOCOL_ERROR_MONITOR_H
 #define PROTOCOL_ERROR_MONITOR_H
 
+#include "bus_protocol_decoders.h"
 #include "serial_decoder.h"
 #include "spi_decoder.h"
 
@@ -36,7 +37,13 @@ struct ProtocolErrorMonitorConfig {
     bool catchIncompleteWord = true;
     bool catchClkGlitch = true;
 
-    // 可选特征值匹配（空格分隔十六进制序列，如 "EE" 或 "AA 55"）
+    // I²C / CAN / ARINC 429 / MIL-STD-1553B 协议异常触发条件
+    bool catchGenericBusErr = true;
+
+    // 命中即停（软触发）：实时示波运行中命中异常或特征帧时自动停止采集并定格波形
+    bool stopAcquisitionOnHit = false;
+
+    // 可选特征值匹配（空格分隔十六进制序列，如 "EE" 或 "AA 55" 或 CAN ID "123"）
     QString matchHexPattern;
 
     // true: 保存全部已使能通道 + 协议通道；false: 仅保存协议涉及通道（极省空间）
@@ -95,13 +102,15 @@ public:
                const SerialDecoderConfig &serCfg,
                const SpiDecoderConfig &spiCfg,
                const ProtocolErrorMonitorConfig &monCfg,
-               QString *errOut = nullptr);
+               QString *errOut = nullptr,
+               const GenericBusFullConfig &busCfg = GenericBusFullConfig{});
     void stop();
     bool isRunning() const { return m_running; }
 
     void updateProtocolConfig(ProtocolBusKind busKind,
                               const SerialDecoderConfig &serCfg,
-                              const SpiDecoderConfig &spiCfg);
+                              const SpiDecoderConfig &spiCfg,
+                              const GenericBusFullConfig &busCfg = GenericBusFullConfig{});
 
     const QVector<ProtocolErrorEvent> &events() const { return m_events; }
     void clearEvents();
@@ -121,6 +130,7 @@ signals:
     void eventCaptured(const ProtocolErrorEvent &event);
     void statsUpdated(const ProtocolErrorMonitorStats &stats);
     void monitorError(const QString &message);
+    void softTriggerStopRequested(ProtocolBusKind busKind, const QString &errorType, const QString &summary);
 
 private:
     struct PendingCapture {
@@ -156,6 +166,7 @@ private:
         ProtocolBusKind busKind = ProtocolBusKind::Serial;
         SerialDecoderConfig serCfg;
         SpiDecoderConfig spiCfg;
+        GenericBusFullConfig busCfg;
         ProtocolErrorMonitorConfig monCfg;
         double sampleRate = 1000000.0;
         quint64 errorOffsetSample = 0;
@@ -168,10 +179,13 @@ private:
     void onModelBuffersCleared();
     void onWatchdogTick();
 
+    int primaryMonitorChannel() const;
     void resetStreamDecoders(double sampleRate);
     void parseMatchPattern();
     void handleSerialFrames(int busId, const CompactSerialFrame *frames, size_t count);
     void handleSpiWords(const CompactSpiWord *words, size_t count);
+    void decodeGenericBusWindow(bool flushTail);
+    bool matchGenericBusFramePattern(const BusDecodedFrame &f) const;
     void evaluateTrigger(quint64 errorGlobalSample, const QString &errorType, const QString &summary,
                          bool fromFiniteCapture);
 
@@ -201,6 +215,7 @@ private:
     ProtocolBusKind m_busKind = ProtocolBusKind::Serial;
     SerialDecoderConfig m_serCfg;
     SpiDecoderConfig m_spiCfg;
+    GenericBusFullConfig m_busCfg;
     ProtocolErrorMonitorConfig m_monCfg;
 
     QVector<quint32> m_matchPattern;
@@ -211,6 +226,12 @@ private:
     SerialBusStreamDecoder m_serTxDec;
     SerialBusStreamDecoder m_serRxDec;
     SpiBusStreamDecoder m_spiDec;
+
+    // 通用四总线（I²C / CAN / ARINC 429 / 1553B）O(1) 滑窗流式状态
+    QVector<double> m_busWinA;
+    QVector<double> m_busWinB;
+    quint64 m_busWinStartGlobal = 0;
+    quint64 m_busCommittedStart = 0;
 
     double m_streamSampleRate = 0.0;
     bool m_hasCursor = false;

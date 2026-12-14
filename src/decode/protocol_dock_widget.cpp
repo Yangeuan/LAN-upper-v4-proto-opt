@@ -371,10 +371,14 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
     m_serBaudCombo->setCurrentText(QStringLiteral("115200"));
     connect(m_serBaudCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
         updateSummaryLabel();
+        if (m_lastKnownSampleRate > 0.0)
+            setSerialOversampleInfo(m_lastKnownSampleRate, serialConfig().baudRate);
         emitSerialConfig();
     });
     connect(m_serBaudCombo->lineEdit(), &QLineEdit::editingFinished, this, [this]() {
         updateSummaryLabel();
+        if (m_lastKnownSampleRate > 0.0)
+            setSerialOversampleInfo(m_lastKnownSampleRate, serialConfig().baudRate);
         emitSerialConfig();
     });
     m_serAutoBaudBtn = new QPushButton(QStringLiteral("自动探测"), baudRow);
@@ -470,6 +474,14 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
         emitSerialConfig();
     });
     fmtForm->addRow(QStringLiteral("分包间隔"), m_serGapSpin);
+
+    m_serModbusCheck = new QCheckBox(QStringLiteral("启用 Modbus RTU 报文语义与 CRC16"), fmtBox);
+    m_serModbusCheck->setObjectName(QStringLiteral("serModbusCheck"));
+    m_serModbusCheck->setToolTip(QStringLiteral("在“按报文”视图中自动按 Modbus RTU 解析从站地址、功能码 01..06/0F/10、寄存器值并核验 IBM CRC-16"));
+    connect(m_serModbusCheck, &QCheckBox::toggled, this, [this]() {
+        emitSerialConfig();
+    });
+    fmtForm->addRow(QStringLiteral("应用层协议"), m_serModbusCheck);
 
     auto *ovCol = new QWidget(fmtBox);
     auto *ovLay = new QVBoxLayout(ovCol);
@@ -827,6 +839,9 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
         m_i2cSdaCombo = new QComboBox(box);
         populateSerial32Channels(m_i2cSdaCombo);
         m_i2cSdaCombo->setCurrentIndex(1);
+        m_i2cOversampleLabel = new QLabel(QStringLiteral("等待采样数据"), box);
+        m_i2cOversampleLabel->setWordWrap(true);
+        m_i2cOversampleLabel->setStyleSheet(QStringLiteral("color:#8EA2B8; font-size:11px;"));
         m_i2cSclThreshSpin = createThresholdSpin(box, 1.65);
         m_i2cSdaThreshSpin = createThresholdSpin(box, 1.65);
         m_i2cHystSpin = new QDoubleSpinBox(box);
@@ -845,6 +860,7 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
 
         form->addRow(QStringLiteral("SCL 时钟"), m_i2cSclCombo);
         form->addRow(QStringLiteral("SDA 数据"), m_i2cSdaCombo);
+        form->addRow(QStringLiteral("采样率护栏"), m_i2cOversampleLabel);
         form->addRow(QStringLiteral("SCL 阈值"), m_i2cSclThreshSpin);
         form->addRow(QStringLiteral("SDA 阈值"), m_i2cSdaThreshSpin);
         form->addRow(QStringLiteral("迟滞宽度"), m_i2cHystSpin);
@@ -891,6 +907,10 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
             m_canBitrateCombo->addItem(QString::number(br), br);
         m_canBitrateCombo->setCurrentText(QStringLiteral("500000"));
 
+        m_canOversampleLabel = new QLabel(QStringLiteral("等待采样数据"), box);
+        m_canOversampleLabel->setWordWrap(true);
+        m_canOversampleLabel->setStyleSheet(QStringLiteral("color:#8EA2B8; font-size:11px;"));
+
         m_canSamplePtSpin = new QDoubleSpinBox(box);
         m_canSamplePtSpin->setRange(50.0, 90.0);
         m_canSamplePtSpin->setDecimals(1);
@@ -907,6 +927,34 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
         m_canInvertCheck = new QCheckBox(QStringLiteral("高电平为显性(0)（差分推荐）"), box);
         auto *autoBtn = new QPushButton(QStringLiteral("自动阈值"), box);
         connect(autoBtn, &QPushButton::clicked, this, &ProtocolDockWidget::busAutoThresholdRequested);
+
+        m_canDbcCheck = new QCheckBox(QStringLiteral("启用 DBC 物理信号解包"), box);
+        m_canDbcCheck->setObjectName(QStringLiteral("canDbcCheck"));
+        auto *dbcRow = new QWidget(box);
+        auto *dbcLay = new QHBoxLayout(dbcRow);
+        dbcLay->setContentsMargins(0, 0, 0, 0);
+        dbcLay->setSpacing(4);
+        m_canDbcPathEdit = new QLineEdit(dbcRow);
+        m_canDbcPathEdit->setObjectName(QStringLiteral("canDbcPathEdit"));
+        m_canDbcPathEdit->setPlaceholderText(QStringLiteral("选择 .dbc 数据库文件..."));
+        m_canDbcBrowseBtn = new QPushButton(QStringLiteral("浏览"), dbcRow);
+        m_canDbcBrowseBtn->setFixedWidth(44);
+        connect(m_canDbcBrowseBtn, &QPushButton::clicked, this, [this]() {
+            const QString cur = m_canDbcPathEdit ? m_canDbcPathEdit->text().trimmed() : QString();
+            const QString chosen = QFileDialog::getOpenFileName(
+                this, QStringLiteral("选择 Vector CAN DBC 数据库文件"), cur,
+                QStringLiteral("CAN DBC 文件 (*.dbc);;所有文件 (*.*)"));
+            if (!chosen.isEmpty() && m_canDbcPathEdit) {
+                m_canDbcPathEdit->setText(QDir::toNativeSeparators(chosen));
+                if (m_canDbcCheck && !m_canDbcCheck->isChecked())
+                    m_canDbcCheck->setChecked(true);
+                else
+                    emitCanConfig();
+            }
+        });
+        dbcLay->addWidget(m_canDbcPathEdit, 1);
+        dbcLay->addWidget(m_canDbcBrowseBtn);
+
         m_canRadixCombo = makeRadixCombo(box);
         m_canShowBusCheck = new QCheckBox(QStringLiteral("叠加 CAN 总线条带"), box);
         m_canShowBusCheck->setChecked(true);
@@ -916,11 +964,14 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
         form->addRow(QStringLiteral("CAN_H / RX"), m_canChACombo);
         form->addRow(QStringLiteral("CAN_L"), m_canChBCombo);
         form->addRow(QStringLiteral("波特率(bps)"), m_canBitrateCombo);
+        form->addRow(QStringLiteral("采样率护栏"), m_canOversampleLabel);
         form->addRow(QStringLiteral("采样点"), m_canSamplePtSpin);
         form->addRow(QStringLiteral("判决阈值"), m_canThreshSpin);
         form->addRow(QStringLiteral("迟滞宽度"), m_canHystSpin);
         form->addRow(QStringLiteral("显性极性"), m_canInvertCheck);
         form->addRow(QStringLiteral("快速校准"), autoBtn);
+        form->addRow(QStringLiteral("DBC 信号库"), m_canDbcCheck);
+        form->addRow(QStringLiteral("DBC 文件"), dbcRow);
         form->addRow(QStringLiteral("显示进制"), m_canRadixCombo);
         form->addRow(QStringLiteral("波形叠加"), m_canShowBusCheck);
         form->addRow(QStringLiteral("阈值参考"), m_canShowThreshCheck);
@@ -936,12 +987,21 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
             emitCanConfig();
         });
         for (auto *cb : {m_canChACombo, m_canChBCombo, m_canBitrateCombo, m_canRadixCombo})
-            connect(cb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { emitCanConfig(); });
-        connect(m_canBitrateCombo->lineEdit(), &QLineEdit::editingFinished, this, [this]() { emitCanConfig(); });
+            connect(cb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+                if (m_lastKnownSampleRate > 0.0)
+                    setBusOversampleInfo(ProtocolBusKind::Can, m_lastKnownSampleRate);
+                emitCanConfig();
+            });
+        connect(m_canBitrateCombo->lineEdit(), &QLineEdit::editingFinished, this, [this]() {
+            if (m_lastKnownSampleRate > 0.0)
+                setBusOversampleInfo(ProtocolBusKind::Can, m_lastKnownSampleRate);
+            emitCanConfig();
+        });
         for (auto *sp : {m_canSamplePtSpin, m_canThreshSpin, m_canHystSpin})
             connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this]() { emitCanConfig(); });
-        for (auto *ck : {m_canInvertCheck, m_canShowBusCheck, m_canShowThreshCheck})
+        for (auto *ck : {m_canInvertCheck, m_canDbcCheck, m_canShowBusCheck, m_canShowThreshCheck})
             connect(ck, &QCheckBox::toggled, this, [this]() { emitCanConfig(); });
+        connect(m_canDbcPathEdit, &QLineEdit::editingFinished, this, [this]() { emitCanConfig(); });
     }
     m_cfgStack->addWidget(m_canConfigBody); // index 3: CAN
 
@@ -972,6 +1032,10 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
         m_a429BitrateCombo->addItem(QStringLiteral("12500"), 12500);
         m_a429BitrateCombo->setCurrentIndex(0);
 
+        m_a429OversampleLabel = new QLabel(QStringLiteral("等待采样数据"), box);
+        m_a429OversampleLabel->setWordWrap(true);
+        m_a429OversampleLabel->setStyleSheet(QStringLiteral("color:#8EA2B8; font-size:11px;"));
+
         m_a429HighThreshSpin = createThresholdSpin(box, 3.0);
         m_a429LowThreshSpin  = createThresholdSpin(box, -3.0);
         m_a429HystSpin = new QDoubleSpinBox(box);
@@ -987,6 +1051,9 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
 
         auto *autoBtn = new QPushButton(QStringLiteral("自动高低阈值"), box);
         connect(autoBtn, &QPushButton::clicked, this, &ProtocolDockWidget::busAutoThresholdRequested);
+        m_a429EngCheck = new QCheckBox(QStringLiteral("解析航电 BNR 工程物理量与 SSM"), box);
+        m_a429EngCheck->setObjectName(QStringLiteral("a429EngCheck"));
+        m_a429EngCheck->setChecked(true);
         m_a429RadixCombo = makeRadixCombo(box);
         m_a429ShowBusCheck = new QCheckBox(QStringLiteral("叠加 429 总线条带"), box);
         m_a429ShowBusCheck->setChecked(true);
@@ -996,11 +1063,13 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
         form->addRow(QStringLiteral("通道 A(+)"), m_a429ChACombo);
         form->addRow(QStringLiteral("通道 B(−)"), m_a429ChBCombo);
         form->addRow(QStringLiteral("速率(bps)"), m_a429BitrateCombo);
+        form->addRow(QStringLiteral("采样率护栏"), m_a429OversampleLabel);
         form->addRow(QStringLiteral("高阈值 (+1)"), m_a429HighThreshSpin);
         form->addRow(QStringLiteral("低阈值 (−1)"), m_a429LowThreshSpin);
         form->addRow(QStringLiteral("迟滞宽度"), m_a429HystSpin);
         form->addRow(QStringLiteral("奇偶校验"), m_a429ParityCombo);
         form->addRow(QStringLiteral("快速校准"), autoBtn);
+        form->addRow(QStringLiteral("航电字典"), m_a429EngCheck);
         form->addRow(QStringLiteral("显示进制"), m_a429RadixCombo);
         form->addRow(QStringLiteral("波形叠加"), m_a429ShowBusCheck);
         form->addRow(QStringLiteral("阈值参考"), m_a429ShowThreshCheck);
@@ -1011,11 +1080,19 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
             emitArinc429Config();
         });
         for (auto *cb : {m_a429ChACombo, m_a429ChBCombo, m_a429BitrateCombo, m_a429ParityCombo, m_a429RadixCombo})
-            connect(cb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { emitArinc429Config(); });
-        connect(m_a429BitrateCombo->lineEdit(), &QLineEdit::editingFinished, this, [this]() { emitArinc429Config(); });
+            connect(cb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+                if (m_lastKnownSampleRate > 0.0)
+                    setBusOversampleInfo(ProtocolBusKind::Arinc429, m_lastKnownSampleRate);
+                emitArinc429Config();
+            });
+        connect(m_a429BitrateCombo->lineEdit(), &QLineEdit::editingFinished, this, [this]() {
+            if (m_lastKnownSampleRate > 0.0)
+                setBusOversampleInfo(ProtocolBusKind::Arinc429, m_lastKnownSampleRate);
+            emitArinc429Config();
+        });
         for (auto *sp : {m_a429HighThreshSpin, m_a429LowThreshSpin, m_a429HystSpin})
             connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this]() { emitArinc429Config(); });
-        for (auto *ck : {m_a429ShowBusCheck, m_a429ShowThreshCheck})
+        for (auto *ck : {m_a429EngCheck, m_a429ShowBusCheck, m_a429ShowThreshCheck})
             connect(ck, &QCheckBox::toggled, this, [this]() { emitArinc429Config(); });
     }
     m_cfgStack->addWidget(m_a429ConfigBody); // index 4: ARINC 429
@@ -1046,6 +1123,10 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
         m_m1553BitrateCombo->addItem(QStringLiteral("1000000"), 1000000);
         m_m1553BitrateCombo->setCurrentIndex(0);
 
+        m_m1553OversampleLabel = new QLabel(QStringLiteral("等待采样数据"), box);
+        m_m1553OversampleLabel->setWordWrap(true);
+        m_m1553OversampleLabel->setStyleSheet(QStringLiteral("color:#8EA2B8; font-size:11px;"));
+
         m_m1553HighThreshSpin = createThresholdSpin(box, 2.0);
         m_m1553LowThreshSpin  = createThresholdSpin(box, -2.0);
         m_m1553HystSpin = new QDoubleSpinBox(box);
@@ -1057,6 +1138,9 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
 
         auto *autoBtn = new QPushButton(QStringLiteral("自动高低阈值"), box);
         connect(autoBtn, &QPushButton::clicked, this, &ProtocolDockWidget::busAutoThresholdRequested);
+        m_m1553TxRuleCheck = new QCheckBox(QStringLiteral("校验消息字数与 RT 响应时间 (4~12µs)"), box);
+        m_m1553TxRuleCheck->setObjectName(QStringLiteral("m1553TxRuleCheck"));
+        m_m1553TxRuleCheck->setChecked(true);
         m_m1553RadixCombo = makeRadixCombo(box);
         m_m1553ShowBusCheck = new QCheckBox(QStringLiteral("叠加 1553B 总线条带"), box);
         m_m1553ShowBusCheck->setChecked(true);
@@ -1066,10 +1150,12 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
         form->addRow(QStringLiteral("通道 Bus+"), m_m1553ChACombo);
         form->addRow(QStringLiteral("通道 Bus−"), m_m1553ChBCombo);
         form->addRow(QStringLiteral("速率(bps)"), m_m1553BitrateCombo);
+        form->addRow(QStringLiteral("采样率护栏"), m_m1553OversampleLabel);
         form->addRow(QStringLiteral("高阈值 (+1)"), m_m1553HighThreshSpin);
         form->addRow(QStringLiteral("低阈值 (−1)"), m_m1553LowThreshSpin);
         form->addRow(QStringLiteral("迟滞宽度"), m_m1553HystSpin);
         form->addRow(QStringLiteral("快速校准"), autoBtn);
+        form->addRow(QStringLiteral("事务审计"), m_m1553TxRuleCheck);
         form->addRow(QStringLiteral("显示进制"), m_m1553RadixCombo);
         form->addRow(QStringLiteral("波形叠加"), m_m1553ShowBusCheck);
         form->addRow(QStringLiteral("阈值参考"), m_m1553ShowThreshCheck);
@@ -1080,11 +1166,19 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
             emitMil1553Config();
         });
         for (auto *cb : {m_m1553ChACombo, m_m1553ChBCombo, m_m1553BitrateCombo, m_m1553RadixCombo})
-            connect(cb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() { emitMil1553Config(); });
-        connect(m_m1553BitrateCombo->lineEdit(), &QLineEdit::editingFinished, this, [this]() { emitMil1553Config(); });
+            connect(cb, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+                if (m_lastKnownSampleRate > 0.0)
+                    setBusOversampleInfo(ProtocolBusKind::Mil1553, m_lastKnownSampleRate);
+                emitMil1553Config();
+            });
+        connect(m_m1553BitrateCombo->lineEdit(), &QLineEdit::editingFinished, this, [this]() {
+            if (m_lastKnownSampleRate > 0.0)
+                setBusOversampleInfo(ProtocolBusKind::Mil1553, m_lastKnownSampleRate);
+            emitMil1553Config();
+        });
         for (auto *sp : {m_m1553HighThreshSpin, m_m1553LowThreshSpin, m_m1553HystSpin})
             connect(sp, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this]() { emitMil1553Config(); });
-        for (auto *ck : {m_m1553ShowBusCheck, m_m1553ShowThreshCheck})
+        for (auto *ck : {m_m1553TxRuleCheck, m_m1553ShowBusCheck, m_m1553ShowThreshCheck})
             connect(ck, &QCheckBox::toggled, this, [this]() { emitMil1553Config(); });
     }
     m_cfgStack->addWidget(m_m1553ConfigBody); // index 5: MIL-STD-1553B
@@ -1250,6 +1344,17 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
     m_monSpiFilterWrap->setVisible(false);
     monLay->addWidget(m_monSpiFilterWrap);
 
+    m_monGenericFilterWrap = new QWidget(monBox);
+    auto *genFltLay = new QHBoxLayout(m_monGenericFilterWrap);
+    genFltLay->setContentsMargins(0, 0, 0, 0);
+    genFltLay->setSpacing(6);
+    m_monGenericErrCheck = new QCheckBox(QStringLiteral("协议错误帧 (NACK/CRC/奇偶/曼彻斯特/RT超时)"), m_monGenericFilterWrap);
+    m_monGenericErrCheck->setChecked(true);
+    genFltLay->addWidget(m_monGenericErrCheck);
+    genFltLay->addStretch(1);
+    m_monGenericFilterWrap->setVisible(false);
+    monLay->addWidget(m_monGenericFilterWrap);
+
     auto *patRow = new QHBoxLayout();
     patRow->setSpacing(4);
     m_monHexEdit = new QLineEdit(monBox);
@@ -1263,6 +1368,13 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
     patRow->addWidget(m_monHexEdit, 1);
     patRow->addWidget(m_monSaveAllChCheck);
     monLay->addLayout(patRow);
+
+    m_monStopOnHitCheck = new QCheckBox(QStringLiteral("命中即停 (实时示波软触发定格)"), monBox);
+    m_monStopOnHitCheck->setObjectName(QStringLiteral("protocolMonStopOnHitCheck"));
+    m_monStopOnHitCheck->setToolTip(QStringLiteral(
+        "勾选后：实时示波运行期间一旦命中上方协议错误或目标 ID/HEX 特征，立即自动停止示波采集并聚焦到命中帧"));
+    connect(m_monStopOnHitCheck, &QCheckBox::toggled, this, [this]() { saveMonitorSettings(); });
+    monLay->addWidget(m_monStopOnHitCheck);
 
     auto *dirRow = new QHBoxLayout();
     dirRow->setSpacing(3);
@@ -1426,7 +1538,9 @@ void ProtocolDockWidget::setActiveBus(ProtocolBusKind bus)
     if (m_replayTable)
         m_replayTable->setActiveBusMode(bus);
     if (m_serReplayBox)
-        m_serReplayBox->setVisible(m_recordReplay && !isGenericBusKind(bus));
+        m_serReplayBox->setVisible(m_recordReplay);
+    if (m_lastKnownSampleRate > 0.0 && isGenericBusKind(bus))
+        setBusOversampleInfo(bus, m_lastKnownSampleRate);
     updateMonitorVisibility();
     updateSummaryLabel();
 }
@@ -1459,7 +1573,7 @@ void ProtocolDockWidget::setRecordReplayMode(bool recordReplay)
 {
     m_recordReplay = recordReplay;
     if (m_serReplayBox)
-        m_serReplayBox->setVisible(recordReplay && !isGenericBusKind(m_activeBus));
+        m_serReplayBox->setVisible(recordReplay);
     updateMonitorVisibility();
 }
 
@@ -1467,10 +1581,16 @@ void ProtocolDockWidget::updateMonitorVisibility()
 {
     const bool genericBus = isGenericBusKind(m_activeBus);
     if (m_liveMonitorBox)
-        m_liveMonitorBox->setVisible(m_liveMode && !m_recordReplay && !genericBus);
+        m_liveMonitorBox->setVisible(m_liveMode && !m_recordReplay);
     const bool isSpi = (m_activeBus == ProtocolBusKind::Spi);
     if (m_monSerialFilterWrap) m_monSerialFilterWrap->setVisible(!isSpi && !genericBus);
     if (m_monSpiFilterWrap) m_monSpiFilterWrap->setVisible(isSpi);
+    if (m_monGenericFilterWrap) m_monGenericFilterWrap->setVisible(genericBus);
+    if (m_monHexEdit) {
+        m_monHexEdit->setPlaceholderText(genericBus
+            ? QStringLiteral("目标 ID/字节 HEX (可选 如 123 或 50 A5)")
+            : QStringLiteral("特征 HEX (可选 如 EE 或 AA 55)"));
+    }
 }
 
 void ProtocolDockWidget::loadMonitorSettings()
@@ -1487,6 +1607,7 @@ void ProtocolDockWidget::loadMonitorSettings()
     if (m_monCooldownSpin) m_monCooldownSpin->setValue(s.value(QStringLiteral("cooldownMs"), 500.0).toDouble());
     if (m_monMaxEventsSpin) m_monMaxEventsSpin->setValue(s.value(QStringLiteral("maxEvents"), 200).toInt());
     if (m_monSaveAllChCheck) m_monSaveAllChCheck->setChecked(s.value(QStringLiteral("saveAllCh"), true).toBool());
+    if (m_monStopOnHitCheck) m_monStopOnHitCheck->setChecked(s.value(QStringLiteral("stopOnHit"), false).toBool());
     if (m_monHexEdit) m_monHexEdit->setText(s.value(QStringLiteral("matchHex")).toString());
     s.endGroup();
 }
@@ -1501,6 +1622,7 @@ void ProtocolDockWidget::saveMonitorSettings() const
     if (m_monCooldownSpin) s.setValue(QStringLiteral("cooldownMs"), m_monCooldownSpin->value());
     if (m_monMaxEventsSpin) s.setValue(QStringLiteral("maxEvents"), m_monMaxEventsSpin->value());
     if (m_monSaveAllChCheck) s.setValue(QStringLiteral("saveAllCh"), m_monSaveAllChCheck->isChecked());
+    if (m_monStopOnHitCheck) s.setValue(QStringLiteral("stopOnHit"), m_monStopOnHitCheck->isChecked());
     if (m_monHexEdit) s.setValue(QStringLiteral("matchHex"), m_monHexEdit->text().trimmed());
     s.endGroup();
 }
@@ -1519,6 +1641,8 @@ ProtocolErrorMonitorConfig ProtocolDockWidget::monitorConfig() const
     cfg.catchBreak = !m_monBreakCheck || m_monBreakCheck->isChecked();
     cfg.catchIncompleteWord = !m_monIncompleteCheck || m_monIncompleteCheck->isChecked();
     cfg.catchClkGlitch = !m_monGlitchCheck || m_monGlitchCheck->isChecked();
+    cfg.catchGenericBusErr = !m_monGenericErrCheck || m_monGenericErrCheck->isChecked();
+    cfg.stopAcquisitionOnHit = m_monStopOnHitCheck && m_monStopOnHitCheck->isChecked();
     cfg.matchHexPattern = m_monHexEdit ? m_monHexEdit->text().trimmed() : QString();
     cfg.saveAllEnabledChannels = !m_monSaveAllChCheck || m_monSaveAllChCheck->isChecked();
     return cfg;
@@ -1537,8 +1661,9 @@ void ProtocolDockWidget::setMonitorRunning(bool running)
                        static_cast<QWidget *>(m_monCooldownSpin), static_cast<QWidget *>(m_monMaxEventsSpin),
                        static_cast<QWidget *>(m_monParityCheck), static_cast<QWidget *>(m_monFramingCheck),
                        static_cast<QWidget *>(m_monBreakCheck), static_cast<QWidget *>(m_monIncompleteCheck),
-                       static_cast<QWidget *>(m_monGlitchCheck), static_cast<QWidget *>(m_monHexEdit),
-                       static_cast<QWidget *>(m_monSaveAllChCheck), static_cast<QWidget *>(m_monBrowseDirBtn)}) {
+                       static_cast<QWidget *>(m_monGlitchCheck), static_cast<QWidget *>(m_monGenericErrCheck),
+                       static_cast<QWidget *>(m_monHexEdit), static_cast<QWidget *>(m_monSaveAllChCheck),
+                       static_cast<QWidget *>(m_monBrowseDirBtn)}) {
         if (w) w->setEnabled(editable);
     }
 }
@@ -1814,6 +1939,8 @@ CanDecoderConfig ProtocolDockWidget::canConfig() const
     cfg.thresholdV = m_canThreshSpin ? m_canThreshSpin->value() : 1.50;
     cfg.hysteresisV = m_canHystSpin ? m_canHystSpin->value() : 0.20;
     cfg.invertLogic = m_canInvertCheck && m_canInvertCheck->isChecked();
+    cfg.enableDbc = m_canDbcCheck && m_canDbcCheck->isChecked();
+    cfg.dbcFilePath = m_canDbcPathEdit ? QDir::fromNativeSeparators(m_canDbcPathEdit->text().trimmed()) : QString();
     cfg.radix = static_cast<SerialDisplayRadix>(m_canRadixCombo ? m_canRadixCombo->currentData().toInt() : 0);
     cfg.showBusOverlay = !m_canShowBusCheck || m_canShowBusCheck->isChecked();
     cfg.showThresholdLine = m_canShowThreshCheck && m_canShowThreshCheck->isChecked();
@@ -1834,6 +1961,8 @@ void ProtocolDockWidget::syncCanUi(const CanDecoderConfig &cfg)
     if (m_canThreshSpin) m_canThreshSpin->setValue(cfg.thresholdV);
     if (m_canHystSpin) m_canHystSpin->setValue(cfg.hysteresisV);
     if (m_canInvertCheck) m_canInvertCheck->setChecked(cfg.invertLogic);
+    if (m_canDbcCheck) m_canDbcCheck->setChecked(cfg.enableDbc);
+    if (m_canDbcPathEdit) m_canDbcPathEdit->setText(QDir::toNativeSeparators(cfg.dbcFilePath));
     if (m_canRadixCombo) m_canRadixCombo->setCurrentIndex(qMax(0, m_canRadixCombo->findData(int(cfg.radix))));
     if (m_canShowBusCheck) m_canShowBusCheck->setChecked(cfg.showBusOverlay);
     if (m_canShowThreshCheck) m_canShowThreshCheck->setChecked(cfg.showThresholdLine);
@@ -1856,6 +1985,7 @@ Arinc429DecoderConfig ProtocolDockWidget::arinc429Config() const
     cfg.lowThreshV = m_a429LowThreshSpin ? m_a429LowThreshSpin->value() : -3.0;
     cfg.hysteresisV = m_a429HystSpin ? m_a429HystSpin->value() : 0.5;
     cfg.oddParity = !m_a429ParityCombo || m_a429ParityCombo->currentData().toBool();
+    cfg.decodeEngineeringUnits = !m_a429EngCheck || m_a429EngCheck->isChecked();
     cfg.radix = static_cast<SerialDisplayRadix>(m_a429RadixCombo ? m_a429RadixCombo->currentData().toInt() : 0);
     cfg.showBusOverlay = !m_a429ShowBusCheck || m_a429ShowBusCheck->isChecked();
     cfg.showThresholdLine = m_a429ShowThreshCheck && m_a429ShowThreshCheck->isChecked();
@@ -1876,6 +2006,7 @@ void ProtocolDockWidget::syncArinc429Ui(const Arinc429DecoderConfig &cfg)
     if (m_a429LowThreshSpin) m_a429LowThreshSpin->setValue(cfg.lowThreshV);
     if (m_a429HystSpin) m_a429HystSpin->setValue(cfg.hysteresisV);
     if (m_a429ParityCombo) m_a429ParityCombo->setCurrentIndex(cfg.oddParity ? 0 : 1);
+    if (m_a429EngCheck) m_a429EngCheck->setChecked(cfg.decodeEngineeringUnits);
     if (m_a429RadixCombo) m_a429RadixCombo->setCurrentIndex(qMax(0, m_a429RadixCombo->findData(int(cfg.radix))));
     if (m_a429ShowBusCheck) m_a429ShowBusCheck->setChecked(cfg.showBusOverlay);
     if (m_a429ShowThreshCheck) m_a429ShowThreshCheck->setChecked(cfg.showThresholdLine);
@@ -1897,6 +2028,7 @@ Mil1553DecoderConfig ProtocolDockWidget::mil1553Config() const
     cfg.highThreshV = m_m1553HighThreshSpin ? m_m1553HighThreshSpin->value() : 2.0;
     cfg.lowThreshV = m_m1553LowThreshSpin ? m_m1553LowThreshSpin->value() : -2.0;
     cfg.hysteresisV = m_m1553HystSpin ? m_m1553HystSpin->value() : 0.3;
+    cfg.checkTransactionRules = !m_m1553TxRuleCheck || m_m1553TxRuleCheck->isChecked();
     cfg.radix = static_cast<SerialDisplayRadix>(m_m1553RadixCombo ? m_m1553RadixCombo->currentData().toInt() : 0);
     cfg.showBusOverlay = !m_m1553ShowBusCheck || m_m1553ShowBusCheck->isChecked();
     cfg.showThresholdLine = m_m1553ShowThreshCheck && m_m1553ShowThreshCheck->isChecked();
@@ -1916,6 +2048,7 @@ void ProtocolDockWidget::syncMil1553Ui(const Mil1553DecoderConfig &cfg)
     if (m_m1553HighThreshSpin) m_m1553HighThreshSpin->setValue(cfg.highThreshV);
     if (m_m1553LowThreshSpin) m_m1553LowThreshSpin->setValue(cfg.lowThreshV);
     if (m_m1553HystSpin) m_m1553HystSpin->setValue(cfg.hysteresisV);
+    if (m_m1553TxRuleCheck) m_m1553TxRuleCheck->setChecked(cfg.checkTransactionRules);
     if (m_m1553RadixCombo) m_m1553RadixCombo->setCurrentIndex(qMax(0, m_m1553RadixCombo->findData(int(cfg.radix))));
     if (m_m1553ShowBusCheck) m_m1553ShowBusCheck->setChecked(cfg.showBusOverlay);
     if (m_m1553ShowThreshCheck) m_m1553ShowThreshCheck->setChecked(cfg.showThresholdLine);
@@ -1949,6 +2082,7 @@ SerialDecoderConfig ProtocolDockWidget::serialConfig() const
     if (m_serHystSpin) cfg.hysteresisV = m_serHystSpin->value();
     cfg.invertLogic = m_serInvertCheck && m_serInvertCheck->isChecked();
     cfg.packetGapChars = m_serGapSpin ? m_serGapSpin->value() : 3.5;
+    cfg.decodeModbusRtu = m_serModbusCheck && m_serModbusCheck->isChecked();
     cfg.radix = static_cast<SerialDisplayRadix>(qBound(0, m_serRadixIndex, 3));
     cfg.showBusOverlay = !m_serShowBusCheck || m_serShowBusCheck->isChecked();
     cfg.showThresholdLine = m_serShowThreshCheck && m_serShowThreshCheck->isChecked();
@@ -1994,6 +2128,7 @@ void ProtocolDockWidget::syncSerialUi(const SerialDecoderConfig &cfg)
     m_serRadixIndex = qBound(0, static_cast<int>(cfg.radix), 3);
     if (m_serRadixBtns[m_serRadixIndex]) m_serRadixBtns[m_serRadixIndex]->setChecked(true);
     if (m_serGapSpin) m_serGapSpin->setValue(cfg.packetGapChars);
+    if (m_serModbusCheck) m_serModbusCheck->setChecked(cfg.decodeModbusRtu);
     if (m_serShowBusCheck) m_serShowBusCheck->setChecked(cfg.showBusOverlay);
     if (m_serShowThreshCheck) m_serShowThreshCheck->setChecked(cfg.showThresholdLine);
     if (m_serShowDiffCheck) m_serShowDiffCheck->setChecked(cfg.showDiffTrace);
@@ -2098,8 +2233,22 @@ void ProtocolDockWidget::syncSpiUi(const SpiDecoderConfig &cfg)
     m_updating = false;
 }
 
+QLabel *ProtocolDockWidget::oversampleLabelForBus(ProtocolBusKind bus) const
+{
+    switch (bus) {
+    case ProtocolBusKind::Spi:      return m_spiSignalInfoLabel;
+    case ProtocolBusKind::I2c:      return m_i2cOversampleLabel;
+    case ProtocolBusKind::Can:      return m_canOversampleLabel;
+    case ProtocolBusKind::Arinc429: return m_a429OversampleLabel;
+    case ProtocolBusKind::Mil1553:  return m_m1553OversampleLabel;
+    case ProtocolBusKind::Serial:
+    default:                        return m_serOversampleLabel;
+    }
+}
+
 void ProtocolDockWidget::setSerialOversampleInfo(double sampleRate, int baudRate)
 {
+    if (sampleRate > 0.0) m_lastKnownSampleRate = sampleRate;
     if (!m_serOversampleLabel) return;
     if (sampleRate <= 0.0 || baudRate <= 0) {
         m_serOversampleLabel->setText(QStringLiteral("等待采样数据"));
@@ -2108,7 +2257,11 @@ void ProtocolDockWidget::setSerialOversampleInfo(double sampleRate, int baudRate
     }
     const double ratio = sampleRate / double(baudRate);
     const QString rateStr = ScopeDsp::formatSiValue(sampleRate, QStringLiteral("Hz"), 3);
-    if (ratio < 3.0) {
+    if (ratio < 2.0) {
+        m_serOversampleLabel->setText(QStringLiteral("%1 · 仅 %2x/位 (欠采样告警! 请提高采样率)")
+            .arg(rateStr).arg(ratio, 0, 'f', 1));
+        m_serOversampleLabel->setStyleSheet(QStringLiteral("color:#F05454; font-size:11px; font-weight:bold;"));
+    } else if (ratio < 4.0) {
         m_serOversampleLabel->setText(QStringLiteral("%1 · 仅 %2x/位 (建议 ≥4x)")
             .arg(rateStr).arg(ratio, 0, 'f', 1));
         m_serOversampleLabel->setStyleSheet(QStringLiteral("color:#F0AD4E; font-size:11px; font-weight:bold;"));
@@ -2121,6 +2274,7 @@ void ProtocolDockWidget::setSerialOversampleInfo(double sampleRate, int baudRate
 
 void ProtocolDockWidget::setSpiSignalInfo(double sampleRate, double measuredSclkHz, double samplesPerSclk)
 {
+    if (sampleRate > 0.0) m_lastKnownSampleRate = sampleRate;
     if (!m_spiSignalInfoLabel) return;
     if (sampleRate <= 0.0) {
         m_spiSignalInfoLabel->setText(QStringLiteral("等待采样数据"));
@@ -2146,6 +2300,98 @@ void ProtocolDockWidget::setSpiSignalInfo(double sampleRate, double measuredSclk
         m_spiSignalInfoLabel->setText(QStringLiteral("采样 %1 · SCLK %2 · %3 点/clk")
             .arg(rateStr, sclkStr).arg(samplesPerSclk, 0, 'f', 1));
         m_spiSignalInfoLabel->setStyleSheet(QStringLiteral("color:#7FE0FF; font-size:11px;"));
+    }
+}
+
+void ProtocolDockWidget::setBusOversampleInfo(ProtocolBusKind bus, double sampleRate)
+{
+    if (sampleRate > 0.0) m_lastKnownSampleRate = sampleRate;
+    QLabel *lbl = oversampleLabelForBus(bus);
+    if (!lbl || !isGenericBusKind(bus)) return;
+
+    if (sampleRate <= 0.0) {
+        lbl->setText(QStringLiteral("等待采样数据"));
+        lbl->setStyleSheet(QStringLiteral("color:#8EA2B8; font-size:11px;"));
+        return;
+    }
+    const QString rateStr = ScopeDsp::formatSiValue(sampleRate, QStringLiteral("Hz"), 3);
+
+    if (bus == ProtocolBusKind::I2c) {
+        const double r100 = sampleRate / 100000.0;
+        const double r400 = sampleRate / 400000.0;
+        if (r100 < 4.0) {
+            lbl->setText(QStringLiteral("%1 · 100k 仅 %2x/clk (欠采样告警! 请切 ≥500 kSa/s)")
+                .arg(rateStr).arg(r100, 0, 'f', 1));
+            lbl->setStyleSheet(QStringLiteral("color:#F05454; font-size:11px; font-weight:bold;"));
+        } else if (r400 < 4.0) {
+            lbl->setText(QStringLiteral("%1 · 100k(%2x 正常) / 400k(%3x 偏低，400k 建议 ≥2 MSa/s)")
+                .arg(rateStr).arg(r100, 0, 'f', 1).arg(r400, 0, 'f', 1));
+            lbl->setStyleSheet(QStringLiteral("color:#F0AD4E; font-size:11px; font-weight:bold;"));
+        } else {
+            lbl->setText(QStringLiteral("%1 · 100k(%2x) / 400k(%3x 充足)")
+                .arg(rateStr).arg(r100, 0, 'f', 1).arg(r400, 0, 'f', 1));
+            lbl->setStyleSheet(QStringLiteral("color:#7FE0FF; font-size:11px;"));
+        }
+        return;
+    }
+
+    if (bus == ProtocolBusKind::Can) {
+        const int br = qMax(1, canConfig().bitrate);
+        const double ratio = sampleRate / double(br);
+        if (ratio < 3.0) {
+            const QString minNeed = ScopeDsp::formatSiValue(double(br) * 4.0, QStringLiteral("Hz"), 2);
+            lbl->setText(QStringLiteral("%1 · 仅 %2x/位 (欠采样告警! 需 ≥%3，WD6522 ≤1M 请降波特率或切 WD7104)")
+                .arg(rateStr).arg(ratio, 0, 'f', 1).arg(minNeed));
+            lbl->setStyleSheet(QStringLiteral("color:#F05454; font-size:11px; font-weight:bold;"));
+        } else if (ratio < 6.0) {
+            lbl->setText(QStringLiteral("%1 · %2x/位 (临界，CAN 位填充建议 ≥8x)")
+                .arg(rateStr).arg(ratio, 0, 'f', 1));
+            lbl->setStyleSheet(QStringLiteral("color:#F0AD4E; font-size:11px; font-weight:bold;"));
+        } else {
+            lbl->setText(QStringLiteral("%1 · %2x/位 (过采样充足)")
+                .arg(rateStr).arg(ratio, 0, 'f', 1));
+            lbl->setStyleSheet(QStringLiteral("color:#7FE0FF; font-size:11px;"));
+        }
+        return;
+    }
+
+    if (bus == ProtocolBusKind::Arinc429) {
+        const int br = qMax(1, arinc429Config().bitrate);
+        const double ratio = sampleRate / double(br);
+        const double halfPts = ratio * 0.5;
+        if (ratio < 4.0) {
+            lbl->setText(QStringLiteral("%1 · 仅 %2x/位 (RZ 半位脉冲欠采样! 需 ≥4x)")
+                .arg(rateStr).arg(ratio, 0, 'f', 1));
+            lbl->setStyleSheet(QStringLiteral("color:#F05454; font-size:11px; font-weight:bold;"));
+        } else if (ratio < 8.0) {
+            lbl->setText(QStringLiteral("%1 · %2x/位 (RZ 半位 %3 点，建议 ≥8x)")
+                .arg(rateStr).arg(ratio, 0, 'f', 1).arg(halfPts, 0, 'f', 1));
+            lbl->setStyleSheet(QStringLiteral("color:#F0AD4E; font-size:11px; font-weight:bold;"));
+        } else {
+            lbl->setText(QStringLiteral("%1 · %2x/位 (RZ 半位 %3 点，充足)")
+                .arg(rateStr).arg(ratio, 0, 'f', 1).arg(halfPts, 0, 'f', 1));
+            lbl->setStyleSheet(QStringLiteral("color:#7FE0FF; font-size:11px;"));
+        }
+        return;
+    }
+
+    if (bus == ProtocolBusKind::Mil1553) {
+        const int br = qMax(1, mil1553Config().bitrate);
+        const double ratio = sampleRate / double(br);
+        const double halfPts = ratio * 0.5;
+        if (ratio < 4.0) {
+            lbl->setText(QStringLiteral("%1 · 仅 %2x/位 (奈奎斯特欠采样! 1553B 曼彻斯特码需 ≥5 MSa/s，请切 WD7104 高速档)")
+                .arg(rateStr).arg(ratio, 0, 'f', 1));
+            lbl->setStyleSheet(QStringLiteral("color:#F05454; font-size:11px; font-weight:bold;"));
+        } else if (ratio < 8.0) {
+            lbl->setText(QStringLiteral("%1 · %2x/位 (曼彻斯特半位 %3 点，建议 ≥10 MSa/s)")
+                .arg(rateStr).arg(ratio, 0, 'f', 1).arg(halfPts, 0, 'f', 1));
+            lbl->setStyleSheet(QStringLiteral("color:#F0AD4E; font-size:11px; font-weight:bold;"));
+        } else {
+            lbl->setText(QStringLiteral("%1 · %2x/位 (曼彻斯特过采样充足)")
+                .arg(rateStr).arg(ratio, 0, 'f', 1));
+            lbl->setStyleSheet(QStringLiteral("color:#7FE0FF; font-size:11px;"));
+        }
     }
 }
 

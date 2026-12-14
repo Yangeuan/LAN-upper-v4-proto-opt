@@ -9,6 +9,7 @@
 #include <QMutexLocker>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QVariant>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1406,4 +1407,224 @@ QString SpiDecodeStore::formatTxAscii(quint64 txIdx, bool isMosi, int maxWords) 
     if (tx.wordCount > got)
         out.append(QStringLiteral("..."));
     return out;
+}
+
+// ============================================================================
+// BusDecodeStore（通用四总线 I²C / CAN / ARINC 429 / MIL-STD-1553B 外存分页存储）
+// ============================================================================
+
+BusDecodeStore::BusDecodeStore()
+    : m_frames(sizeof(CompactBusFrame))
+{
+}
+
+BusDecodeStore::~BusDecodeStore()
+{
+    m_frames.closeAll();
+    if (m_cacheKey.startsWith(QLatin1String("ephem_")) && !m_basePath.isEmpty()) {
+        QFile::remove(m_basePath + QStringLiteral(".bframes"));
+        QFile::remove(m_basePath + QStringLiteral(".berrb"));
+        QFile::remove(m_basePath + QStringLiteral(".meta"));
+    }
+}
+
+bool BusDecodeStore::beginStreaming(const QString &cacheKey,
+                                    int busKind,
+                                    double sampleRate,
+                                    double baseTimeMs,
+                                    int radix,
+                                    quint32 formatFlags,
+                                    const QString &dbcPath)
+{
+    m_cacheKey = cacheKey;
+    m_basePath = storeBasePath(cacheKey);
+    m_busKind = busKind;
+    m_sampleRate = sampleRate > 0.0 ? sampleRate : 1000000.0;
+    m_baseTimeMs = baseTimeMs;
+    m_radix = radix;
+    m_formatFlags = formatFlags;
+    m_dbcPath = dbcPath;
+    m_elapsedMs = 0.0;
+    m_errorFrames.store(0, std::memory_order_relaxed);
+    m_scannedSamples.store(0, std::memory_order_relaxed);
+    m_skippedIdleSamples.store(0, std::memory_order_relaxed);
+    m_totalSamples.store(0, std::memory_order_relaxed);
+    m_complete.store(false, std::memory_order_release);
+    m_streaming.store(true, std::memory_order_release);
+
+    {
+        QMutexLocker lk(&m_metaMutex);
+        m_summaryNote.clear();
+        m_errBitmap.clear();
+    }
+
+    QFile::remove(m_basePath + QStringLiteral(".meta"));
+    return m_frames.openForWrite(m_basePath + QStringLiteral(".bframes"));
+}
+
+bool BusDecodeStore::appendFrames(const CompactBusFrame *frames, quint64 count)
+{
+    if (!frames || count == 0) return true;
+    const quint64 baseIdx = m_frames.writtenCount();
+    quint64 errs = 0;
+    for (quint64 i = 0; i < count; ++i) {
+        if (frames[i].hasError()) ++errs;
+    }
+    if (!m_frames.appendBatch(frames, count)) return false;
+    if (errs) {
+        m_errorFrames.fetch_add(errs, std::memory_order_relaxed);
+        QMutexLocker lk(&m_metaMutex);
+        for (quint64 i = 0; i < count; ++i) {
+            if (frames[i].hasError())
+                setErrBit(m_errBitmap, baseIdx + i, kErrBlockShift);
+        }
+    }
+    return true;
+}
+
+void BusDecodeStore::flushProgress(quint64 scannedSamples, quint64 skippedIdleSamples, quint64 totalSamples)
+{
+    m_frames.flushWriter();
+    m_scannedSamples.store(scannedSamples, std::memory_order_relaxed);
+    m_skippedIdleSamples.store(skippedIdleSamples, std::memory_order_relaxed);
+    m_totalSamples.store(totalSamples, std::memory_order_release);
+}
+
+bool BusDecodeStore::finalizeAndPersist(const QString &summaryNote, double elapsedMs)
+{
+    m_frames.closeWriter();
+    m_elapsedMs = elapsedMs;
+    std::vector<quint8> bmCopy;
+    {
+        QMutexLocker lk(&m_metaMutex);
+        m_summaryNote = summaryNote;
+        bmCopy = m_errBitmap;
+    }
+    m_streaming.store(false, std::memory_order_release);
+    m_complete.store(true, std::memory_order_release);
+
+    if (!bmCopy.empty())
+        writeBinaryFileAtomic(m_basePath + QStringLiteral(".berrb"), bmCopy.data(), bmCopy.size());
+
+    QJsonObject obj;
+    obj.insert(QStringLiteral("version"), kWddecMetaVersion);
+    obj.insert(QStringLiteral("bus"), QStringLiteral("generic_bus"));
+    obj.insert(QStringLiteral("bus_kind"), m_busKind);
+    obj.insert(QStringLiteral("complete"), true);
+    obj.insert(QStringLiteral("sample_rate"), m_sampleRate);
+    obj.insert(QStringLiteral("base_time_ms"), m_baseTimeMs);
+    obj.insert(QStringLiteral("radix"), m_radix);
+    obj.insert(QStringLiteral("format_flags"), qint64(m_formatFlags));
+    obj.insert(QStringLiteral("dbc_path"), m_dbcPath);
+    obj.insert(QStringLiteral("frame_count"), QString::number(m_frames.publishedCount()));
+    obj.insert(QStringLiteral("error_frames"), QString::number(m_errorFrames.load()));
+    obj.insert(QStringLiteral("skipped_idle_samples"), QString::number(m_skippedIdleSamples.load()));
+    obj.insert(QStringLiteral("total_samples"), QString::number(m_totalSamples.load()));
+    obj.insert(QStringLiteral("elapsed_ms"), elapsedMs);
+    obj.insert(QStringLiteral("summary_note"), summaryNote);
+
+    const QByteArray raw = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+    const bool ok = writeBinaryFileAtomic(m_basePath + QStringLiteral(".meta"), raw.constData(), size_t(raw.size()));
+    ProtocolDecodeCache::pruneDiskCache(m_cacheKey);
+    return ok;
+}
+
+void BusDecodeStore::markPartialFinished(const QString &summaryNote, double elapsedMs)
+{
+    m_frames.closeWriter();
+    m_elapsedMs = elapsedMs;
+    {
+        QMutexLocker lk(&m_metaMutex);
+        m_summaryNote = summaryNote;
+    }
+    m_streaming.store(false, std::memory_order_release);
+    m_complete.store(false, std::memory_order_release);
+}
+
+std::shared_ptr<BusDecodeStore> BusDecodeStore::tryOpenCached(const QString &cacheKey,
+                                                              int expectedBusKind,
+                                                              double expectedBaseTimeMs)
+{
+    if (cacheKey.isEmpty()) return {};
+    const QString basePath = storeBasePath(cacheKey);
+    QFile mf(basePath + QStringLiteral(".meta"));
+    if (!mf.open(QIODevice::ReadOnly) || mf.size() <= 0 || mf.size() > 65536)
+        return {};
+    const QJsonObject obj = QJsonDocument::fromJson(mf.readAll()).object();
+    if (obj.value(QStringLiteral("version")).toInt() != kWddecMetaVersion ||
+        obj.value(QStringLiteral("bus")).toString() != QLatin1String("generic_bus") ||
+        obj.value(QStringLiteral("bus_kind")).toInt() != expectedBusKind ||
+        !obj.value(QStringLiteral("complete")).toBool())
+        return {};
+
+    const quint64 fCnt = obj.value(QStringLiteral("frame_count")).toString().toULongLong();
+    const QFileInfo bfi(basePath + QStringLiteral(".bframes"));
+    if (fCnt > 0 && (!bfi.exists() || quint64(bfi.size()) < fCnt * sizeof(CompactBusFrame)))
+        return {};
+
+    auto st = std::make_shared<BusDecodeStore>();
+    st->m_cacheKey = cacheKey;
+    st->m_basePath = basePath;
+    st->m_busKind = expectedBusKind;
+    st->m_sampleRate = obj.value(QStringLiteral("sample_rate")).toDouble(1000000.0);
+    st->m_baseTimeMs = expectedBaseTimeMs;
+    st->m_radix = obj.value(QStringLiteral("radix")).toInt(0);
+    st->m_formatFlags = quint32(obj.value(QStringLiteral("format_flags")).toDouble(0.0));
+    st->m_dbcPath = obj.value(QStringLiteral("dbc_path")).toString();
+    st->m_elapsedMs = obj.value(QStringLiteral("elapsed_ms")).toDouble(0.0);
+    st->m_summaryNote = obj.value(QStringLiteral("summary_note")).toString();
+    st->m_errorFrames.store(obj.value(QStringLiteral("error_frames")).toString().toULongLong(), std::memory_order_relaxed);
+    st->m_skippedIdleSamples.store(obj.value(QStringLiteral("skipped_idle_samples")).toString().toULongLong(), std::memory_order_relaxed);
+    st->m_totalSamples.store(obj.value(QStringLiteral("total_samples")).toString().toULongLong(), std::memory_order_relaxed);
+    st->m_scannedSamples.store(st->m_totalSamples.load(), std::memory_order_relaxed);
+
+    QFile ef(basePath + QStringLiteral(".berrb"));
+    if (ef.open(QIODevice::ReadOnly) && ef.size() > 0 && ef.size() <= 16 * 1024 * 1024) {
+        const QByteArray eb = ef.readAll();
+        st->m_errBitmap.assign(reinterpret_cast<const quint8 *>(eb.constData()),
+                               reinterpret_cast<const quint8 *>(eb.constData()) + eb.size());
+    }
+    if (fCnt > 0 && !st->m_frames.openForReadOnly(basePath + QStringLiteral(".bframes"), fCnt))
+        return {};
+
+    st->m_streaming.store(false, std::memory_order_release);
+    st->m_complete.store(true, std::memory_order_release);
+    return st;
+}
+
+QString BusDecodeStore::summaryNote() const
+{
+    QMutexLocker lk(&m_metaMutex);
+    return m_summaryNote;
+}
+
+bool BusDecodeStore::readFrame(quint64 idx, CompactBusFrame &out) const
+{
+    return m_frames.readOne(idx, &out);
+}
+
+quint64 BusDecodeStore::readFrames(quint64 firstIdx, quint64 count, CompactBusFrame *out) const
+{
+    return m_frames.readRange(firstIdx, count, out);
+}
+
+quint64 BusDecodeStore::lowerBoundFrameByTime(double timeMs) const
+{
+    const quint64 n = frameCount();
+    if (n == 0) return 0;
+    quint64 lo = 0, hi = n;
+    while (lo < hi) {
+        const quint64 mid = lo + ((hi - lo) >> 1);
+        CompactBusFrame cf{};
+        if (!readFrame(mid, cf)) break;
+        if (sampleToMs(cf.startSample) < timeMs) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+bool BusDecodeStore::anyErrorInRange(quint64 loIdx, quint64 hiIdx) const
+{
+    QMutexLocker lk(&m_metaMutex);
+    return queryErrBitRange(m_errBitmap, loIdx, hiIdx, kErrBlockShift);
 }

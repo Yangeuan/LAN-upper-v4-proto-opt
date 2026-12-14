@@ -80,6 +80,24 @@ struct CompactSpiTransaction {
 };
 static_assert(sizeof(CompactSpiTransaction) == 32, "CompactSpiTransaction must be 32-byte POD");
 
+struct CompactBusFrame {
+    quint64 startSample  = 0;  // 8 B：全局无损样点起点
+    quint32 spanSamples  = 1;  // 4 B：endSample = startSample + spanSamples
+    quint32 primaryId    = 0;  // 4 B：I2C 7/10b Addr | CAN 11/29b ID | A429 Label | 1553 RT
+    quint8  data[8]{};         // 8 B：CAN 0..8B | I2C 前 8B | A429(data19+sdi+ssm+par) | 1553(par+manch+rtResp01Us+wc)
+    quint16 totalDataLen = 0;  // 2 B：I2C 总字节数 | CAN DLC | A429 bitCount | 1553 保留
+    quint16 auxMeta      = 0;  // 2 B：CAN rxCrc15 | 1553 payload16 | I2C 首异常字节索引
+    quint8  busKind      = 0;  // 1 B：ProtocolBusKind (2=I2C, 3=CAN, 4=A429, 5=1553)
+    quint8  subKind      = 0;  // 1 B：子类型/方向/帧种类位掩码
+    quint8  flags        = 0;  // 1 B：bit0 = hasError
+    quint8  errMask      = 0;  // 1 B：具体错误原因位掩码
+
+    static constexpr quint8 FlagHasError = 0x01u;
+    bool hasError() const { return (flags & FlagHasError) != 0 || errMask != 0; }
+    quint64 endSample() const { return startSample + quint64(spanSamples); }
+};
+static_assert(sizeof(CompactBusFrame) == 32, "CompactBusFrame must be 32-byte POD");
+
 // ============================================================================
 // 线程安全分页 POD 存储（支持写端顺序追加 + 读端并发 4 MiB LRU 页缓存随机读）
 // 兼容 Win7 SP1+，无 Qt5 2 GiB 容器上限
@@ -339,6 +357,84 @@ private:
 
     PagedPodStream m_words;
     PagedPodStream m_txs;
+};
+
+class BusDecodeStore
+{
+public:
+    BusDecodeStore();
+    ~BusDecodeStore();
+
+    bool beginStreaming(const QString &cacheKey,
+                        int busKind,
+                        double sampleRate,
+                        double baseTimeMs,
+                        int radix,
+                        quint32 formatFlags,
+                        const QString &dbcPath = QString());
+
+    bool appendFrames(const CompactBusFrame *frames, quint64 count);
+    void flushProgress(quint64 scannedSamples, quint64 skippedIdleSamples, quint64 totalSamples);
+    bool finalizeAndPersist(const QString &summaryNote, double elapsedMs);
+    void markPartialFinished(const QString &summaryNote, double elapsedMs);
+
+    static std::shared_ptr<BusDecodeStore> tryOpenCached(const QString &cacheKey,
+                                                         int expectedBusKind,
+                                                         double expectedBaseTimeMs);
+
+    quint64 frameCount() const { return m_frames.publishedCount(); }
+    quint64 errorFrameCount() const { return m_errorFrames.load(std::memory_order_acquire); }
+    bool isComplete() const { return m_complete.load(std::memory_order_acquire); }
+    bool isStreaming() const { return m_streaming.load(std::memory_order_acquire); }
+
+    int busKind() const { return m_busKind; }
+    double sampleRate() const { return m_sampleRate; }
+    double baseTimeMs() const { return m_baseTimeMs; }
+    int radix() const { return m_radix; }
+    quint32 formatFlags() const { return m_formatFlags; }
+    const QString &dbcPath() const { return m_dbcPath; }
+    quint64 skippedIdleSamples() const { return m_skippedIdleSamples.load(std::memory_order_acquire); }
+    quint64 totalSamples() const { return m_totalSamples.load(std::memory_order_acquire); }
+    double elapsedMs() const { return m_elapsedMs; }
+    QString summaryNote() const;
+    const QString &cacheKey() const { return m_cacheKey; }
+
+    bool readFrame(quint64 idx, CompactBusFrame &out) const;
+    quint64 readFrames(quint64 firstIdx, quint64 count, CompactBusFrame *out) const;
+
+    double sampleToMs(quint64 sampleIdx) const
+    {
+        return m_baseTimeMs + double(sampleIdx) * 1000.0 / (m_sampleRate > 0.0 ? m_sampleRate : 1.0);
+    }
+
+    quint64 lowerBoundFrameByTime(double timeMs) const;
+    bool anyErrorInRange(quint64 loIdx, quint64 hiIdx) const;
+
+private:
+    static constexpr quint64 kErrBlockShift = 6; // 每 64 帧 1 bit 错误摘要位图
+
+    QString m_cacheKey;
+    QString m_basePath;
+    int m_busKind = 2;
+    double m_sampleRate = 1000000.0;
+    double m_baseTimeMs = 0.0;
+    int m_radix = 0;
+    quint32 m_formatFlags = 0;
+    QString m_dbcPath;
+    double m_elapsedMs = 0.0;
+
+    mutable QMutex m_metaMutex;
+    QString m_summaryNote;
+    std::vector<quint8> m_errBitmap;
+
+    std::atomic<quint64> m_errorFrames{0};
+    std::atomic<quint64> m_scannedSamples{0};
+    std::atomic<quint64> m_skippedIdleSamples{0};
+    std::atomic<quint64> m_totalSamples{0};
+    std::atomic<bool> m_complete{false};
+    std::atomic<bool> m_streaming{false};
+
+    PagedPodStream m_frames;
 };
 
 // 持久化缓存目录管理

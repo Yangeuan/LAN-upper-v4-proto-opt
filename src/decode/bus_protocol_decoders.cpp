@@ -1,5 +1,11 @@
 #include "bus_protocol_decoders.h"
 
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QMutex>
+#include <QMutexLocker>
+#include <QRegularExpression>
 #include <QtGlobal>
 #include <algorithm>
 #include <cmath>
@@ -528,8 +534,202 @@ void synthesizeI2cWaveform(const QVector<I2cSynthTx> &txs,
 }
 
 // ============================================================================
-// 2. CAN 2.0A / 2.0B 解码器（标准 11b / 扩展 29b / RTR / 位填充 / CRC15 / 错误帧）
+// 2. CAN 2.0A / 2.0B 解码器与 Vector DBC 信号解包
 // ============================================================================
+
+namespace {
+
+struct CachedDbcEntry {
+    qint64 mtimeMs = -1;
+    qint64 fileSize = -1;
+    CanDbcDatabase db;
+};
+
+const CanDbcDatabase *loadCachedDbc(const QString &filePath)
+{
+    if (filePath.trimmed().isEmpty()) return nullptr;
+    static QMutex s_dbcMutex;
+    static QHash<QString, CachedDbcEntry> s_dbcCache;
+
+    const QFileInfo fi(filePath);
+    if (!fi.exists() || !fi.isFile()) return nullptr;
+    const QString clean = fi.absoluteFilePath();
+    const qint64 mt = fi.lastModified().toMSecsSinceEpoch();
+    const qint64 sz = fi.size();
+
+    QMutexLocker lk(&s_dbcMutex);
+    auto it = s_dbcCache.find(clean);
+    if (it != s_dbcCache.end() && it->mtimeMs == mt && it->fileSize == sz)
+        return it->db.isEmpty() ? nullptr : &it->db;
+
+    CachedDbcEntry entry;
+    entry.mtimeMs = mt;
+    entry.fileSize = sz;
+    if (!entry.db.loadFromFile(clean, nullptr) || entry.db.isEmpty())
+        return nullptr;
+    auto ins = s_dbcCache.insert(clean, std::move(entry));
+    return &ins->db;
+}
+
+quint64 extractCanSignalRawBits(const QVector<quint32> &payloadBytes,
+                                int startBit,
+                                int bitLength,
+                                bool littleEndian)
+{
+    if (bitLength <= 0 || bitLength > 64 || payloadBytes.isEmpty())
+        return 0ULL;
+    const int totalBits = payloadBytes.size() * 8;
+    quint64 raw = 0ULL;
+    if (littleEndian) {
+        for (int k = 0; k < bitLength; ++k) {
+            const int bitPos = startBit + k;
+            if (bitPos < 0 || bitPos >= totalBits) continue;
+            const quint8 byteVal = quint8(payloadBytes.at(bitPos / 8) & 0xFFu);
+            const quint64 b = (byteVal >> (bitPos % 8)) & 1u;
+            raw |= (b << k);
+        }
+    } else {
+        int curBit = startBit;
+        for (int k = 0; k < bitLength; ++k) {
+            quint64 b = 0ULL;
+            if (curBit >= 0 && curBit < totalBits) {
+                const quint8 byteVal = quint8(payloadBytes.at(curBit / 8) & 0xFFu);
+                b = (byteVal >> (curBit % 8)) & 1u;
+            }
+            raw = (raw << 1) | b;
+            if ((curBit % 8) > 0)
+                --curBit;
+            else
+                curBit = (curBit / 8 + 1) * 8 + 7;
+        }
+    }
+    return raw;
+}
+
+} // namespace
+
+bool CanDbcDatabase::loadFromFile(const QString &filePath, QString *errOut)
+{
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (errOut) *errOut = QStringLiteral("无法打开 DBC 文件：%1").arg(f.errorString());
+        return false;
+    }
+    const QByteArray raw = f.readAll();
+    QString content = QString::fromUtf8(raw);
+    if (content.contains(QChar::ReplacementCharacter))
+        content = QString::fromLocal8Bit(raw);
+    return parseDbcText(content, errOut);
+}
+
+bool CanDbcDatabase::parseDbcText(const QString &dbcContent, QString *errOut)
+{
+    m_messages.clear();
+    static const QRegularExpression kBoRe(
+        QStringLiteral("^\\s*BO_\\s+(\\d+)\\s+([A-Za-z0-9_]+)\\s*:\\s*(\\d+)"));
+    static const QRegularExpression kSgRe(
+        QStringLiteral("^\\s*SG_\\s+([A-Za-z0-9_]+)(?:\\s+[mM]\\d*)?\\s*:\\s*(\\d+)\\|(\\d+)@([01])([+-])\\s*\\(\\s*([^,]+)\\s*,\\s*([^\\)]+)\\s*\\)\\s*\\[[^\\]]*\\]\\s*\"([^\"]*)\""));
+
+    const QStringList lines = dbcContent.split(QLatin1Char('\n'));
+    int activeMsgIdx = -1;
+    for (const QString &rawLine : lines) {
+        const QString line = rawLine.trimmed();
+        if (line.isEmpty()) continue;
+
+        const QRegularExpressionMatch boMatch = kBoRe.match(line);
+        if (boMatch.hasMatch()) {
+            bool okId = false;
+            const quint32 rawId = boMatch.captured(1).toUInt(&okId);
+            if (!okId) { activeMsgIdx = -1; continue; }
+            CanDbcMessage msg;
+            msg.isExtended = (rawId & 0x80000000u) != 0u;
+            msg.canId = msg.isExtended ? (rawId & 0x1FFFFFFFu) : (rawId & 0x7FFu);
+            msg.name = boMatch.captured(2);
+            msg.dlc = boMatch.captured(3).toInt();
+            m_messages.append(msg);
+            activeMsgIdx = m_messages.size() - 1;
+            continue;
+        }
+
+        if (activeMsgIdx >= 0 && line.startsWith(QLatin1String("SG_"))) {
+            const QRegularExpressionMatch sgMatch = kSgRe.match(line);
+            if (sgMatch.hasMatch()) {
+                CanDbcSignal sig;
+                sig.name = sgMatch.captured(1);
+                sig.startBit = sgMatch.captured(2).toInt();
+                sig.bitLength = qBound(1, sgMatch.captured(3).toInt(), 64);
+                sig.littleEndian = (sgMatch.captured(4) == QLatin1String("1"));
+                sig.isSigned = (sgMatch.captured(5) == QLatin1String("-"));
+                bool okF = false, okO = false;
+                sig.factor = sgMatch.captured(6).trimmed().toDouble(&okF);
+                sig.offset = sgMatch.captured(7).trimmed().toDouble(&okO);
+                if (!okF) sig.factor = 1.0;
+                if (!okO) sig.offset = 0.0;
+                sig.unit = sgMatch.captured(8).trimmed();
+                m_messages[activeMsgIdx].signalsList.append(sig);
+            }
+            continue;
+        }
+
+        if (!rawLine.startsWith(QLatin1Char(' ')) && !rawLine.startsWith(QLatin1Char('\t'))) {
+            activeMsgIdx = -1;
+        }
+    }
+
+    if (m_messages.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("未在 DBC 文件中解析到任何有效 BO_ 报文定义");
+        return false;
+    }
+    return true;
+}
+
+int CanDbcDatabase::totalSignalCount() const
+{
+    int n = 0;
+    for (const auto &m : m_messages) n += m.signalsList.size();
+    return n;
+}
+
+const CanDbcMessage *CanDbcDatabase::findMessage(quint32 canId, bool isExtended) const
+{
+    for (int i = 0; i < m_messages.size(); ++i) {
+        const auto &m = m_messages.at(i);
+        if (m.canId == canId && m.isExtended == isExtended)
+            return &m;
+    }
+    return nullptr;
+}
+
+QString CanDbcDatabase::unpackFrameSignals(quint32 canId,
+                                           bool isExtended,
+                                           const QVector<quint32> &payloadBytes,
+                                           QString *outMsgName) const
+{
+    const CanDbcMessage *msg = findMessage(canId, isExtended);
+    if (!msg) return {};
+    if (outMsgName) *outMsgName = msg->name;
+    if (payloadBytes.isEmpty() || msg->signalsList.isEmpty())
+        return msg->name;
+
+    QStringList parts;
+    for (const auto &sig : msg->signalsList) {
+        const quint64 raw = extractCanSignalRawBits(payloadBytes, sig.startBit, sig.bitLength, sig.littleEndian);
+        double phys = 0.0;
+        if (sig.isSigned && sig.bitLength < 64 && (raw & (1ULL << (sig.bitLength - 1)))) {
+            const qint64 sraw = qint64(raw | (~0ULL << sig.bitLength));
+            phys = double(sraw) * sig.factor + sig.offset;
+        } else if (sig.isSigned && sig.bitLength == 64) {
+            phys = double(qint64(raw)) * sig.factor + sig.offset;
+        } else {
+            phys = double(raw) * sig.factor + sig.offset;
+        }
+        QString valStr = QString::number(phys, 'g', 6);
+        if (!sig.unit.isEmpty())
+            valStr += QLatin1Char(' ') + sig.unit;
+        parts << QStringLiteral("%1=%2").arg(sig.name, valStr);
+    }
+    return QStringLiteral("[%1] %2").arg(msg->name, parts.join(QStringLiteral(", ")));
+}
 
 quint16 computeCanCrc15(const QVector<quint8> &destuffedBits)
 {
@@ -564,6 +764,10 @@ BusDecodeResult decodeCan(const CanDecoderConfig &cfg,
         return res;
     }
     res.valid = true;
+
+    const CanDbcDatabase *dbcDb = (cfg.enableDbc && !cfg.dbcFilePath.trimmed().isEmpty())
+        ? loadCachedDbc(cfg.dbcFilePath)
+        : nullptr;
 
     // 逻辑值：0 = Dominant(显性), 1 = Recessive(隐性)
     const QVector<quint8> logic = digitizeSchmitt(sig, cfg.thresholdV, cfg.hysteresisV, cfg.invertLogic);
@@ -873,6 +1077,16 @@ BusDecodeResult decodeCan(const CanDecoderConfig &cfg,
         f.overlayShortText = QStringLiteral("%1 [%2]").arg(f.idText, dataTokens.mid(0, 4).join(QLatin1Char(' ')));
         if (dataTokens.size() > 4) f.overlayShortText += QStringLiteral("…");
 
+        if (dbcDb && !isRtr) {
+            QString msgName;
+            const QString dbcStr = dbcDb->unpackFrameSignals(fullId, isExt, f.payloadValues, &msgName);
+            if (!dbcStr.isEmpty()) {
+                f.detailText += QStringLiteral(" | DBC: ") + dbcStr;
+                if (!msgName.isEmpty())
+                    f.overlayShortText = QStringLiteral("%1(%2)").arg(msgName, f.idText);
+            }
+        }
+
         res.frames.append(f);
         pos = qMax(sofSample + int(spb), int(eofEnd) - int(spb));
         while (pos < n && logic.at(pos - 1) == 0) ++pos;
@@ -975,6 +1189,52 @@ void synthesizeCanWaveform(const QVector<CanSynthFrame> &frames,
 // ============================================================================
 // 3. ARINC 429 解码器（双极性归零 RZ / 32-bit 字：八进制 Label / SDI / Data / SSM / 奇偶）
 // ============================================================================
+
+QString formatArinc429Engineering(quint8 labelOctal, quint32 data19, quint8 ssm)
+{
+    struct BnrLabelEntry {
+        quint8 labelOctal;
+        const char *name;
+        double fullScale;
+        const char *unit;
+        int decimals;
+    };
+    static const BnrLabelEntry kTable[] = {
+        {0100, "选定航向",     180.0,    "°",      2},
+        {0203, "气压高度",     131072.0, "ft",     1},
+        {0204, "修正气压高度", 131072.0, "ft",     1},
+        {0205, "马赫数",       4.096,    "Mach",   4},
+        {0206, "计算空速",     1024.0,   "kt",     2},
+        {0210, "真空速",       2048.0,   "kt",     2},
+        {0211, "总温(TAT)",    512.0,    "°C",     2},
+        {0212, "升降速度",     32768.0,  "ft/min", 0},
+        {0310, "当前纬度",     180.0,    "°",      4},
+        {0311, "当前经度",     180.0,    "°",      4},
+        {0312, "地速",         4096.0,   "kt",     2},
+        {0314, "真航向",       180.0,    "°",      2},
+        {0320, "磁航向",       180.0,    "°",      2},
+        {0324, "俯仰角",       180.0,    "°",      2},
+        {0325, "横滚角",       180.0,    "°",      2},
+    };
+    static const char *const kSsmNames[4] = {
+        "FW(故障)", "NCD(无数据)", "FT(测试)", "NO(正常)"
+    };
+    const QString ssmText = QString::fromUtf8(kSsmNames[ssm & 0x3u]);
+
+    for (const auto &e : kTable) {
+        if (e.labelOctal == labelOctal) {
+            const qint32 signed19 = (data19 & 0x40000u)
+                ? qint32(data19 | ~0x7FFFFu)
+                : qint32(data19 & 0x7FFFFu);
+            const double val = double(signed19) * (e.fullScale / 262144.0);
+            return QStringLiteral("%1=%2 %3 [%4]")
+                .arg(QString::fromUtf8(e.name))
+                .arg(val, 0, 'f', e.decimals)
+                .arg(QString::fromUtf8(e.unit), ssmText);
+        }
+    }
+    return QStringLiteral("SSM=%1").arg(ssmText);
+}
 
 quint32 encodeArinc429Word(const Arinc429WordSpec &spec)
 {
@@ -1105,6 +1365,11 @@ BusDecodeResult decodeArinc429(const Arinc429DecoderConfig &cfg,
             .arg(ssm)
             .arg(parityBit)
             .arg(parityOk ? QStringLiteral("OK") : QStringLiteral("ERR"));
+        if (cfg.decodeEngineeringUnits) {
+            const QString eng = formatArinc429Engineering(label, data19, ssm);
+            if (!eng.isEmpty())
+                f.detailText += QStringLiteral(" | ") + eng;
+        }
         f.overlayShortText = QStringLiteral("L%1: %2 SSM=%3").arg(labelOct, f.dataText).arg(ssm);
 
         f.spans.append(BusOverlaySpan{
@@ -1217,7 +1482,39 @@ BusDecodeResult decodeMil1553(const Mil1553DecoderConfig &cfg,
     const QVector<qint8> tri = digitizeTriState(sig, cfg.highThreshV, cfg.lowThreshV, cfg.hysteresisV);
     const QVector<TriRun> runs = buildTriRuns(tri, qMax(1, int(std::floor(spb * 0.12))));
 
-    bool expectStatusAfterCmd = false;
+    struct Active1553Tx {
+        bool open = false;
+        int cmdFrameIdx = -1;
+        int stsFrameIdx = -1;
+        quint8 rt = 0;
+        bool tr = false; // false = BC->RT (RX), true = RT->BC (TX)
+        quint8 sa = 0;
+        int expectedData = 0;
+        int receivedData = 0;
+        bool gotStatus = false;
+        double bcLastWordEndSample = -1e9;
+    } tx;
+
+    auto closeOpenTxOnInterruption = [&]() {
+        if (!tx.open || !cfg.checkTransactionRules) {
+            tx = Active1553Tx{};
+            return;
+        }
+        if (tx.rt != 31 && !tx.gotStatus && tx.cmdFrameIdx >= 0 && tx.cmdFrameIdx < res.frames.size()) {
+            auto &cf = res.frames[tx.cmdFrameIdx];
+            cf.hasError = true;
+            const QString note = QStringLiteral("RT%1无状态响应").arg(tx.rt);
+            cf.statusText = (cf.statusText == QStringLiteral("OK")) ? note : (cf.statusText + QStringLiteral("; ") + note);
+        } else if (tx.gotStatus && tx.receivedData != tx.expectedData &&
+                   tx.stsFrameIdx >= 0 && tx.stsFrameIdx < res.frames.size()) {
+            auto &sf = res.frames[tx.stsFrameIdx];
+            sf.hasError = true;
+            const QString note = QStringLiteral("字数不符(实收%1/期望%2)").arg(tx.receivedData).arg(tx.expectedData);
+            sf.statusText = (sf.statusText == QStringLiteral("OK")) ? note : (sf.statusText + QStringLiteral("; ") + note);
+        }
+        tx = Active1553Tx{};
+    };
+
     double lastWordEndSample = -1e9;
 
     int ri = 0;
@@ -1275,17 +1572,28 @@ BusDecodeResult decodeMil1553(const Mil1553DecoderConfig &cfg,
         }
 
         const bool parityOk = ((ones & 1) == 1); // MIL-STD-1553B 固定奇校验
-        const double gapFromPrevBits = (syncStart - lastWordEndSample) / spb;
-        if (gapFromPrevBits > 14.0) expectStatusAfterCmd = false;
+        const double gapFromPrevUs = (lastWordEndSample > -1e8)
+            ? ((syncStart - lastWordEndSample) * 1e6 / sampleRate)
+            : 1e6;
 
         Mil1553WordKind wordKind = Mil1553WordKind::Data;
+        double rtRespUs = -1.0;
         if (isCmdOrStsSync) {
-            if (expectStatusAfterCmd && gapFromPrevBits >= 2.0 && gapFromPrevBits <= 14.0) {
+            const quint8 candRt = quint8((payload16 >> 11) & 0x1Fu);
+            const bool awaitingSts = tx.open && !tx.gotStatus && tx.rt != 31 &&
+                                     (tx.tr ? (tx.receivedData == 0) : true);
+            const double candRespUs = (tx.bcLastWordEndSample > -1e8)
+                ? ((syncStart - tx.bcLastWordEndSample) * 1e6 / sampleRate)
+                : -1.0;
+            if (awaitingSts && candRespUs >= 1.5 && candRespUs <= 32.0 && candRt == tx.rt) {
                 wordKind = Mil1553WordKind::Status;
-                expectStatusAfterCmd = false;
+                rtRespUs = candRespUs;
+            } else if (!tx.open && gapFromPrevUs >= 2.0 && gapFromPrevUs <= 14.0) {
+                wordKind = Mil1553WordKind::Status;
+                rtRespUs = gapFromPrevUs;
             } else {
+                closeOpenTxOnInterruption();
                 wordKind = Mil1553WordKind::Command;
-                expectStatusAfterCmd = true;
             }
         }
 
@@ -1297,22 +1605,45 @@ BusDecodeResult decodeMil1553(const Mil1553DecoderConfig &cfg,
         f.endTimeMs = sampleToMs(f.endSample, sampleRate, baseTimeMs);
         f.payloadValues = {quint32(payload16), quint32(parityBit)};
 
+        QStringList errs;
+        if (manchErrors > 0) errs << QStringLiteral("曼彻斯特错(%1位)").arg(manchErrors);
+        if (!parityOk) errs << QStringLiteral("奇偶校验错");
+
         const QString hex16 = formatUintWithRadix(payload16, 16, cfg.radix);
         if (wordKind == Mil1553WordKind::Command) {
             const quint8 rt = quint8((payload16 >> 11) & 0x1Fu);
             const bool tr = ((payload16 >> 10) & 1u) != 0;
             const quint8 sa = quint8((payload16 >> 5) & 0x1Fu);
             const quint8 wcRaw = quint8(payload16 & 0x1Fu);
-            const int wc = (wcRaw == 0) ? 32 : int(wcRaw);
+            const bool isModeCode = (sa == 0 || sa == 31);
+            const int wc = isModeCode ? ((wcRaw >= 16) ? 1 : 0) : ((wcRaw == 0) ? 32 : int(wcRaw));
             f.primaryId = rt;
             f.isReadOrRtr = tr;
             f.typeTag = QStringLiteral("1553 CMD");
-            f.idText = QStringLiteral("RT%1 %2 SA%3").arg(rt).arg(tr ? QStringLiteral("T") : QStringLiteral("R")).arg(sa);
-            f.dataText = QStringLiteral("WC=%1 (%2)").arg(wc).arg(hex16);
-            f.detailText = QStringLiteral("CMD: RT=%1 T/R=%2(%3) SA=%4 WC=%5 Raw=%6 P=%7")
-                .arg(rt).arg(tr ? 1 : 0).arg(tr ? QStringLiteral("TX") : QStringLiteral("RX"))
-                .arg(sa).arg(wc).arg(hex16).arg(parityBit);
+            f.idText = isModeCode
+                ? QStringLiteral("RT%1 MC%2").arg(rt).arg(wcRaw)
+                : QStringLiteral("RT%1 %2 SA%3").arg(rt).arg(tr ? QStringLiteral("T") : QStringLiteral("R")).arg(sa);
+            f.dataText = isModeCode
+                ? QStringLiteral("MC=%1 (%2)").arg(wcRaw).arg(hex16)
+                : QStringLiteral("WC=%1 (%2)").arg(wc).arg(hex16);
+            f.detailText = QStringLiteral("CMD: RT=%1 T/R=%2(%3) SA=%4 %5=%6 Raw=%7 P=%8")
+                .arg(rt).arg(tr ? 1 : 0).arg(tr ? QStringLiteral("RT→BC") : QStringLiteral("BC→RT"))
+                .arg(sa)
+                .arg(isModeCode ? QStringLiteral("MC") : QStringLiteral("WC"))
+                .arg(isModeCode ? int(wcRaw) : wc)
+                .arg(hex16).arg(parityBit);
             f.overlayShortText = QStringLiteral("CMD RT%1 %2 SA%3 WC%4").arg(rt).arg(tr ? QStringLiteral("T") : QStringLiteral("R")).arg(sa).arg(wc);
+
+            tx = Active1553Tx{};
+            tx.open = true;
+            tx.cmdFrameIdx = f.index;
+            tx.rt = rt;
+            tx.tr = tr;
+            tx.sa = sa;
+            tx.expectedData = wc;
+            tx.bcLastWordEndSample = wordEnd;
+            if (rt == 31 && !tr && wc == 0)
+                tx.open = false;
         } else if (wordKind == Mil1553WordKind::Status) {
             const quint8 rt = quint8((payload16 >> 11) & 0x1Fu);
             const bool msgErr = ((payload16 >> 10) & 1u) != 0;
@@ -1324,6 +1655,30 @@ BusDecodeResult decodeMil1553(const Mil1553DecoderConfig &cfg,
             f.dataText = hex16;
             f.detailText = QStringLiteral("STS: RT=%1 ME=%2 BUSY=%3 TF=%4 Raw=%5 P=%6")
                 .arg(rt).arg(msgErr ? 1 : 0).arg(busy ? 1 : 0).arg(tf ? 1 : 0).arg(hex16).arg(parityBit);
+            if (rtRespUs >= 0.0) {
+                f.detailText += QStringLiteral(" | RT响应=%1us").arg(rtRespUs, 0, 'f', 1);
+                if (cfg.checkTransactionRules) {
+                    if (rtRespUs > 12.0)
+                        errs << QStringLiteral("RT响应超时(%1us>12us)").arg(rtRespUs, 0, 'f', 1);
+                    else if (rtRespUs < 4.0)
+                        errs << QStringLiteral("RT响应过早(%1us<4us)").arg(rtRespUs, 0, 'f', 1);
+                }
+            }
+            if (tx.open) {
+                tx.gotStatus = true;
+                tx.stsFrameIdx = f.index;
+                if (!tx.tr) {
+                    f.detailText += QStringLiteral(" | 事务=BC→RT%1 Data=%2/%3")
+                        .arg(tx.rt).arg(tx.receivedData).arg(tx.expectedData);
+                    if (cfg.checkTransactionRules && tx.receivedData != tx.expectedData) {
+                        errs << QStringLiteral("字数不符(实收%1/期望%2)").arg(tx.receivedData).arg(tx.expectedData);
+                    }
+                    tx.open = false;
+                } else if (tx.expectedData == 0) {
+                    f.detailText += QStringLiteral(" | 事务=RT%1→BC Data=0/0").arg(tx.rt);
+                    tx.open = false;
+                }
+            }
             f.overlayShortText = QStringLiteral("STS RT%1 %2").arg(rt).arg(hex16);
         } else {
             f.typeTag = QStringLiteral("1553 DATA");
@@ -1331,11 +1686,27 @@ BusDecodeResult decodeMil1553(const Mil1553DecoderConfig &cfg,
             f.dataText = hex16;
             f.detailText = QStringLiteral("DATA: %1 P=%2").arg(hex16).arg(parityBit);
             f.overlayShortText = QStringLiteral("DATA %1").arg(hex16);
+
+            if (tx.open) {
+                if (gapFromPrevUs > 16.0) {
+                    closeOpenTxOnInterruption();
+                } else {
+                    ++tx.receivedData;
+                    if (!tx.tr) {
+                        tx.bcLastWordEndSample = wordEnd;
+                        if (tx.rt == 31 && tx.receivedData >= tx.expectedData)
+                            tx.open = false;
+                    } else if (tx.gotStatus && tx.receivedData >= tx.expectedData) {
+                        if (tx.stsFrameIdx >= 0 && tx.stsFrameIdx < res.frames.size()) {
+                            res.frames[tx.stsFrameIdx].detailText += QStringLiteral(" | 事务=RT%1→BC Data=%2/%3")
+                                .arg(tx.rt).arg(tx.receivedData).arg(tx.expectedData);
+                        }
+                        tx.open = false;
+                    }
+                }
+            }
         }
 
-        QStringList errs;
-        if (manchErrors > 0) errs << QStringLiteral("曼彻斯特错(%1位)").arg(manchErrors);
-        if (!parityOk) errs << QStringLiteral("奇偶校验错");
         f.hasError = !errs.isEmpty();
         f.statusText = f.hasError ? errs.join(QStringLiteral("; ")) : QStringLiteral("OK");
 
@@ -1365,6 +1736,7 @@ BusDecodeResult decodeMil1553(const Mil1553DecoderConfig &cfg,
         ++ri;
         while (ri < runs.size() && runs.at(ri).end <= skipTarget) ++ri;
     }
+    closeOpenTxOnInterruption();
 
     res.summaryNote = QStringLiteral("MIL-STD-1553B (%1 Mbps)：%2 字，%3 处异常")
         .arg(cfg.bitrate / 1e6, 0, 'f', 2).arg(res.frames.size()).arg(res.totalErrorFrames());
@@ -1426,4 +1798,342 @@ void synthesizeMil1553Waveform(const QVector<Mil1553WordSpec> &words,
     pushState(0, halfBit * 16);
 }
 
+// ============================================================================
+// 紧凑 32B 外存记录打包与按需还原
+// ============================================================================
+
+CompactBusFrame packBusFrameToCompact(ProtocolBusKind bus, const BusDecodedFrame &f)
+{
+    CompactBusFrame cf{};
+    cf.startSample = f.startSample;
+    const quint64 span = (f.endSample > f.startSample) ? (f.endSample - f.startSample) : 1ULL;
+    cf.spanSamples = quint32(qMin<quint64>(span, 0xFFFFFFFFULL));
+    cf.primaryId = f.primaryId;
+    cf.busKind = quint8(int(bus));
+    if (f.hasError)
+        cf.flags |= CompactBusFrame::FlagHasError;
+
+    switch (bus) {
+    case ProtocolBusKind::I2c: {
+        if (f.isReadOrRtr) cf.subKind |= 0x01u;
+        if (f.isExtended)  cf.subKind |= 0x02u;
+        if (f.detailText.startsWith(QLatin1String("ReSTART"))) cf.subKind |= 0x04u;
+        if (f.detailText.endsWith(QLatin1String("STOP")))      cf.subKind |= 0x08u;
+        cf.totalDataLen = quint16(qMin(f.payloadValues.size(), 65535));
+        for (int i = 0; i < qMin(8, f.payloadValues.size()); ++i)
+            cf.data[i] = quint8(f.payloadValues.at(i) & 0xFFu);
+        if (f.statusText.contains(QStringLiteral("地址位残缺"))) cf.errMask |= 0x01u;
+        if (f.statusText.contains(QStringLiteral("地址NACK")))   cf.errMask |= 0x02u;
+        if (f.statusText.contains(QStringLiteral("10b低字节")))  cf.errMask |= 0x04u;
+        if (f.statusText.contains(QStringLiteral(" NACK")))      cf.errMask |= 0x08u;
+        if (f.statusText.contains(QStringLiteral("残缺")) || f.statusText.contains(QStringLiteral("缺ACK")))
+            cf.errMask |= 0x10u;
+        break;
+    }
+    case ProtocolBusKind::Can: {
+        if (f.isExtended)  cf.subKind |= 0x01u;
+        if (f.isReadOrRtr) cf.subKind |= 0x02u;
+        if (f.typeTag == QLatin1String("CAN ERR")) cf.subKind |= 0x04u;
+        cf.totalDataLen = quint16(qMin(f.payloadValues.size(), 8));
+        if (f.isReadOrRtr) {
+            const int eq = f.dataText.indexOf(QLatin1String("DLC="));
+            if (eq >= 0) cf.totalDataLen = quint16(f.dataText.mid(eq + 4, 1).toUInt());
+        }
+        for (int i = 0; i < qMin(8, f.payloadValues.size()); ++i)
+            cf.data[i] = quint8(f.payloadValues.at(i) & 0xFFu);
+        if (f.statusText.contains(QStringLiteral("CRC错")))    cf.errMask |= 0x01u;
+        if (f.statusText.contains(QStringLiteral("界定符")))   cf.errMask |= 0x02u;
+        if (f.statusText.contains(QStringLiteral("无ACK")))    cf.errMask |= 0x04u;
+        if (f.statusText.contains(QStringLiteral("EOF错")))    cf.errMask |= 0x08u;
+        if (f.statusText.contains(QStringLiteral("位填充")))   cf.errMask |= 0x10u;
+        break;
+    }
+    case ProtocolBusKind::Arinc429: {
+        if (f.idText == QLatin1String("INC")) {
+            cf.errMask |= 0x02u;
+            cf.totalDataLen = quint16(f.dataText.section(QLatin1Char(' '), 0, 0).toUInt());
+        } else {
+            cf.totalDataLen = 32;
+            const quint32 sdi = f.payloadValues.value(0, 0);
+            const quint32 d19 = f.payloadValues.value(1, 0);
+            const quint32 ssm = f.payloadValues.value(2, 0);
+            const quint32 par = f.payloadValues.value(3, 0);
+            cf.data[0] = quint8(d19 & 0xFFu);
+            cf.data[1] = quint8((d19 >> 8) & 0xFFu);
+            cf.data[2] = quint8((d19 >> 16) & 0x07u);
+            cf.data[4] = quint8(sdi & 0x03u);
+            cf.data[5] = quint8(ssm & 0x03u);
+            cf.data[6] = quint8(par & 0x01u);
+            if (f.hasError) cf.errMask |= 0x01u;
+        }
+        break;
+    }
+    case ProtocolBusKind::Mil1553: {
+        if (f.typeTag == QLatin1String("1553 CMD"))      cf.subKind = 0;
+        else if (f.typeTag == QLatin1String("1553 STS")) cf.subKind = 2;
+        else                                             cf.subKind = 1;
+        cf.auxMeta = quint16(f.payloadValues.value(0, 0) & 0xFFFFu);
+        cf.data[0] = quint8(f.payloadValues.value(1, 0) & 0x01u);
+        quint16 rtResp01 = 0xFFFFu;
+        const int rtPos = f.detailText.indexOf(QStringLiteral("RT响应="));
+        if (rtPos >= 0) {
+            const QString sub = f.detailText.mid(rtPos + 5).section(QStringLiteral("us"), 0, 0);
+            bool ok = false;
+            const double us = sub.toDouble(&ok);
+            if (ok && us >= 0.0) rtResp01 = quint16(qBound(0, int(std::lround(us * 10.0)), 65534));
+        }
+        cf.data[2] = quint8(rtResp01 & 0xFFu);
+        cf.data[3] = quint8((rtResp01 >> 8) & 0xFFu);
+        if (f.statusText.contains(QStringLiteral("奇偶")))       cf.errMask |= 0x01u;
+        if (f.statusText.contains(QStringLiteral("曼彻斯特")))   cf.errMask |= 0x02u;
+        if (f.statusText.contains(QStringLiteral("响应超时")))   cf.errMask |= 0x04u;
+        if (f.statusText.contains(QStringLiteral("响应过早")))   cf.errMask |= 0x08u;
+        if (f.statusText.contains(QStringLiteral("字数不符")))   cf.errMask |= 0x10u;
+        if (f.statusText.contains(QStringLiteral("无状态响应"))) cf.errMask |= 0x20u;
+        break;
+    }
+    default:
+        break;
+    }
+    return cf;
+}
+
+BusDecodedFrame unpackCompactBusFrame(const CompactBusFrame &cf,
+                                      quint64 index,
+                                      double sampleRate,
+                                      double baseTimeMs,
+                                      SerialDisplayRadix radix,
+                                      quint32 formatFlags,
+                                      const QString &dbcPath)
+{
+    BusDecodedFrame f;
+    f.index = int(qMin<quint64>(index, 0x7FFFFFFFULL));
+    f.startSample = cf.startSample;
+    f.endSample = cf.endSample();
+    f.startTimeMs = sampleToMs(f.startSample, sampleRate, baseTimeMs);
+    f.endTimeMs = sampleToMs(f.endSample, sampleRate, baseTimeMs);
+    f.primaryId = cf.primaryId;
+    f.hasError = cf.hasError();
+
+    const ProtocolBusKind bus = static_cast<ProtocolBusKind>(cf.busKind);
+    switch (bus) {
+    case ProtocolBusKind::I2c: {
+        const bool isRead = (cf.subKind & 0x01u) != 0;
+        const bool is10b  = (cf.subKind & 0x02u) != 0;
+        const bool isSr   = (cf.subKind & 0x04u) != 0;
+        const bool hasP   = (cf.subKind & 0x08u) != 0;
+        const bool incRw  = (formatFlags & 1u) != 0;
+        f.isReadOrRtr = isRead;
+        f.isExtended = is10b;
+        f.typeTag = isRead ? QStringLiteral("I2C RD") : QStringLiteral("I2C WR");
+        if (is10b) {
+            f.idText = QStringLiteral("%1(10b) %2")
+                .arg(hexPrefixed(cf.primaryId, 3), isRead ? QStringLiteral("R") : QStringLiteral("W"));
+        } else if (incRw) {
+            const quint32 b0 = ((cf.primaryId & 0x7Fu) << 1) | (isRead ? 1u : 0u);
+            f.idText = QStringLiteral("%1 %2")
+                .arg(hexPrefixed(b0, 2), isRead ? QStringLiteral("R") : QStringLiteral("W"));
+        } else {
+            f.idText = QStringLiteral("%1 %2")
+                .arg(hexPrefixed(cf.primaryId, 2), isRead ? QStringLiteral("R") : QStringLiteral("W"));
+        }
+        const int stored = qMin<int>(8, cf.totalDataLen);
+        QStringList toks;
+        for (int i = 0; i < stored; ++i) {
+            f.payloadValues.append(cf.data[i]);
+            toks << formatByteWithRadix(cf.data[i], radix);
+        }
+        if (cf.totalDataLen > 8)
+            toks << QStringLiteral("…(+%1B)").arg(cf.totalDataLen - 8);
+        f.dataText = toks.isEmpty() ? QStringLiteral("-") : toks.join(QLatin1Char(' '));
+        f.detailText = QStringLiteral("%1 | Addr=%2 | Bytes=%3%4")
+            .arg(isSr ? QStringLiteral("ReSTART") : QStringLiteral("START"), f.idText)
+            .arg(cf.totalDataLen)
+            .arg(hasP ? QStringLiteral(" | STOP") : QString());
+        QStringList errs;
+        if (cf.errMask & 0x01u) errs << QStringLiteral("地址位残缺");
+        if (cf.errMask & 0x02u) errs << QStringLiteral("地址NACK");
+        if (cf.errMask & 0x04u) errs << QStringLiteral("10b低字节异常");
+        if (cf.errMask & 0x08u) errs << QStringLiteral("数据NACK");
+        if (cf.errMask & 0x10u) errs << QStringLiteral("字节残缺");
+        if (f.hasError && errs.isEmpty()) errs << QStringLiteral("异常");
+        f.statusText = f.hasError ? errs.join(QStringLiteral("; ")) : QStringLiteral("OK");
+        f.overlayShortText = toks.isEmpty() ? f.idText : QStringLiteral("%1: %2").arg(f.idText, toks.mid(0, 4).join(QLatin1Char(' ')));
+        f.spans.append(BusOverlaySpan{f.startTimeMs, f.endTimeMs, f.overlayShortText,
+                                      f.hasError ? BusOverlayRole::Error : BusOverlayRole::Data});
+        break;
+    }
+    case ProtocolBusKind::Can: {
+        const bool isExt = (cf.subKind & 0x01u) != 0;
+        const bool isRtr = (cf.subKind & 0x02u) != 0;
+        const bool isErr = (cf.subKind & 0x04u) != 0;
+        f.isExtended = isExt;
+        f.isReadOrRtr = isRtr;
+        if (isErr) {
+            f.typeTag = QStringLiteral("CAN ERR");
+            f.idText = cf.primaryId > 0 ? (isExt ? hexPrefixed(cf.primaryId, 8) : hexPrefixed(cf.primaryId, 3)) : QStringLiteral("ERR");
+            f.dataText = QStringLiteral("-");
+            f.detailText = QStringLiteral("检测到 CAN 错误帧 / 位填充错误");
+            f.statusText = QStringLiteral("位填充错误");
+            f.overlayShortText = QStringLiteral("CAN ERR");
+        } else {
+            f.typeTag = isExt
+                ? (isRtr ? QStringLiteral("CAN EXT RTR") : QStringLiteral("CAN EXT"))
+                : (isRtr ? QStringLiteral("CAN STD RTR") : QStringLiteral("CAN STD"));
+            f.idText = isExt ? hexPrefixed(cf.primaryId, 8) : hexPrefixed(cf.primaryId, 3);
+            const int nBytes = isRtr ? 0 : qMin<int>(8, cf.totalDataLen);
+            QStringList toks;
+            for (int i = 0; i < nBytes; ++i) {
+                f.payloadValues.append(cf.data[i]);
+                toks << formatByteWithRadix(cf.data[i], radix);
+            }
+            f.dataText = isRtr ? QStringLiteral("RTR(DLC=%1)").arg(cf.totalDataLen)
+                               : (toks.isEmpty() ? QStringLiteral("-") : toks.join(QLatin1Char(' ')));
+            QStringList errs;
+            if (cf.errMask & 0x01u) errs << QStringLiteral("CRC错");
+            if (cf.errMask & 0x02u) errs << QStringLiteral("界定符错");
+            if (cf.errMask & 0x04u) errs << QStringLiteral("无ACK");
+            if (cf.errMask & 0x08u) errs << QStringLiteral("EOF错");
+            if (cf.errMask & 0x10u) errs << QStringLiteral("位填充错误");
+            if (f.hasError && errs.isEmpty()) errs << QStringLiteral("异常");
+            f.statusText = f.hasError ? errs.join(QStringLiteral("; ")) : QStringLiteral("OK");
+            f.detailText = QStringLiteral("ID=%1 %2 DLC=%3 %4")
+                .arg(f.idText, isExt ? QStringLiteral("29b") : QStringLiteral("11b"))
+                .arg(cf.totalDataLen)
+                .arg(f.statusText);
+            f.overlayShortText = QStringLiteral("%1 [%2]").arg(f.idText, toks.mid(0, 4).join(QLatin1Char(' ')));
+            if ((formatFlags & 1u) != 0 && !dbcPath.isEmpty() && !isRtr) {
+                if (const CanDbcDatabase *db = loadCachedDbc(dbcPath)) {
+                    QString msgName;
+                    const QString dbcStr = db->unpackFrameSignals(cf.primaryId, isExt, f.payloadValues, &msgName);
+                    if (!dbcStr.isEmpty()) {
+                        f.detailText += QStringLiteral(" | DBC: ") + dbcStr;
+                        if (!msgName.isEmpty())
+                            f.overlayShortText = QStringLiteral("%1(%2)").arg(msgName, f.idText);
+                    }
+                }
+            }
+        }
+        f.spans.append(BusOverlaySpan{f.startTimeMs, f.endTimeMs, f.overlayShortText,
+                                      f.hasError ? BusOverlayRole::Error : BusOverlayRole::Data});
+        break;
+    }
+    case ProtocolBusKind::Arinc429: {
+        f.typeTag = QStringLiteral("A429");
+        if (cf.errMask & 0x02u) {
+            f.idText = QStringLiteral("INC");
+            f.dataText = QStringLiteral("%1 bits").arg(cf.totalDataLen);
+            f.detailText = QStringLiteral("ARINC 429 残缺字（%1/32 位）").arg(cf.totalDataLen);
+            f.statusText = QStringLiteral("字长残缺(%1b)").arg(cf.totalDataLen);
+            f.overlayShortText = QStringLiteral("A429 INC(%1b)").arg(cf.totalDataLen);
+        } else {
+            const quint8 label = quint8(cf.primaryId & 0xFFu);
+            const quint8 sdi = cf.data[4] & 0x03u;
+            const quint32 d19 = quint32(cf.data[0]) | (quint32(cf.data[1]) << 8) | (quint32(cf.data[2] & 0x07u) << 16);
+            const quint8 ssm = cf.data[5] & 0x03u;
+            const quint8 par = cf.data[6] & 0x01u;
+            const QString labelOct = QStringLiteral("%1").arg(label, 3, 8, QLatin1Char('0'));
+            f.payloadValues = {sdi, d19, ssm, par};
+            f.idText = QStringLiteral("L%1 (SDI=%2)").arg(labelOct).arg(sdi);
+            f.dataText = formatUintWithRadix(d19, 19, radix);
+            f.statusText = f.hasError ? QStringLiteral("奇偶校验错") : QStringLiteral("OK");
+            f.detailText = QStringLiteral("Label=%1(oct)/%2 | SDI=%3 | Data=%4 | SSM=%5 | P=%6(%7)")
+                .arg(labelOct, hexPrefixed(label, 2)).arg(sdi).arg(f.dataText).arg(ssm).arg(par)
+                .arg(f.hasError ? QStringLiteral("ERR") : QStringLiteral("OK"));
+            if ((formatFlags & 1u) != 0) {
+                const QString eng = formatArinc429Engineering(label, d19, ssm);
+                if (!eng.isEmpty()) f.detailText += QStringLiteral(" | ") + eng;
+            }
+            f.overlayShortText = QStringLiteral("L%1: %2 SSM=%3").arg(labelOct, f.dataText).arg(ssm);
+        }
+        f.spans.append(BusOverlaySpan{f.startTimeMs, f.endTimeMs, f.overlayShortText,
+                                      f.hasError ? BusOverlayRole::Error : BusOverlayRole::Data});
+        break;
+    }
+    case ProtocolBusKind::Mil1553:
+    default: {
+        const quint16 payload16 = cf.auxMeta;
+        const quint8 par = cf.data[0] & 0x01u;
+        const quint16 rtResp01 = quint16(cf.data[2]) | (quint16(cf.data[3]) << 8);
+        f.payloadValues = {payload16, par};
+        const QString hex16 = formatUintWithRadix(payload16, 16, radix);
+        if (cf.subKind == 0) {
+            const quint8 rt = quint8((payload16 >> 11) & 0x1Fu);
+            const bool tr = ((payload16 >> 10) & 1u) != 0;
+            const quint8 sa = quint8((payload16 >> 5) & 0x1Fu);
+            const quint8 wcRaw = quint8(payload16 & 0x1Fu);
+            const int wc = (wcRaw == 0) ? 32 : int(wcRaw);
+            f.isReadOrRtr = tr;
+            f.typeTag = QStringLiteral("1553 CMD");
+            f.idText = QStringLiteral("RT%1 %2 SA%3").arg(rt).arg(tr ? QStringLiteral("T") : QStringLiteral("R")).arg(sa);
+            f.dataText = QStringLiteral("WC=%1 (%2)").arg(wc).arg(hex16);
+            f.detailText = QStringLiteral("CMD: RT=%1 T/R=%2 SA=%3 WC=%4 Raw=%5 P=%6")
+                .arg(rt).arg(tr ? 1 : 0).arg(sa).arg(wc).arg(hex16).arg(par);
+            f.overlayShortText = QStringLiteral("CMD RT%1 %2 SA%3 WC%4").arg(rt).arg(tr ? QStringLiteral("T") : QStringLiteral("R")).arg(sa).arg(wc);
+        } else if (cf.subKind == 2) {
+            const quint8 rt = quint8((payload16 >> 11) & 0x1Fu);
+            const bool msgErr = ((payload16 >> 10) & 1u) != 0;
+            const bool busy   = ((payload16 >> 3) & 1u) != 0;
+            const bool tf     = (payload16 & 1u) != 0;
+            f.typeTag = QStringLiteral("1553 STS");
+            f.idText = QStringLiteral("RT%1 STS").arg(rt);
+            f.dataText = hex16;
+            f.detailText = QStringLiteral("STS: RT=%1 ME=%2 BUSY=%3 TF=%4 Raw=%5 P=%6")
+                .arg(rt).arg(msgErr ? 1 : 0).arg(busy ? 1 : 0).arg(tf ? 1 : 0).arg(hex16).arg(par);
+            if (rtResp01 != 0xFFFFu)
+                f.detailText += QStringLiteral(" | RT响应=%1us").arg(double(rtResp01) * 0.1, 0, 'f', 1);
+            f.overlayShortText = QStringLiteral("STS RT%1 %2").arg(rt).arg(hex16);
+        } else {
+            f.typeTag = QStringLiteral("1553 DATA");
+            f.idText = QStringLiteral("DATA");
+            f.dataText = hex16;
+            f.detailText = QStringLiteral("DATA: %1 P=%2").arg(hex16).arg(par);
+            f.overlayShortText = QStringLiteral("DATA %1").arg(hex16);
+        }
+        QStringList errs;
+        if (cf.errMask & 0x02u) errs << QStringLiteral("曼彻斯特错");
+        if (cf.errMask & 0x01u) errs << QStringLiteral("奇偶校验错");
+        if (cf.errMask & 0x04u) errs << QStringLiteral("RT响应超时");
+        if (cf.errMask & 0x08u) errs << QStringLiteral("RT响应过早");
+        if (cf.errMask & 0x10u) errs << QStringLiteral("字数不符");
+        if (cf.errMask & 0x20u) errs << QStringLiteral("RT无状态响应");
+        if (f.hasError && errs.isEmpty()) errs << QStringLiteral("异常");
+        f.statusText = f.hasError ? errs.join(QStringLiteral("; ")) : QStringLiteral("OK");
+        f.spans.append(BusOverlaySpan{f.startTimeMs, f.endTimeMs, f.overlayShortText,
+                                      f.hasError ? BusOverlayRole::Error : BusOverlayRole::Data});
+        break;
+    }
+    }
+    return f;
+}
+
 } // namespace BusProtocolDecoders
+
+BusDecodedFrame BusDecodeResult::frameAt(quint64 idx) const
+{
+    if (store) {
+        CompactBusFrame cf{};
+        if (!store->readFrame(idx, cf))
+            return BusDecodedFrame{};
+        return BusProtocolDecoders::unpackCompactBusFrame(
+            cf, idx, store->sampleRate(), store->baseTimeMs(),
+            static_cast<SerialDisplayRadix>(store->radix()),
+            store->formatFlags(), store->dbcPath());
+    }
+    if (idx < quint64(frames.size()))
+        return frames.at(int(idx));
+    return BusDecodedFrame{};
+}
+
+quint64 BusDecodeResult::lowerBoundFrameByTime(double timeMs) const
+{
+    if (store)
+        return store->lowerBoundFrameByTime(timeMs);
+    quint64 lo = 0, hi = quint64(frames.size());
+    while (lo < hi) {
+        const quint64 mid = lo + ((hi - lo) >> 1);
+        if (frames.at(int(mid)).startTimeMs < timeMs) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}

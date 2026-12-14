@@ -6824,7 +6824,7 @@ void WaveformWidget::setBusDecodeOverlay(ProtocolBusKind bus, bool enabled, bool
         m_serialHits.clear();
         m_spiHits.clear();
     }
-    if (m_selectedBusFrame >= m_busResult.frames.size())
+    if (m_selectedBusFrame >= int(qMin<quint64>(m_busResult.frameCount(), 0x7FFFFFFFULL)))
         m_selectedBusFrame = -1;
     if (wasDiff != serialDiffVisible())
         invalidateTraceCache();
@@ -6840,9 +6840,9 @@ void WaveformWidget::setSelectedBusFrame(int frameIndex)
 
 QString WaveformWidget::busTooltipText(int frameIndex) const
 {
-    if (frameIndex < 0 || frameIndex >= m_busResult.frames.size())
+    if (frameIndex < 0 || quint64(frameIndex) >= m_busResult.frameCount())
         return {};
-    const auto &f = m_busResult.frames.at(frameIndex);
+    const BusDecodedFrame f = m_busResult.frameAt(quint64(frameIndex));
     return QStringLiteral("[%1] %2  |  %3\n%4\n%5 ~ %6 ms (%7)")
         .arg(f.typeTag, f.idText, f.dataText, f.detailText)
         .arg(f.startTimeMs, 0, 'f', 4)
@@ -6967,24 +6967,27 @@ void WaveformWidget::drawBusDecodeOverlay(QPainter &p, const QRect &r)
         }
     };
 
-    const auto &frames = m_busResult.frames;
-    auto it = std::lower_bound(frames.cbegin(), frames.cend(), winStartMs,
-                               [](const BusDecodedFrame &fr, double t) { return fr.endTimeMs < t; });
-    for (; it != frames.cend(); ++it) {
-        if (it->startTimeMs > winEndMs) break;
-        const int fIdx = int(it - frames.cbegin());
+    const quint64 totalFrames = m_busResult.frameCount();
+    quint64 startIdx = m_busResult.lowerBoundFrameByTime(winStartMs);
+    if (startIdx > 0) --startIdx;
+    int drawnCount = 0;
+    for (quint64 idx = startIdx; idx < totalFrames; ++idx) {
+        const BusDecodedFrame fr = m_busResult.frameAt(idx);
+        if (fr.endTimeMs < winStartMs) continue;
+        if (fr.startTimeMs > winEndMs) break;
+        if (++drawnCount > 2500) break;
+        const int fIdx = int(qMin<quint64>(idx, 0x7FFFFFFFULL));
         const bool selected = (fIdx == m_selectedBusFrame);
-        const double fx0 = qMax(double(contentLeft), timeToX(it->startTimeMs));
-        const double fx1 = qMin(double(r.right()), timeToX(it->endTimeMs));
+        const double fx0 = qMax(double(contentLeft), timeToX(fr.startTimeMs));
+        const double fx1 = qMin(double(r.right()), timeToX(fr.endTimeMs));
         const double fWidth = fx1 - fx0;
         if (fWidth < 1.0) continue;
 
         const QRect frameHit(int(std::floor(fx0)), yTop + 1, qMax(3, int(std::ceil(fWidth))), trackH - 2);
         m_busHits.append({fIdx, frameHit});
 
-        // 足够宽时逐子域绘制（如 [S][0x50 W][A][A5][A][P]），缩小时合并绘制整帧摘要框
-        if (!it->spans.isEmpty() && fWidth >= double(it->spans.size()) * 22.0) {
-            for (const auto &sp : it->spans) {
+        if (!fr.spans.isEmpty() && fWidth >= double(fr.spans.size()) * 22.0) {
+            for (const auto &sp : fr.spans) {
                 const double sx0 = qMax(double(contentLeft), timeToX(sp.startTimeMs));
                 const double sx1 = qMin(double(r.right()), timeToX(sp.endTimeMs));
                 const int sw = qMax(2, int(std::ceil(sx1 - sx0)));
@@ -7002,14 +7005,14 @@ void WaveformWidget::drawBusDecodeOverlay(QPainter &p, const QRect &r)
             }
         } else {
             QColor border, fill, txt;
-            roleColors(it->hasError ? BusOverlayRole::Error : BusOverlayRole::Address,
-                       selected, it->hasError, border, fill, txt);
+            roleColors(fr.hasError ? BusOverlayRole::Error : BusOverlayRole::Address,
+                       selected, fr.hasError, border, fill, txt);
             p.setPen(QPen(border, selected ? 1.5 : 1.0));
             p.setBrush(fill);
             p.drawRoundedRect(frameHit.adjusted(0, 1, 0, -1), 2, 2);
             if (frameHit.width() >= 18) {
                 p.setPen(txt);
-                const QString elided = fm.elidedText(it->overlayShortText, Qt::ElideRight, frameHit.width() - 6);
+                const QString elided = fm.elidedText(fr.overlayShortText, Qt::ElideRight, frameHit.width() - 6);
                 p.drawText(frameHit.adjusted(3, 0, -3, 0), Qt::AlignCenter, elided);
             }
         }

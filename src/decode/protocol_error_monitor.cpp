@@ -104,6 +104,36 @@ QString formatHexValue(quint32 val, int bits)
     return QStringLiteral("0x%1").arg(val, digits, 16, QLatin1Char('0')).toUpper();
 }
 
+QString busKindCode(ProtocolBusKind bus)
+{
+    switch (bus) {
+    case ProtocolBusKind::Spi:      return QStringLiteral("SPI");
+    case ProtocolBusKind::I2c:      return QStringLiteral("I2C");
+    case ProtocolBusKind::Can:      return QStringLiteral("CAN");
+    case ProtocolBusKind::Arinc429: return QStringLiteral("ARINC429");
+    case ProtocolBusKind::Mil1553:  return QStringLiteral("MIL1553B");
+    case ProtocolBusKind::Serial:
+    default:                        return QStringLiteral("SERIAL");
+    }
+}
+
+int genericBusOverlapSamples(const GenericBusFullConfig &cfg, double rate)
+{
+    if (!(rate > 0.0)) rate = 1000000.0;
+    switch (cfg.bus) {
+    case ProtocolBusKind::I2c:
+        return qBound(2048, int(std::ceil(rate * 0.005)), 131072);
+    case ProtocolBusKind::Can:
+        return qBound(2048, int(std::ceil(rate * 220.0 / double(qMax(5000, cfg.can.bitrate)))), 131072);
+    case ProtocolBusKind::Arinc429:
+        return qBound(1024, int(std::ceil(rate * 72.0 / double(qMax(1000, cfg.a429.bitrate)))), 131072);
+    case ProtocolBusKind::Mil1553:
+        return qBound(2048, int(std::ceil(rate * 900.0 / double(qMax(100000, cfg.m1553.bitrate)))), 131072);
+    default:
+        return 4096;
+    }
+}
+
 // 合成一段带真实可验证错误的串口物理电压序列（用于无下位机自测）
 void synthSerialTestWave(const SerialDecoderConfig &cfg,
                          double sampleRate,
@@ -223,20 +253,43 @@ ProtocolErrorMonitor::~ProtocolErrorMonitor()
     waitForPendingSaves(5000);
 }
 
+int ProtocolErrorMonitor::primaryMonitorChannel() const
+{
+    if (isGenericBusKind(m_busKind))
+        return m_busCfg.primaryChannel();
+    return (m_busKind == ProtocolBusKind::Spi) ? m_spiCfg.sclkCh : m_serCfg.chA;
+}
+
 bool ProtocolErrorMonitor::start(WaveformModel *model,
                                  ProtocolBusKind busKind,
                                  const SerialDecoderConfig &serCfg,
                                  const SpiDecoderConfig &spiCfg,
                                  const ProtocolErrorMonitorConfig &monCfg,
-                                 QString *errOut)
+                                 QString *errOut,
+                                 const GenericBusFullConfig &busCfg)
 {
     stop();
     if (!model) {
         if (errOut) *errOut = QStringLiteral("波形数据模型未就绪");
         return false;
     }
+    if (!model->ringsAllowed()) {
+        if (errOut) *errOut = QStringLiteral("当前波形模型未启用实时环形缓冲");
+        return false;
+    }
 
-    if (busKind == ProtocolBusKind::Spi) {
+    GenericBusFullConfig effBusCfg = busCfg;
+    effBusCfg.bus = busKind;
+
+    if (isGenericBusKind(busKind)) {
+        if (!effBusCfg.isValid(model->numChannels())) {
+            if (errOut) {
+                *errOut = QStringLiteral("%1 通道映射或阈值配置无效")
+                    .arg(BusProtocolDecoders::busDisplayName(busKind));
+            }
+            return false;
+        }
+    } else if (busKind == ProtocolBusKind::Spi) {
         if (!spiCfg.isChannelConfigValid(model->numChannels())) {
             if (errOut) *errOut = QStringLiteral("SPI 通道映射无效（至少需要 SCLK 与 MOSI/MISO 之一）");
             return false;
@@ -270,10 +323,11 @@ bool ProtocolErrorMonitor::start(WaveformModel *model,
     m_busKind = busKind;
     m_serCfg = serCfg;
     m_spiCfg = spiCfg;
+    m_busCfg = effBusCfg;
     parseMatchPattern();
 
     // 确保所需通道的环形缓冲足够容纳 pre+post 窗口（2× 安全裕量，最大 4M 点/通道）
-    const int primaryCh = (busKind == ProtocolBusKind::Spi) ? spiCfg.sclkCh : serCfg.chA;
+    const int primaryCh = primaryMonitorChannel();
     double estRate = (primaryCh >= 0 && primaryCh < model->numChannels())
         ? model->channel(primaryCh).sampleRate : 1000000.0;
     if (!(estRate > 0.0)) estRate = 1000000.0;
@@ -343,7 +397,7 @@ void ProtocolErrorMonitor::stop()
 
     // 若停止瞬间仍有待收尾的后触发抓捕，尽力立即截断并落盘
     if (m_pending.active && m_model) {
-        const int primaryCh = (m_busKind == ProtocolBusKind::Spi) ? m_spiCfg.sclkCh : m_serCfg.chA;
+        const int primaryCh = primaryMonitorChannel();
         if (primaryCh >= 0 && primaryCh < m_model->numChannels()) {
             const SpscRingI16 *ring = m_model->channel(primaryCh).ring.get();
             if (ring && ring->available() > 0) {
@@ -364,16 +418,19 @@ void ProtocolErrorMonitor::stop()
 
 void ProtocolErrorMonitor::updateProtocolConfig(ProtocolBusKind busKind,
                                                 const SerialDecoderConfig &serCfg,
-                                                const SpiDecoderConfig &spiCfg)
+                                                const SpiDecoderConfig &spiCfg,
+                                                const GenericBusFullConfig &busCfg)
 {
     m_busKind = busKind;
     m_serCfg = serCfg;
     m_spiCfg = spiCfg;
+    m_busCfg = busCfg;
+    m_busCfg.bus = busKind;
     if (!m_running || !m_model) return;
 
     m_pending.active = false;
     m_hasCursor = false;
-    const int primaryCh = (m_busKind == ProtocolBusKind::Spi) ? m_spiCfg.sclkCh : m_serCfg.chA;
+    const int primaryCh = primaryMonitorChannel();
     if (primaryCh >= 0 && primaryCh < m_model->numChannels()) {
         const SpscRingI16 *ring = m_model->channel(primaryCh).ring.get();
         if (ring && ring->available() > 0) {
@@ -476,7 +533,14 @@ void ProtocolErrorMonitor::resetStreamDecoders(double sampleRate)
     m_serMatchPos = {{0, 0}};
     m_spiMosiMatchPos = 0;
     m_spiMisoMatchPos = 0;
+    m_busWinA.clear();
+    m_busWinB.clear();
+    m_busWinStartGlobal = 0;
+    m_busCommittedStart = 0;
 
+    if (isGenericBusKind(m_busKind)) {
+        return;
+    }
     if (m_busKind == ProtocolBusKind::Spi) {
         m_spiDec.begin(m_spiCfg, sampleRate, 0.0);
         m_spiDec.setCompactSinks(
@@ -576,6 +640,104 @@ void ProtocolErrorMonitor::handleSpiWords(const CompactSpiWord *words, size_t co
     }
 }
 
+bool ProtocolErrorMonitor::matchGenericBusFramePattern(const BusDecodedFrame &f) const
+{
+    if (m_matchPattern.isEmpty()) return false;
+    const int patLen = m_matchPattern.size();
+    if (patLen == 1) {
+        const quint32 target = m_matchPattern.at(0);
+        if (f.primaryId == target) return true;
+        for (quint32 v : f.payloadValues) {
+            if (v == target) return true;
+        }
+        return false;
+    }
+    QVector<quint32> seq;
+    seq.reserve(1 + f.payloadValues.size());
+    seq.append(f.primaryId);
+    for (quint32 v : f.payloadValues) seq.append(v);
+    if (seq.size() < patLen) return false;
+    for (int i = 0; i <= seq.size() - patLen; ++i) {
+        bool allMatch = true;
+        for (int k = 0; k < patLen; ++k) {
+            if (seq.at(i + k) != m_matchPattern.at(k)) {
+                allMatch = false;
+                break;
+            }
+        }
+        if (allMatch) return true;
+    }
+    return false;
+}
+
+void ProtocolErrorMonitor::decodeGenericBusWindow(bool flushTail)
+{
+    if (m_busWinA.size() < 16) return;
+
+    BusDecodeResult res;
+    switch (m_busKind) {
+    case ProtocolBusKind::I2c:
+        res = BusProtocolDecoders::decodeI2c(m_busCfg.i2c, m_streamSampleRate, 0.0, m_busWinA, m_busWinB);
+        break;
+    case ProtocolBusKind::Can:
+        res = BusProtocolDecoders::decodeCan(
+            m_busCfg.can, m_streamSampleRate, 0.0, m_busWinA,
+            m_busCfg.can.differential ? m_busWinB : QVector<double>());
+        break;
+    case ProtocolBusKind::Arinc429:
+        res = BusProtocolDecoders::decodeArinc429(
+            m_busCfg.a429, m_streamSampleRate, 0.0, m_busWinA,
+            m_busCfg.a429.differential ? m_busWinB : QVector<double>());
+        break;
+    case ProtocolBusKind::Mil1553:
+        res = BusProtocolDecoders::decodeMil1553(
+            m_busCfg.m1553, m_streamSampleRate, 0.0, m_busWinA,
+            m_busCfg.m1553.differential ? m_busWinB : QVector<double>());
+        break;
+    default:
+        return;
+    }
+
+    const int overlap = genericBusOverlapSamples(m_busCfg, m_streamSampleRate);
+    const quint64 winLen = quint64(m_busWinA.size());
+    const quint64 safeEndLocal = flushTail
+        ? winLen
+        : (winLen > quint64(overlap / 2) ? (winLen - quint64(overlap / 2)) : 0ULL);
+
+    for (const auto &f : res.frames) {
+        const quint64 gStart = m_busWinStartGlobal + f.startSample;
+        if (gStart < m_busCommittedStart)
+            continue;
+        if (!flushTail && f.endSample > safeEndLocal)
+            break;
+        m_busCommittedStart = gStart + 1ULL;
+        ++m_decodedItems;
+
+        QString errType;
+        if (m_monCfg.catchGenericBusErr && f.hasError) {
+            errType = f.statusText.isEmpty() ? QStringLiteral("协议错误") : f.statusText;
+        } else if (!m_matchPattern.isEmpty() && matchGenericBusFramePattern(f)) {
+            errType = QStringLiteral("特征匹配");
+        }
+        if (errType.isEmpty()) continue;
+
+        ++m_detectedErrors;
+        const QString summary = QStringLiteral("%1 %2 %3 · %4")
+            .arg(f.typeTag, f.idText, f.dataText, errType).simplified();
+        evaluateTrigger(gStart, errType, summary, false);
+    }
+
+    if (m_busWinA.size() > overlap * 2) {
+        const int drop = m_busWinA.size() - overlap;
+        m_busWinA.remove(0, drop);
+        if (!m_busWinB.isEmpty())
+            m_busWinB.remove(0, qMin(drop, m_busWinB.size()));
+        m_busWinStartGlobal += quint64(drop);
+        if (m_busCommittedStart < m_busWinStartGlobal)
+            m_busCommittedStart = m_busWinStartGlobal;
+    }
+}
+
 void ProtocolErrorMonitor::evaluateTrigger(quint64 errorGlobalSample,
                                            const QString &errorType,
                                            const QString &summary,
@@ -666,7 +828,7 @@ void ProtocolErrorMonitor::onWatchdogTick()
     scanRingDelta();
 
     if (m_pending.active) {
-        const int primaryCh = (m_busKind == ProtocolBusKind::Spi) ? m_spiCfg.sclkCh : m_serCfg.chA;
+        const int primaryCh = primaryMonitorChannel();
         if (primaryCh >= 0 && primaryCh < m_model->numChannels()) {
             const SpscRingI16 *ring = m_model->channel(primaryCh).ring.get();
             if (ring && ring->available() > 0) {
@@ -728,7 +890,12 @@ bool ProtocolErrorMonitor::scanRingDelta()
 
     // 收集当前协议必需通道
     QVector<int> reqChs;
-    if (m_busKind == ProtocolBusKind::Spi) {
+    if (isGenericBusKind(m_busKind)) {
+        reqChs.append(m_busCfg.primaryChannel());
+        const int secCh = m_busCfg.secondaryChannel();
+        if (secCh >= 0 && !reqChs.contains(secCh))
+            reqChs.append(secCh);
+    } else if (m_busKind == ProtocolBusKind::Spi) {
         reqChs.append(m_spiCfg.sclkCh);
         if (m_spiCfg.hasMosi()) reqChs.append(m_spiCfg.mosiCh);
         if (m_spiCfg.hasMiso()) reqChs.append(m_spiCfg.misoCh);
@@ -783,7 +950,13 @@ bool ProtocolErrorMonitor::scanRingDelta()
         m_lastScannedGlobal = commonFirst;
     } else if (commonFirst > m_lastScannedGlobal) {
         // 出现跳点或环回绕，安全跳过空闲段并前进游标
-        if (m_busKind == ProtocolBusKind::Spi) {
+        if (isGenericBusKind(m_busKind)) {
+            decodeGenericBusWindow(true);
+            m_busWinA.clear();
+            m_busWinB.clear();
+            m_busWinStartGlobal = commonFirst;
+            m_busCommittedStart = commonFirst;
+        } else if (m_busKind == ProtocolBusKind::Spi) {
             m_spiDec.skipStrictIdleGap(commonFirst, m_spiCfg.cpol ? 1 : 0, m_spiCfg.csActiveLow ? 1 : 0);
         } else {
             m_serTxDec.skipStrictMarkGap(commonFirst);
@@ -813,7 +986,39 @@ bool ProtocolErrorMonitor::scanRingDelta()
         while (pos < rangeEnd) {
             const quint64 cnt = qMin<quint64>(kChunk, rangeEnd - pos);
 
-            if (m_busKind == ProtocolBusKind::Spi) {
+            if (isGenericBusKind(m_busKind)) {
+                const int pCh = m_busCfg.primaryChannel();
+                const int sCh = m_busCfg.secondaryChannel();
+                double scA = 1.0, offA = 0.0;
+                bool gndA = false;
+                makeChanScale(pCh, scA, offA, gndA);
+                if (m_scanBufs[0].size() < size_t(cnt)) m_scanBufs[0].resize(size_t(cnt));
+                readRingSlice(m_model->channel(pCh).ring.get(), indexed, pos, cnt, m_scanBufs[0].data());
+                if (m_busWinA.isEmpty()) {
+                    m_busWinStartGlobal = pos;
+                    if (m_busCommittedStart < pos) m_busCommittedStart = pos;
+                }
+                const int oldSz = m_busWinA.size();
+                m_busWinA.resize(oldSz + int(cnt));
+                double *dstA = m_busWinA.data() + oldSz;
+                for (quint64 k = 0; k < cnt; ++k)
+                    dstA[k] = gndA ? 0.0 : (double(m_scanBufs[0][size_t(k)]) * scA + offA);
+
+                if (sCh >= 0 && sCh < nCh) {
+                    double scB = 1.0, offB = 0.0;
+                    bool gndB = false;
+                    makeChanScale(sCh, scB, offB, gndB);
+                    if (m_scanBufs[1].size() < size_t(cnt)) m_scanBufs[1].resize(size_t(cnt));
+                    readRingSlice(m_model->channel(sCh).ring.get(), indexed, pos, cnt, m_scanBufs[1].data());
+                    m_busWinB.resize(oldSz + int(cnt));
+                    double *dstB = m_busWinB.data() + oldSz;
+                    for (quint64 k = 0; k < cnt; ++k)
+                        dstB[k] = gndB ? 0.0 : (double(m_scanBufs[1][size_t(k)]) * scB + offB);
+                } else {
+                    m_busWinB.clear();
+                }
+                decodeGenericBusWindow((pos + cnt) >= rangeEnd);
+            } else if (m_busKind == ProtocolBusKind::Spi) {
                 if (m_scanBufs[0].size() < size_t(cnt)) m_scanBufs[0].resize(size_t(cnt));
                 readRingSlice(m_model->channel(m_spiCfg.sclkCh).ring.get(), indexed, pos, cnt, m_scanBufs[0].data());
                 SpiBusStreamDecoder::RawChannelSpec sclkSpec{}, mosiSpec{}, misoSpec{}, csSpec{};
@@ -902,7 +1107,13 @@ bool ProtocolErrorMonitor::scanRingDelta()
         const QVector<SpscRingI16::PointSpan> spans = primaryRing->pointSpans(m_lastScannedGlobal, commonEnd);
         for (const auto &sp : spans) {
             if (sp.first > m_lastScannedGlobal) {
-                if (m_busKind == ProtocolBusKind::Spi) {
+                if (isGenericBusKind(m_busKind)) {
+                    decodeGenericBusWindow(true);
+                    m_busWinA.clear();
+                    m_busWinB.clear();
+                    m_busWinStartGlobal = sp.first;
+                    m_busCommittedStart = sp.first;
+                } else if (m_busKind == ProtocolBusKind::Spi) {
                     m_spiDec.skipStrictIdleGap(sp.first, m_spiCfg.cpol ? 1 : 0, m_spiCfg.csActiveLow ? 1 : 0);
                 } else {
                     m_serTxDec.skipStrictMarkGap(sp.first);
@@ -930,7 +1141,7 @@ bool ProtocolErrorMonitor::scanCompletedCapture()
     const auto &completed = m_model->completedCapture();
     if (completed.points <= 0 || completed.sampleRate == 0) return false;
 
-    const int primaryCh = (m_busKind == ProtocolBusKind::Spi) ? m_spiCfg.sclkCh : m_serCfg.chA;
+    const int primaryCh = primaryMonitorChannel();
     if (primaryCh < 0 || primaryCh >= m_model->numChannels()) return false;
     const auto &primaryCd = m_model->channel(primaryCh);
     if (primaryCd.samples.size() < completed.points) return false;
@@ -952,7 +1163,58 @@ bool ProtocolErrorMonitor::scanCompletedCapture()
     quint64 trigSample = 0;
     QString trigType, trigSummary;
 
-    if (m_busKind == ProtocolBusKind::Spi) {
+    if (isGenericBusKind(m_busKind)) {
+        auto toPhys = [&](int ch) -> QVector<double> {
+            if (ch < 0 || ch >= m_model->numChannels()) return {};
+            const auto &cd = m_model->channel(ch);
+            if (cd.samples.size() < nPts) return {};
+            double sc = 1.0, off = 0.0;
+            bool gnd = false;
+            makeScale(ch, sc, off, gnd);
+            QVector<double> v(nPts);
+            const qint16 *src = cd.samples.constData();
+            for (int i = 0; i < nPts; ++i)
+                v[i] = gnd ? 0.0 : (double(src[i]) * sc + off);
+            return v;
+        };
+        const QVector<double> chAV = toPhys(m_busCfg.primaryChannel());
+        const int secCh = m_busCfg.secondaryChannel();
+        const QVector<double> chBV = (secCh >= 0) ? toPhys(secCh) : QVector<double>();
+        BusDecodeResult res;
+        switch (m_busKind) {
+        case ProtocolBusKind::I2c:
+            res = BusProtocolDecoders::decodeI2c(m_busCfg.i2c, rate, 0.0, chAV, chBV);
+            break;
+        case ProtocolBusKind::Can:
+            res = BusProtocolDecoders::decodeCan(m_busCfg.can, rate, 0.0, chAV, chBV);
+            break;
+        case ProtocolBusKind::Arinc429:
+            res = BusProtocolDecoders::decodeArinc429(m_busCfg.a429, rate, 0.0, chAV, chBV);
+            break;
+        case ProtocolBusKind::Mil1553:
+            res = BusProtocolDecoders::decodeMil1553(m_busCfg.m1553, rate, 0.0, chAV, chBV);
+            break;
+        default:
+            break;
+        }
+        m_decodedItems += quint64(res.frames.size());
+        for (const auto &f : res.frames) {
+            QString et;
+            if (m_monCfg.catchGenericBusErr && f.hasError)
+                et = f.statusText.isEmpty() ? QStringLiteral("协议错误") : f.statusText;
+            else if (!m_matchPattern.isEmpty() && matchGenericBusFramePattern(f))
+                et = QStringLiteral("特征匹配");
+            if (et.isEmpty()) continue;
+            ++m_detectedErrors;
+            if (!triggeredThisFrame) {
+                triggeredThisFrame = true;
+                trigSample = f.startSample;
+                trigType = et;
+                trigSummary = QStringLiteral("%1 %2 %3 · %4")
+                    .arg(f.typeTag, f.idText, f.dataText, et).simplified();
+            }
+        }
+    } else if (m_busKind == ProtocolBusKind::Spi) {
         SpiBusStreamDecoder dec;
         dec.begin(m_spiCfg, rate, 0.0);
         int mosiPos = 0, misoPos = 0;
@@ -1064,9 +1326,11 @@ bool ProtocolErrorMonitor::scanCompletedCapture()
 
 QVector<int> ProtocolErrorMonitor::collectSaveChannels() const
 {
-    quint32 mask = (m_busKind == ProtocolBusKind::Spi)
-        ? m_spiCfg.requiredChannelMask()
-        : m_serCfg.requiredChannelMask();
+    quint32 mask = isGenericBusKind(m_busKind)
+        ? m_busCfg.requiredChannelMask()
+        : ((m_busKind == ProtocolBusKind::Spi)
+            ? m_spiCfg.requiredChannelMask()
+            : m_serCfg.requiredChannelMask());
     if (m_monCfg.saveAllEnabledChannels && m_model)
         mask |= m_model->enabledChannelMask();
 
@@ -1101,7 +1365,7 @@ void ProtocolErrorMonitor::tryFinalizePendingRingCapture(quint64 currentEndSampl
     const QVector<int> saveChs = collectSaveChannels();
     if (saveChs.isEmpty()) return;
 
-    const int primaryCh = (m_busKind == ProtocolBusKind::Spi) ? m_spiCfg.sclkCh : m_serCfg.chA;
+    const int primaryCh = primaryMonitorChannel();
     const SpscRingI16 *primaryRing = m_model->channel(primaryCh).ring.get();
     if (!primaryRing || primaryRing->available() == 0) return;
 
@@ -1135,6 +1399,7 @@ void ProtocolErrorMonitor::tryFinalizePendingRingCapture(quint64 currentEndSampl
     job.busKind = m_busKind;
     job.serCfg = m_serCfg;
     job.spiCfg = m_spiCfg;
+    job.busCfg = m_busCfg;
     job.monCfg = m_monCfg;
     job.sampleRate = m_streamSampleRate > 0.0 ? m_streamSampleRate : 1000000.0;
     job.errorOffsetSample = (cap.errorGlobalSample >= sliceStart)
@@ -1164,7 +1429,11 @@ void ProtocolErrorMonitor::tryFinalizePendingRingCapture(quint64 currentEndSampl
     }
     if (job.channels.isEmpty()) return;
 
+    const bool stopOnHit = m_monCfg.stopAcquisitionOnHit;
+    const ProtocolBusKind hitBus = m_busKind;
     dispatchSaveJob(std::move(job));
+    if (stopOnHit)
+        emit softTriggerStopRequested(hitBus, cap.errorType, cap.summary);
 }
 
 void ProtocolErrorMonitor::dispatchFiniteCaptureSave(quint64 errorSample,
@@ -1196,6 +1465,7 @@ void ProtocolErrorMonitor::dispatchFiniteCaptureSave(quint64 errorSample,
     job.busKind = m_busKind;
     job.serCfg = m_serCfg;
     job.spiCfg = m_spiCfg;
+    job.busCfg = m_busCfg;
     job.monCfg = m_monCfg;
     job.sampleRate = rate;
     job.errorOffsetSample = (errorSample >= sliceStart) ? (errorSample - sliceStart) : 0ULL;
@@ -1221,7 +1491,11 @@ void ProtocolErrorMonitor::dispatchFiniteCaptureSave(quint64 errorSample,
     }
     if (job.channels.isEmpty()) return;
 
+    const bool stopOnHit = m_monCfg.stopAcquisitionOnHit;
+    const ProtocolBusKind hitBus = m_busKind;
     dispatchSaveJob(std::move(job));
+    if (stopOnHit)
+        emit softTriggerStopRequested(hitBus, errorType, summary);
 }
 
 void ProtocolErrorMonitor::dispatchSaveJob(SaveJob &&job)
@@ -1444,7 +1718,7 @@ bool ProtocolErrorMonitor::executeSaveJob(const SaveJob &job, ProtocolErrorEvent
         evObj.insert(QStringLiteral("event_index"), job.eventIndex);
         evObj.insert(QStringLiteral("record_id"), QString::number(job.recordId));
         evObj.insert(QStringLiteral("captured_utc_iso"), trigIso);
-        evObj.insert(QStringLiteral("bus_kind"), job.busKind == ProtocolBusKind::Spi ? QStringLiteral("SPI") : QStringLiteral("SERIAL"));
+        evObj.insert(QStringLiteral("bus_kind"), busKindCode(job.busKind));
         evObj.insert(QStringLiteral("error_type"), job.errorType);
         evObj.insert(QStringLiteral("summary"), job.summary);
         evObj.insert(QStringLiteral("sample_rate_hz"), job.sampleRate);
@@ -1476,15 +1750,54 @@ bool ProtocolErrorMonitor::executeSaveJob(const SaveJob &job, ProtocolErrorEvent
         QFile cf(csvPath);
         if (cf.open(QIODevice::WriteOnly)) {
             QByteArray out("\xEF\xBB\xBF");
-            if (job.busKind == ProtocolBusKind::Spi) {
-                auto toPhys = [&](int ch) -> QVector<double> {
-                    const auto *s = findSnap(ch);
-                    if (!s) return {};
-                    QVector<double> v(s->samples.size());
-                    for (int i = 0; i < s->samples.size(); ++i)
-                        v[i] = double(s->samples.at(i)) * s->scaleVPerLsb + s->offsetV;
-                    return v;
-                };
+            auto toPhys = [&](int ch) -> QVector<double> {
+                const auto *s = findSnap(ch);
+                if (!s) return {};
+                QVector<double> v(s->samples.size());
+                for (int i = 0; i < s->samples.size(); ++i)
+                    v[i] = double(s->samples.at(i)) * s->scaleVPerLsb + s->offsetV;
+                return v;
+            };
+            if (isGenericBusKind(job.busKind)) {
+                const QVector<double> chAV = toPhys(job.busCfg.primaryChannel());
+                const int secCh = job.busCfg.secondaryChannel();
+                const QVector<double> chBV = (secCh >= 0) ? toPhys(secCh) : QVector<double>();
+                BusDecodeResult r;
+                switch (job.busKind) {
+                case ProtocolBusKind::I2c:
+                    r = BusProtocolDecoders::decodeI2c(job.busCfg.i2c, job.sampleRate, baseTimeMs, chAV, chBV);
+                    break;
+                case ProtocolBusKind::Can:
+                    r = BusProtocolDecoders::decodeCan(job.busCfg.can, job.sampleRate, baseTimeMs, chAV, chBV);
+                    break;
+                case ProtocolBusKind::Arinc429:
+                    r = BusProtocolDecoders::decodeArinc429(job.busCfg.a429, job.sampleRate, baseTimeMs, chAV, chBV);
+                    break;
+                case ProtocolBusKind::Mil1553:
+                    r = BusProtocolDecoders::decodeMil1553(job.busCfg.m1553, job.sampleRate, baseTimeMs, chAV, chBV);
+                    break;
+                default:
+                    break;
+                }
+                out.append(QStringLiteral("序号,相对异常时刻(ms),类型,地址/ID,数据,详情,状态\r\n").toUtf8());
+                for (int i = 0; i < r.frames.size(); ++i) {
+                    const auto &f = r.frames.at(i);
+                    out.append(QByteArray::number(i + 1));
+                    out.append(',');
+                    out.append(QByteArray::number(f.startTimeMs, 'f', 6));
+                    out.append(",\"");
+                    out.append(csvEscape(f.typeTag));
+                    out.append("\",\"");
+                    out.append(csvEscape(f.idText));
+                    out.append("\",\"");
+                    out.append(csvEscape(f.dataText));
+                    out.append("\",\"");
+                    out.append(csvEscape(f.detailText));
+                    out.append("\",\"");
+                    out.append(csvEscape(f.statusText));
+                    out.append("\"\r\n");
+                }
+            } else if (job.busKind == ProtocolBusKind::Spi) {
                 const SpiDecodeResult r = SpiDecoder::decodeBuffer(
                     job.spiCfg, job.sampleRate, baseTimeMs,
                     toPhys(job.spiCfg.sclkCh),
@@ -1512,14 +1825,6 @@ bool ProtocolErrorMonitor::executeSaveJob(const SaveJob &job, ProtocolErrorEvent
                     out.append("\"\r\n");
                 }
             } else {
-                auto toPhys = [&](int ch) -> QVector<double> {
-                    const auto *s = findSnap(ch);
-                    if (!s) return {};
-                    QVector<double> v(s->samples.size());
-                    for (int i = 0; i < s->samples.size(); ++i)
-                        v[i] = double(s->samples.at(i)) * s->scaleVPerLsb + s->offsetV;
-                    return v;
-                };
                 const SerialDecodeResult r = SerialDecoder::decodeBuffer(
                     job.serCfg, job.sampleRate, baseTimeMs,
                     toPhys(job.serCfg.chA),
@@ -1589,7 +1894,7 @@ bool ProtocolErrorMonitor::executeSaveJob(const SaveJob &job, ProtocolErrorEvent
             row.append(',');
             row.append(localTime.toUtf8());
             row.append(',');
-            row.append(job.busKind == ProtocolBusKind::Spi ? "SPI" : "SERIAL");
+            row.append(busKindCode(job.busKind).toUtf8());
             row.append(",\"");
             row.append(csvEscape(job.errorType));
             row.append("\",\"");
@@ -1647,7 +1952,7 @@ bool ProtocolErrorMonitor::exportSessionLogCsv(const QString &filePath, QString 
         out.append(',');
         out.append(ev.wallTime.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz")).toUtf8());
         out.append(',');
-        out.append(ev.busKind == ProtocolBusKind::Spi ? "SPI" : "SERIAL");
+        out.append(busKindCode(ev.busKind).toUtf8());
         out.append(",\"");
         out.append(csvEscape(ev.errorType));
         out.append("\",\"");
@@ -1673,14 +1978,220 @@ bool ProtocolErrorMonitor::exportSessionLogCsv(const QString &filePath, QString 
 
 bool ProtocolErrorMonitor::injectSimulatedError(WaveformModel *model, QString *errOut)
 {
-    if (!model) {
-        if (errOut) *errOut = QStringLiteral("波形模型无效");
+    if (!model || !model->ringsAllowed()) {
+        if (errOut) *errOut = QStringLiteral("波形模型无效或未启用实时环形缓冲");
         return false;
     }
     const int nCh = model->numChannels();
     const double preMs = qBound(2.0, m_monCfg.preTriggerMs, 15.0);
     const double postMs = qBound(4.0, m_monCfg.postTriggerMs, 25.0);
     const double totalMs = preMs + postMs + 8.0;
+
+    if (isGenericBusKind(m_busKind)) {
+        if (!m_busCfg.isValid(nCh)) {
+            if (errOut) {
+                *errOut = QStringLiteral("%1 通道映射无效")
+                    .arg(BusProtocolDecoders::busDisplayName(m_busKind));
+            }
+            return false;
+        }
+        double sampleRate = 2000000.0;
+        double rangeVpp = 5.0;
+        QVector<double> vA, vB;
+        double idleA = 3.3, idleB = 3.3;
+        const int chA = m_busCfg.primaryChannel();
+        const int chB = m_busCfg.secondaryChannel();
+
+        if (m_busKind == ProtocolBusKind::I2c) {
+            sampleRate = 2000000.0;
+            rangeVpp = 5.0;
+            QVector<BusProtocolDecoders::I2cSynthTx> txs;
+            {
+                BusProtocolDecoders::I2cSynthTx t;
+                t.address = 0x50;
+                t.isRead = false;
+                t.data = {0x10, 0xA5};
+                txs.append(t);
+            }
+            {
+                BusProtocolDecoders::I2cSynthTx t;
+                t.address = 0x51;
+                t.isRead = false;
+                t.nackAddress = true;
+                txs.append(t);
+            }
+            {
+                BusProtocolDecoders::I2cSynthTx t;
+                t.address = 0x50;
+                t.isRead = true;
+                t.data = {0x3C};
+                txs.append(t);
+            }
+            BusProtocolDecoders::synthesizeI2cWaveform(txs, 100000.0, sampleRate, vA, vB);
+            idleA = 3.3;
+            idleB = 3.3;
+        } else if (m_busKind == ProtocolBusKind::Can) {
+            const int br = qMax(10000, m_busCfg.can.bitrate);
+            sampleRate = qBound(1000000.0, double(br) * 10.0, 20000000.0);
+            rangeVpp = 5.0;
+            QVector<BusProtocolDecoders::CanSynthFrame> frs;
+            {
+                BusProtocolDecoders::CanSynthFrame f;
+                f.id = 0x123;
+                f.data = {0x11, 0x22};
+                frs.append(f);
+            }
+            {
+                BusProtocolDecoders::CanSynthFrame f;
+                f.id = 0x245;
+                f.data = {0xDE, 0xAD};
+                f.corruptCrc = true;
+                frs.append(f);
+            }
+            {
+                BusProtocolDecoders::CanSynthFrame f;
+                f.id = 0x300;
+                f.data = {0x55};
+                frs.append(f);
+            }
+            BusProtocolDecoders::synthesizeCanWaveform(
+                frs, br, sampleRate, m_busCfg.can.differential, vA, vB);
+            if (!m_busCfg.can.differential && m_busCfg.can.invertLogic) {
+                for (double &v : vA) v = 3.3 - v;
+            }
+            idleA = vA.isEmpty() ? (m_busCfg.can.differential ? 2.5 : 3.3) : vA.last();
+            idleB = vB.isEmpty() ? 2.5 : vB.last();
+        } else if (m_busKind == ProtocolBusKind::Arinc429) {
+            const int br = qMax(12500, m_busCfg.a429.bitrate);
+            sampleRate = qBound(500000.0, double(br) * 12.0, 10000000.0);
+            rangeVpp = 10.0;
+            QVector<BusProtocolDecoders::Arinc429WordSpec> words;
+            {
+                BusProtocolDecoders::Arinc429WordSpec w;
+                w.labelOctal = 0203;
+                w.data = 0x05000u;
+                w.ssm = 3;
+                w.oddParity = m_busCfg.a429.oddParity;
+                words.append(w);
+            }
+            {
+                BusProtocolDecoders::Arinc429WordSpec w;
+                w.labelOctal = 0310;
+                w.data = 0x155AAu;
+                w.ssm = 3;
+                w.oddParity = m_busCfg.a429.oddParity;
+                w.corruptParity = true;
+                words.append(w);
+            }
+            BusProtocolDecoders::synthesizeArinc429Waveform(
+                words, br, sampleRate, m_busCfg.a429.differential, vA, vB);
+            idleA = 0.0;
+            idleB = 0.0;
+        } else if (m_busKind == ProtocolBusKind::Mil1553) {
+            const int br = qMax(100000, m_busCfg.m1553.bitrate);
+            sampleRate = qBound(5000000.0, double(br) * 10.0, 20000000.0);
+            rangeVpp = 10.0;
+            QVector<BusProtocolDecoders::Mil1553WordSpec> words;
+            {
+                BusProtocolDecoders::Mil1553WordSpec cmd;
+                cmd.kind = BusProtocolDecoders::Mil1553WordKind::Command;
+                cmd.payload16 = BusProtocolDecoders::packMil1553Command(3, true, 1, 1);
+                cmd.gapAfterUs = 6.0;
+                words.append(cmd);
+
+                BusProtocolDecoders::Mil1553WordSpec sts;
+                sts.kind = BusProtocolDecoders::Mil1553WordKind::Status;
+                sts.payload16 = quint16(3u << 11);
+                words.append(sts);
+
+                BusProtocolDecoders::Mil1553WordSpec dat;
+                dat.kind = BusProtocolDecoders::Mil1553WordKind::Data;
+                dat.payload16 = 0x1234u;
+                dat.gapAfterUs = 24.0;
+                words.append(dat);
+            }
+            {
+                BusProtocolDecoders::Mil1553WordSpec cmd;
+                cmd.kind = BusProtocolDecoders::Mil1553WordKind::Command;
+                cmd.payload16 = BusProtocolDecoders::packMil1553Command(5, true, 2, 1);
+                cmd.gapAfterUs = 16.0; // > 12 us 标准上限，触发 RT 响应超时 + 奇偶错误
+                words.append(cmd);
+
+                BusProtocolDecoders::Mil1553WordSpec sts;
+                sts.kind = BusProtocolDecoders::Mil1553WordKind::Status;
+                sts.payload16 = quint16(5u << 11);
+                sts.corruptParity = true;
+                words.append(sts);
+
+                BusProtocolDecoders::Mil1553WordSpec dat;
+                dat.kind = BusProtocolDecoders::Mil1553WordKind::Data;
+                dat.payload16 = 0xBEEFu;
+                words.append(dat);
+            }
+            BusProtocolDecoders::synthesizeMil1553Waveform(
+                words, br, sampleRate, m_busCfg.m1553.differential, vA, vB);
+            idleA = 0.0;
+            idleB = 0.0;
+        }
+
+        const int prePad = int(std::llround(preMs * 1e-3 * sampleRate));
+        const int postPad = int(std::llround((postMs + 4.0) * 1e-3 * sampleRate));
+        const int totalPts = prePad + vA.size() + postPad;
+
+        auto padAndConvert = [&](int ch, const QVector<double> &core, double idleV, QVector<qint16> &dst) {
+            auto &cd = model->channelWritable(ch);
+            cd.sampleRate = sampleRate;
+            cd.rangeVpp = rangeVpp;
+            cd.cardRange = 0;
+            cd.probe = 1.0;
+            cd.offsetV = 0.0;
+            cd.coupling = CouplingMode::DC;
+            cd.inverted = false;
+            model->setChannelEnabled(ch, true);
+            model->setChannelVisible(ch, true);
+            const double scale = VoltageConverter::makeK(cd.rangeVpp, 1.0, cd.cardRange);
+            const qint16 idleRaw = clampVoltToI16(idleV, scale, 0.0);
+            dst.fill(idleRaw, totalPts);
+            for (int i = 0; i < core.size(); ++i)
+                dst[prePad + i] = clampVoltToI16(core.at(i), scale, 0.0);
+        };
+
+        QVector<int> activeChs;
+        QVector<QVector<qint16>> rawChs;
+        if (chA >= 0 && chA < nCh) {
+            QVector<qint16> bufA;
+            padAndConvert(chA, vA, idleA, bufA);
+            activeChs.append(chA);
+            rawChs.append(std::move(bufA));
+        }
+        if (chB >= 0 && chB < nCh && !vB.isEmpty()) {
+            QVector<qint16> bufB;
+            padAndConvert(chB, vB, idleB, bufB);
+            activeChs.append(chB);
+            rawChs.append(std::move(bufB));
+        }
+
+        const quint64 coolPts = quint64(std::llround((m_monCfg.cooldownMs + 50.0) * 1e-3 * sampleRate));
+        quint64 basePt = 0;
+        const quint32 capPts = nextPow2(quint64(totalPts) * 4ULL);
+        for (int ch : activeChs) {
+            SpscRingI16 *r = model->ensureChannelRing(ch, capPts);
+            if (r && r->available() > 0)
+                basePt = qMax(basePt, r->indexed() ? r->endPoint() : r->totalWritten());
+        }
+        if (basePt > 0) basePt += coolPts;
+
+        quint32 mask = 0;
+        for (int i = 0; i < activeChs.size(); ++i) {
+            const int ch = activeChs.at(i);
+            mask |= (1u << ch);
+            SpscRingI16 *r = model->ensureChannelRing(ch, capPts);
+            if (!r) return false;
+            r->writeAt(rawChs.at(i).constData(), quint32(totalPts), basePt);
+        }
+        model->notifyDataArrived(mask, basePt, basePt + quint64(totalPts));
+        return true;
+    }
 
     if (m_busKind == ProtocolBusKind::Spi) {
         if (!m_spiCfg.isChannelConfigValid(nCh)) {

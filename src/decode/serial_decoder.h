@@ -56,6 +56,7 @@ struct SerialDecoderConfig {
     double hysteresisV = 0.20;
     bool invertLogic = false;
     double packetGapChars = 3.5;
+    bool decodeModbusRtu = false;
     SerialDisplayRadix radix = SerialDisplayRadix::Hex;
     bool showBusOverlay = true;
     bool showDiffTrace = true;
@@ -119,6 +120,7 @@ struct SerialDecodeResult {
     SerialDecodedPacket packetHeaderAt(quint64 idx) const;
     QString formatPacketHex(quint64 idx, int dataBits, int maxFrames = 64) const;
     QString formatPacketAscii(quint64 idx, int maxFrames = 64) const;
+    QString formatPacketModbus(quint64 idx, bool *outCrcError = nullptr) const;
 };
 Q_DECLARE_METATYPE(SerialDecodeResult)
 
@@ -207,10 +209,15 @@ int estimateBaudRate(const QVector<double> &samples, double sampleRate,
                      double thresholdV, double hysteresisV, bool invertLogic,
                      double *outDetectedBaud = nullptr);
 
+quint16 computeModbusCrc16(const quint8 *data, int len);
+
+QString formatModbusRtuPacket(const QVector<quint8> &bytes, bool *outCrcError = nullptr);
+
 QVector<SerialDecodedPacket> buildPackets(const QVector<SerialDecodedFrame> &frames,
                                           int baudRate, int dataBits,
                                           SerialParity parity, double stopBits,
-                                          double packetGapChars);
+                                          double packetGapChars,
+                                          bool decodeModbusRtu = false);
 
 SerialDecodeResult decodeBuffer(const SerialDecoderConfig &cfg,
                                 double sampleRate,

@@ -1,6 +1,7 @@
 #ifndef SMB_PROTOCOL_ENGINE_H
 #define SMB_PROTOCOL_ENGINE_H
 
+#include "bus_protocol_decoders.h"
 #include "protocol_decode_store.h"
 #include "serial_decoder.h"
 #include "smb_record_reader.h"
@@ -68,6 +69,30 @@ SpiDecodeResult decodeSpiRecording(
     const std::atomic_bool *cancel = nullptr,
     const std::function<void(const SerialDecoder::FullDecodeProgressInfo &info)> &onProgress = nullptr,
     const std::function<void(const std::shared_ptr<const SpiDecodeStore> &store)> &onStoreReady = nullptr,
+    bool usePersistentCache = true,
+    bool forceReparse = false);
+
+QString computeGenericBusCacheKey(
+    const SmbReplayRecording &record,
+    const GenericBusFullConfig &cfg,
+    const std::array<SerialDecoder::ChannelScaling, 32> &scaling);
+
+bool tryOpenCachedGenericBus(
+    const SmbReplayRecording &record,
+    const GenericBusFullConfig &cfg,
+    const std::array<SerialDecoder::ChannelScaling, 32> &scaling,
+    double triggerTimeMs,
+    BusDecodeResult &outResult,
+    QString *outCacheKey = nullptr);
+
+BusDecodeResult decodeGenericBusRecording(
+    const SmbReplayRecording &record,
+    const GenericBusFullConfig &cfg,
+    const std::array<SerialDecoder::ChannelScaling, 32> &scaling,
+    double triggerTimeMs,
+    const std::atomic_bool *cancel = nullptr,
+    const std::function<void(const SerialDecoder::FullDecodeProgressInfo &info)> &onProgress = nullptr,
+    const std::function<void(const std::shared_ptr<const BusDecodeStore> &store)> &onStoreReady = nullptr,
     bool usePersistentCache = true,
     bool forceReparse = false);
 

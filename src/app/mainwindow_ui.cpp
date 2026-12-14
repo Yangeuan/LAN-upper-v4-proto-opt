@@ -1163,41 +1163,87 @@ void MainWindow::setupUi()
     bindMeasurePeerSync(m_replayMeasurePanel, m_measurePanel);
 
     if (m_protocolDockWidget && m_protocolController) {
+        auto syncMonitorCfg = [this]() {
+            if (m_errorMonitor && m_errorMonitor->isRunning() && m_protocolController) {
+                m_errorMonitor->updateProtocolConfig(
+                    m_protocolController->activeBus(),
+                    m_protocolController->config(),
+                    m_protocolController->spiConfig(),
+                    m_protocolController->currentGenericBusFullConfig());
+            }
+        };
+        auto syncLiveNyquistHint = [this]() {
+            if (!m_protocolDockWidget || !m_protocolController) return;
+            if (m_stack && m_stack->currentWidget() != m_livePage) return;
+            const double sr = selectedSampleRateHz();
+            if (sr <= 0.0) return;
+            const ProtocolBusKind bus = m_protocolController->activeBus();
+            if (bus == ProtocolBusKind::Serial)
+                m_protocolDockWidget->setSerialOversampleInfo(sr, m_protocolController->config().baudRate);
+            else if (isGenericBusKind(bus))
+                m_protocolDockWidget->setBusOversampleInfo(bus, sr);
+        };
+
         connect(m_protocolDockWidget, &ProtocolDockWidget::serialConfigChanged, this,
-                [this](SerialDecoderConfig cfg) {
+                [this, syncMonitorCfg, syncLiveNyquistHint](SerialDecoderConfig cfg) {
             cfg.enabled = !m_protocolDock->isHidden() && m_reservedDecodeBus == DecodeBus::Serial;
             m_protocolController->setConfig(cfg, false);
-            if (m_errorMonitor && m_errorMonitor->isRunning())
-                m_errorMonitor->updateProtocolConfig(m_protocolController->activeBus(),
-                                                     cfg, m_protocolController->spiConfig());
+            syncMonitorCfg();
+            syncLiveNyquistHint();
         });
         connect(m_protocolDockWidget, &ProtocolDockWidget::spiConfigChanged, this,
-                [this](SpiDecoderConfig cfg) {
+                [this, syncMonitorCfg](SpiDecoderConfig cfg) {
             cfg.enabled = !m_protocolDock->isHidden() && m_reservedDecodeBus == DecodeBus::Spi;
             m_protocolController->setSpiConfig(cfg, false);
-            if (m_errorMonitor && m_errorMonitor->isRunning())
-                m_errorMonitor->updateProtocolConfig(m_protocolController->activeBus(),
-                                                     m_protocolController->config(), cfg);
+            syncMonitorCfg();
         });
         connect(m_protocolDockWidget, &ProtocolDockWidget::i2cConfigChanged, this,
-                [this](I2cDecoderConfig cfg) {
+                [this, syncMonitorCfg, syncLiveNyquistHint](I2cDecoderConfig cfg) {
             cfg.enabled = !m_protocolDock->isHidden() && m_reservedDecodeBus == DecodeBus::I2c;
             m_protocolController->setI2cConfig(cfg, false);
+            syncMonitorCfg();
+            syncLiveNyquistHint();
         });
         connect(m_protocolDockWidget, &ProtocolDockWidget::canConfigChanged, this,
-                [this](CanDecoderConfig cfg) {
+                [this, syncMonitorCfg, syncLiveNyquistHint](CanDecoderConfig cfg) {
             cfg.enabled = !m_protocolDock->isHidden() && m_reservedDecodeBus == DecodeBus::Can;
             m_protocolController->setCanConfig(cfg, false);
+            syncMonitorCfg();
+            syncLiveNyquistHint();
         });
         connect(m_protocolDockWidget, &ProtocolDockWidget::arinc429ConfigChanged, this,
-                [this](Arinc429DecoderConfig cfg) {
+                [this, syncMonitorCfg, syncLiveNyquistHint](Arinc429DecoderConfig cfg) {
             cfg.enabled = !m_protocolDock->isHidden() && m_reservedDecodeBus == DecodeBus::Arinc429;
             m_protocolController->setArinc429Config(cfg, false);
+            syncMonitorCfg();
+            syncLiveNyquistHint();
         });
         connect(m_protocolDockWidget, &ProtocolDockWidget::mil1553ConfigChanged, this,
-                [this](Mil1553DecoderConfig cfg) {
+                [this, syncMonitorCfg, syncLiveNyquistHint](Mil1553DecoderConfig cfg) {
             cfg.enabled = !m_protocolDock->isHidden() && m_reservedDecodeBus == DecodeBus::Mil1553;
             m_protocolController->setMil1553Config(cfg, false);
+            syncMonitorCfg();
+            syncLiveNyquistHint();
+        });
+        connect(m_protocolController, &ProtocolDecodeController::softTriggerHit, this,
+                [this](ProtocolBusKind bus, double startMs, double endMs, int frameIdx, const QString &summary) {
+            if (!m_running || m_recordingMode || (m_errorMonitor && m_errorMonitor->isRunning()))
+                return;
+            startStop();
+            if (WaveformWidget *w = m_plotArea ? m_plotArea->activeWidget() : nullptr) {
+                if (bus == ProtocolBusKind::Spi) {
+                    w->setSelectedSpiWord(frameIdx);
+                    if (m_protocolPanel) m_protocolPanel->selectSpiWord(frameIdx);
+                } else if (bus == ProtocolBusKind::Serial) {
+                    w->setSelectedSerialFrame(frameIdx);
+                    if (m_protocolPanel) m_protocolPanel->selectFrame(frameIdx);
+                } else {
+                    w->setSelectedBusFrame(frameIdx);
+                    if (m_protocolPanel) m_protocolPanel->selectBusFrame(frameIdx);
+                }
+                w->focusTimeRangeMs(startMs, endMs);
+            }
+            statusBar()->showMessage(QStringLiteral("协议软触发命中即停：%1").arg(summary), 5000);
         });
         connect(m_protocolDockWidget, &ProtocolDockWidget::busAutoThresholdRequested,
                 m_protocolController, &ProtocolDecodeController::handleAutoThreshold);
@@ -1237,6 +1283,15 @@ void MainWindow::setupUi()
                     [this](const QString &msg) {
                 statusBar()->showMessage(QStringLiteral("异常监控提示：%1").arg(msg), 5000);
             });
+            connect(m_errorMonitor, &ProtocolErrorMonitor::softTriggerStopRequested, this,
+                    [this](ProtocolBusKind /*bus*/, const QString & /*errType*/, const QString &summary) {
+                if (m_running && !m_recordingMode) {
+                    startStop();
+                    if (m_protocolController) m_protocolController->scheduleDecode();
+                }
+                statusBar()->showMessage(
+                    QStringLiteral("异常监控命中即停：%1（已自动定格示波并保存前后片段）").arg(summary), 5000);
+            });
 
             connect(m_protocolDockWidget, &ProtocolDockWidget::monitorToggleRequested, this,
                     [this](bool start) {
@@ -1250,7 +1305,8 @@ void MainWindow::setupUi()
                 const ProtocolBusKind bus = m_protocolController->activeBus();
                 const bool ok = m_errorMonitor->start(
                     m_model, bus, m_protocolController->config(), m_protocolController->spiConfig(),
-                    m_protocolDockWidget->monitorConfig(), &err);
+                    m_protocolDockWidget->monitorConfig(), &err,
+                    m_protocolController->currentGenericBusFullConfig());
                 if (!ok) {
                     QMessageBox::warning(this, QStringLiteral("无法启动异常监控"), err);
                 } else {
@@ -1267,7 +1323,8 @@ void MainWindow::setupUi()
                     if (!m_errorMonitor->start(m_model, bus,
                                                m_protocolController->config(),
                                                m_protocolController->spiConfig(),
-                                               m_protocolDockWidget->monitorConfig(), &err)) {
+                                               m_protocolDockWidget->monitorConfig(), &err,
+                                               m_protocolController->currentGenericBusFullConfig())) {
                         QMessageBox::warning(this, QStringLiteral("模拟测试启动失败"), err);
                         return;
                     }
@@ -1277,9 +1334,11 @@ void MainWindow::setupUi()
                     QMessageBox::warning(this, QStringLiteral("模拟注入失败"), err);
                     return;
                 }
-                const quint32 reqMask = (bus == ProtocolBusKind::Spi)
-                    ? m_protocolController->spiConfig().requiredChannelMask()
-                    : m_protocolController->config().requiredChannelMask();
+                const quint32 reqMask = isGenericBusKind(bus)
+                    ? m_protocolController->currentGenericBusFullConfig().requiredChannelMask()
+                    : ((bus == ProtocolBusKind::Spi)
+                        ? m_protocolController->spiConfig().requiredChannelMask()
+                        : m_protocolController->config().requiredChannelMask());
                 if (WaveformWidget *w = m_plotArea ? m_plotArea->activeWidget() : nullptr) {
                     w->setChannelMask(w->channelMask() | reqMask);
                     w->update();
@@ -1296,8 +1355,24 @@ void MainWindow::setupUi()
                     QMessageBox::warning(this, QStringLiteral("无法打开异常片段"), err);
                     return;
                 }
-                selectDecodeBus(busKind == ProtocolBusKind::Spi ? DecodeBus::Spi : DecodeBus::Serial,
-                                busKind == ProtocolBusKind::Spi ? QStringLiteral("SPI") : QStringLiteral("串口"));
+                DecodeBus targetBus = DecodeBus::Serial;
+                QString targetLabel = QStringLiteral("串口");
+                switch (busKind) {
+                case ProtocolBusKind::Spi:
+                    targetBus = DecodeBus::Spi; targetLabel = QStringLiteral("SPI"); break;
+                case ProtocolBusKind::I2c:
+                    targetBus = DecodeBus::I2c; targetLabel = QStringLiteral("I²C"); break;
+                case ProtocolBusKind::Can:
+                    targetBus = DecodeBus::Can; targetLabel = QStringLiteral("CAN"); break;
+                case ProtocolBusKind::Arinc429:
+                    targetBus = DecodeBus::Arinc429; targetLabel = QStringLiteral("ARINC 429"); break;
+                case ProtocolBusKind::Mil1553:
+                    targetBus = DecodeBus::Mil1553; targetLabel = QStringLiteral("MIL-STD-1553B"); break;
+                case ProtocolBusKind::Serial:
+                default:
+                    break;
+                }
+                selectDecodeBus(targetBus, targetLabel);
                 if (m_protocolController)
                     m_protocolController->scheduleDecode();
                 statusBar()->showMessage(
@@ -2745,6 +2820,17 @@ void MainWindow::setupToolbar()
         updateCaptureTiming();
         if (m_storageController && m_storageController->lastStorageInfo().valid)
             updateStorageUi();
+        if (m_protocolDockWidget && m_protocolController &&
+            (!m_stack || m_stack->currentWidget() == m_livePage)) {
+            const double sr = selectedSampleRateHz();
+            if (sr > 0.0) {
+                const ProtocolBusKind bus = m_protocolController->activeBus();
+                if (bus == ProtocolBusKind::Serial)
+                    m_protocolDockWidget->setSerialOversampleInfo(sr, m_protocolController->config().baudRate);
+                else if (isGenericBusKind(bus))
+                    m_protocolDockWidget->setBusOversampleInfo(bus, sr);
+            }
+        }
         statusBar()->showMessage(QStringLiteral("采样率设置为 %1，下一次启动采集时生效")
                                      .arg(m_sampleRateCombo->currentText()), 3000);
     });
