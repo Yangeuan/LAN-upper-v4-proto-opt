@@ -453,8 +453,14 @@ void MainWindow::applyDisplayTimeZone(const QString &tzId, bool persist, bool an
     }
 }
 
+static void ensureScopeUiResourcesLoaded()
+{
+    Q_INIT_RESOURCE(ui_assets);
+}
+
 void MainWindow::applyIndustrialTheme(QApplication &app)
 {
+    ensureScopeUiResourcesLoaded();
     ScopeTheme::applyIndustrialTheme(app);
 }
 
@@ -656,6 +662,7 @@ void MainWindow::resetBoardCapsToDefault()
 MainWindow::MainWindow(QWidget *parent, Edition edition, ScopeDeviceBackend *injectedBackend)
     : QMainWindow(parent), m_edition(edition)
 {
+    ensureScopeUiResourcesLoaded();
     if (injectedBackend && injectedBackend->isLocalBackend()) {
         m_edition = Edition::LocalPcie;
     }

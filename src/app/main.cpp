@@ -60,9 +60,15 @@ void writeApplicationLog(QtMsgType type, const QMessageLogContext &context, cons
  * @param argv 参数数组。
  * @return 应用退出码。
  */
+static void initAppUiResources()
+{
+    Q_INIT_RESOURCE(ui_assets);
+}
+
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
+    initAppUiResources();
     QCoreApplication::setOrganizationName(QStringLiteral("WDDAQ"));
 #ifdef SCOPE_EDITION_LOCAL
     QCoreApplication::setApplicationName(QStringLiteral("WDScopeLocalV4"));

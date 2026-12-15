@@ -895,6 +895,23 @@ void testFlagshipUiMaskSiCalloutAndReport()
     MainWindow win(nullptr, MainWindow::Edition::LocalPcie, backend);
     win.resize(1480, 880);
 
+    // Regression guard: ensure static-library CMake build never dead-strips ui_assets.qrc
+    CHECK(!QPixmap(QStringLiteral(":/ui/yunsuo_wings.png")).isNull());
+    CHECK(!QPixmap(QStringLiteral(":/ui/yunsuo_logo_dark.png")).isNull());
+    CHECK(!QPixmap(QStringLiteral(":/ui/arrow_down.png")).isNull());
+    if (auto *brandIcon = win.findChild<QLabel *>(QStringLiteral("brandWingsIcon"))) {
+        CHECK(brandIcon->pixmap() != nullptr && !brandIcon->pixmap()->isNull());
+    } else {
+        CHECK(false);
+    }
+    if (!qEnvironmentVariableIsEmpty("QA_SCREENSHOT_DIR")) {
+        QDir().mkpath(qEnvironmentVariable("QA_SCREENSHOT_DIR"));
+        win.show();
+        QApplication::processEvents();
+        win.grab().save(QDir(qEnvironmentVariable("QA_SCREENSHOT_DIR"))
+                            .filePath(QStringLiteral("logo_restored_verify.png")), "PNG");
+    }
+
     // Verify ScopeQuickBar SI timebase formatting fixes sub-microsecond display
     CHECK(win.quickBar() != nullptr);
     if (win.quickBar() && win.quickBar()->timeBaseSpin()) {
