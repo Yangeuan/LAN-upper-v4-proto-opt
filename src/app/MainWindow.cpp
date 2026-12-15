@@ -1,9 +1,12 @@
 #include "MainWindow.h"
 
 #include "channel_inspector.h"
+#include "channel_quick_popup.h"
 #include "connection_settings_dialog.h"
 #include "continuity_check_dialog.h"
+#include "demo_signal_engine.h"
 #include "device_storage_controller.h"
+#include "toast_notification.h"
 #include "dock_title_bar.h"
 #include "fft_panel.h"
 #include "local_pcie_backend.h"
@@ -670,6 +673,11 @@ MainWindow::MainWindow(QWidget *parent, Edition edition, ScopeDeviceBackend *inj
 
     m_model       = new WaveformModel(this, WD6522_CHANNEL_COUNT, true);
     m_replayModel = new WaveformModel(this, WD6522_CHANNEL_COUNT, false);
+    m_demoEngine  = new DemoSignalEngine(m_model, this);
+    connect(m_demoEngine, &DemoSignalEngine::demoFrameDelivered,
+            this, [this](quint32 mask, quint64 firstPt, quint64 totalPts, quint16 chunkPts) {
+        onUploadArrived(mask, firstPt, totalPts, chunkPts);
+    });
 
     if (injectedBackend) {
         m_comm = injectedBackend;
@@ -1359,6 +1367,7 @@ MainWindow::~MainWindow()
     m_reconfigureTimer.stop();
     m_trigWaitHoldoffTimer.stop();
     if (m_refreshTimer) m_refreshTimer->stop();
+    if (m_demoEngine) m_demoEngine->stopStream();
     if (m_errorMonitor) m_errorMonitor->stop();
     if (m_protocolController) m_protocolController->shutdown();
     if (m_storageController) m_storageController->shutdown();
@@ -1431,6 +1440,10 @@ void MainWindow::onConnectionStateChanged(ScopeDeviceBackend::ConnState state)
             m_repeatTimer.stop();
             onAcquisitionFinished(true, false, QStringLiteral("设备断开，重复触发已停止"));
         }
+    }
+
+    if (state == ScopeDeviceBackend::Connected && isDemoModeEnabled()) {
+        setDemoModeEnabled(false);
     }
 
     if (isLocalEdition()) {
@@ -1589,8 +1602,154 @@ void MainWindow::tryAutoConnect()
     m_comm->connectToDevice(addr, m_devicePort);
 }
 
+bool MainWindow::isDemoModeEnabled() const
+{
+    return m_demoEngine && m_demoEngine->isActive();
+}
+
+void MainWindow::setDemoModeEnabled(bool enabled)
+{
+    if (!m_demoEngine) return;
+    if (m_demoEngine->isActive() == enabled) {
+        if (m_demoModeBtn && m_demoModeBtn->isChecked() != enabled) {
+            const QSignalBlocker b(m_demoModeBtn);
+            m_demoModeBtn->setChecked(enabled);
+        }
+        return;
+    }
+
+    if (enabled) {
+        if (m_running) {
+            m_stopping = true;
+            m_reconfigureTimer.stop();
+            m_trigWaitHoldoffTimer.stop();
+            m_repeatCapture = false;
+            m_repeatTimer.stop();
+            m_acqController->stop();
+            m_running = false;
+        }
+        if (m_recordingMode)
+            setRecordingMode(false);
+        else if (m_stack)
+            m_stack->setCurrentWidget(m_livePage);
+
+        const double demoRate = qMax(2000000.0, selectedSampleRateHz());
+        m_model->setTrigMode(TrigMode::Channel);
+        m_model->setTrigSource(0);
+        m_model->setTrigEdge(TrigEdge::Rising);
+        m_model->setTrigLevel(0.0);
+
+        m_running = true;
+        m_stopping = false;
+        m_finiteAcquisition = false;
+        m_singleCapture = false;
+        m_repeatCapture = false;
+        m_demoEngine->activate(demoRate);
+
+        const quint32 defaultMask = (1u << 0) | (1u << 1);
+        m_model->setTimeScaleMs(0.05);
+        if (m_plotArea) {
+            for (WaveformWidget *w : m_plotArea->widgets()) {
+                if (!w) continue;
+                w->setDemoModeBannerState(true);
+                w->setPerChannelVertical(true);
+                w->setChannelMask(defaultMask);
+                w->setFocusChannel(0);
+                w->setTimeScaleMs(0.05);
+                w->setTimeOffsetMs(0.0);
+                w->setTriggerLevel(0.0);
+                w->setPersistenceMs(1200);
+                w->update();
+            }
+        }
+        if (m_channelSidebar) {
+            m_channelSidebar->setPerChannelVerticalEnabled(true);
+            m_channelSidebar->syncFromModel();
+            m_channelSidebar->setSelectedChannel(0);
+        }
+        if (m_paramPanel) {
+            m_paramPanel->syncTriggerUi(static_cast<int>(m_model->trigMode()),
+                                        m_model->trigSource(),
+                                        static_cast<int>(m_model->trigEdge()),
+                                        m_model->trigLevel());
+            if (WaveformWidget *aw = activePlot()) {
+                m_paramPanel->syncAcqDisplayUi(m_model->acqProcessMode(), m_model->averageCount(),
+                                               aw->traceRenderMode(), aw->persistenceMs(),
+                                               aw->xyEnabled(), aw->xyChannelX(), aw->xyChannelY(),
+                                               m_autoRollEnabled);
+            }
+        }
+    } else {
+        m_demoEngine->deactivate();
+        m_running = false;
+        m_stopping = false;
+        m_singleCapture = false;
+        if (m_plotArea) {
+            for (WaveformWidget *w : m_plotArea->widgets()) {
+                if (!w) continue;
+                w->setDemoModeBannerState(false);
+                w->clearPersistence();
+                w->update();
+            }
+        }
+        if (m_channelSidebar) m_channelSidebar->syncFromModel();
+    }
+
+    if (m_demoModeBtn) {
+        const QSignalBlocker b(m_demoModeBtn);
+        m_demoModeBtn->setChecked(enabled);
+        m_demoModeBtn->setText(enabled ? QStringLiteral("● 演示中") : QStringLiteral("◇ 演示源"));
+    }
+    if (m_demoModeAct) {
+        const QSignalBlocker b(m_demoModeAct);
+        m_demoModeAct->setChecked(enabled);
+    }
+
+    updateAcquisitionControls();
+    updateTriggerControls();
+    refreshFocusVerticalUi();
+    refreshQuickBarHorizontalUi();
+    refreshQuickBarTriggerUi();
+    refreshScopeSummary();
+    syncRefreshTimerState();
+    updateMeasurements();
+    scheduleSerialDecode();
+
+    if (enabled) {
+        statusBar()->showMessage(
+            QStringLiteral("内置 8 通道仿真源运行中：CH0 10kHz+偶发毛刺 | CH1 50kHz纹波 | CH2~CH7 六大协议（点底部 [+] 可一键叠加）"),
+            6000);
+        ScopeToast::showToast(
+            this,
+            QStringLiteral("已启动内置 8 通道混合信号仿真源（CH0 含 DPO 荧光偶发毛刺 · 点底部 [+] 可开启 CH2~CH7 总线波形）"),
+            ScopeToast::Level::Success, 3800);
+    } else {
+        statusBar()->showMessage(QStringLiteral("已关闭内置仿真信号源"), 3000);
+        ScopeToast::showToast(this, QStringLiteral("已关闭内置仿真信号源"),
+                              ScopeToast::Level::Info, 2200);
+    }
+}
+
 void MainWindow::startStop()
 {
+    if (isDemoModeEnabled()) {
+        if (m_running) {
+            m_demoEngine->stopStream();
+            m_running = false;
+            m_singleCapture = false;
+            updateAcquisitionControls();
+            syncRefreshTimerState();
+            statusBar()->showMessage(QStringLiteral("仿真波形已冻结（可单步测量、建立 Mask 模板或导出 TDMS/测试报告）"), 4000);
+        } else {
+            m_running = true;
+            m_singleCapture = false;
+            m_demoEngine->startStream(false);
+            updateAcquisitionControls();
+            syncRefreshTimerState();
+            statusBar()->showMessage(QStringLiteral("已恢复仿真信号连续刷新"), 3000);
+        }
+        return;
+    }
     if (!m_running && m_remoteStandaloneActive && m_comm && m_comm->isConnected()) {
         m_comm->sendStopAcq();
         statusBar()->showMessage(QStringLiteral("已发送停止物理开关脱机录盘命令"), 3000);
@@ -1616,6 +1775,18 @@ void MainWindow::startStop()
 
 void MainWindow::singleShot()
 {
+    if (isDemoModeEnabled()) {
+        m_running = true;
+        m_singleCapture = true;
+        updateAcquisitionControls();
+        m_demoEngine->startStream(true);
+        m_running = false;
+        m_singleCapture = false;
+        updateAcquisitionControls();
+        syncRefreshTimerState();
+        statusBar()->showMessage(QStringLiteral("已完成单次仿真触发捕获并冻结波形"), 3500);
+        return;
+    }
     if (!m_running && triggeredAcquisition())
         startAcquisition(true, false);
 }

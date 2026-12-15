@@ -335,7 +335,7 @@ ChannelSidebarWidget::ChannelSidebarWidget(WaveformModel *model, QWidget *parent
     m_cardsContent = new QWidget(m_cardsScroll);
     m_cardsContent->setStyleSheet(QStringLiteral("background:transparent;"));
     m_cardsLayout = new QVBoxLayout(m_cardsContent);
-    m_cardsLayout->setContentsMargins(0, 0, 2, 4);
+    m_cardsLayout->setContentsMargins(0, 0, 5, 4);
     m_cardsLayout->setSpacing(6);
     m_cardsScroll->setWidget(m_cardsContent);
     outerLay->addWidget(m_cardsScroll, 1);
@@ -819,6 +819,8 @@ void ChannelSidebarWidget::rebuildCards()
         ui.nameLbl = new QLabel(QStringLiteral("CH%1").arg(ch), ui.header);
         ui.nameLbl->setStyleSheet(QStringLiteral("font-weight:bold; font-size:12px; background:transparent;"));
         ui.aliasLbl = new QLabel(ui.header);
+        ui.aliasLbl->setMinimumWidth(0);
+        ui.aliasLbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         ui.aliasLbl->setStyleSheet(QStringLiteral("color:#8A9FB5; font-size:11px; background:transparent;"));
         ui.scaleLbl = new QLabel(ui.header);
         ui.scaleLbl->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -830,6 +832,8 @@ void ChannelSidebarWidget::rebuildCards()
         leftCol->addLayout(topNameRow);
 
         ui.metaLbl = new QLabel(ui.header);
+        ui.metaLbl->setMinimumWidth(0);
+        ui.metaLbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         ui.metaLbl->setStyleSheet(QStringLiteral(
             "font-family:\"Consolas\", \"Microsoft YaHei UI\", monospace; font-size:10px; color:#7E95AE; background:transparent;"));
         leftCol->addWidget(ui.metaLbl);

@@ -39,7 +39,8 @@ DEPENDPATH += $$INCLUDEPATH
 HEADERS += \
     src/app/MainWindow.h \
     src/app/workspace_preset_io.h \
-    src/app/scope_thread_pools.h
+    src/app/scope_thread_pools.h \
+    src/app/test_report_exporter.h
 
 SOURCES += \
     src/app/main.cpp \
@@ -47,14 +48,17 @@ SOURCES += \
     src/app/mainwindow_ui.cpp \
     src/app/mainwindow_replay_io.cpp \
     src/app/workspace_preset_io.cpp \
-    src/app/scope_thread_pools.cpp
+    src/app/scope_thread_pools.cpp \
+    src/app/test_report_exporter.cpp
 
 # --- backend: 采集后端抽象接口（网络版与本地直连版共用） ---
 HEADERS += \
-    src/backend/scope_device_backend.h
+    src/backend/scope_device_backend.h \
+    src/backend/demo_signal_engine.h
 
 SOURCES += \
-    src/backend/scope_device_backend.cpp
+    src/backend/scope_device_backend.cpp \
+    src/backend/demo_signal_engine.cpp
 
 # --- local: Windows / Linux 本机直连 PCIe 后端（高速 4 路 + 低速 32 路 + 本地 v2 录盘） ---
 HEADERS += \
@@ -158,7 +162,10 @@ HEADERS += \
     src/ui/round_density_strip.h \
     src/ui/continuity_check_dialog.h \
     src/ui/scope_theme.h \
-    src/ui/scope_icons.h
+    src/ui/scope_icons.h \
+    src/ui/si_unit_input.h \
+    src/ui/toast_notification.h \
+    src/ui/channel_quick_popup.h
 
 SOURCES += \
     src/ui/waveformwidget.cpp \
@@ -174,7 +181,10 @@ SOURCES += \
     src/ui/round_density_strip.cpp \
     src/ui/continuity_check_dialog.cpp \
     src/ui/scope_theme.cpp \
-    src/ui/scope_icons.cpp
+    src/ui/scope_icons.cpp \
+    src/ui/si_unit_input.cpp \
+    src/ui/toast_notification.cpp \
+    src/ui/channel_quick_popup.cpp
 
 DISTFILES += \
     CHANGES.md

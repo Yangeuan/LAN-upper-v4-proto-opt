@@ -5,13 +5,18 @@
 #include "parameterpanel.h"
 #include "plotarea.h"
 #include "protocol.h"
+#include "protocol_decode_controller.h"
+#include "protocol_panel.h"
 #include "record_replay_dialog.h"
 #include "scope_dsp.h"
 #include "scope_icons.h"
 #include "scope_thread_pools.h"
+#include "si_unit_input.h"
 #include "smb_record_reader.h"
 #include "tdms_reader.h"
 #include "tdms_writer.h"
+#include "test_report_exporter.h"
+#include "toast_notification.h"
 #include "voltageconverter.h"
 #include "waveformwidget.h"
 
@@ -742,6 +747,9 @@ void MainWindow::exportTdms()
     statusBar()->showMessage(QStringLiteral("已导出 NI TDMS（%1）：%2")
                                  .arg(allInt16 ? QStringLiteral("Int16+线性标定") : QStringLiteral("Float64"), path),
                              5000);
+    ScopeToast::showToast(this,
+                          QStringLiteral("已导出 NI TDMS 波形：%1").arg(QFileInfo(path).fileName()),
+                          ScopeToast::Level::Success, 3000);
 }
 
 void MainWindow::exportCsv()
@@ -921,6 +929,9 @@ void MainWindow::exportScreenshot()
         return;
     }
     statusBar()->showMessage(QStringLiteral("已保存波形截图：%1").arg(path), 5000);
+    ScopeToast::showToast(this,
+                          QStringLiteral("已保存高清波形截图：%1").arg(QFileInfo(path).fileName()),
+                          ScopeToast::Level::Success, 2800);
 }
 
 void MainWindow::fitReplayView()
@@ -1583,4 +1594,182 @@ bool MainWindow::enterSegmentReplayMode(const QString &filePath, QString *errOut
     statusBar()->showMessage(QStringLiteral("已加载分段文件：%1（%2 路，%3 点/路）%4")
         .arg(filePath).arg(qPopulationCount(seg.channelMask)).arg(seg.pointCount).arg(truncNote), 5000);
     return true;
+}
+
+bool MainWindow::exportHtmlReportToFile(const QString &filePath, QString *errOut)
+{
+    WaveformModel *model = currentModel();
+    WaveformWidget *plot = activePlot();
+    if (!model || !plot) {
+        if (errOut) *errOut = QStringLiteral("当前无活动示波画布");
+        return false;
+    }
+
+    TestReportInput rep;
+    rep.editionName = isLocalEdition()
+        ? QStringLiteral("本机 PCIe 直连版 (ScopeLocal)")
+        : QStringLiteral("千兆网络分布式版 (ScopeNetwork)");
+
+    const bool live = (!m_stack || m_stack->currentWidget() == m_livePage);
+    if (live) {
+        if (isDemoModeEnabled()) {
+            rep.deviceSummary = QStringLiteral("内置 8 通道混合信号仿真源 (Demo Engine)");
+        } else if (isLocalEdition()) {
+            rep.deviceSummary = QStringLiteral("本机 PCIe 总线 (%1)")
+                .arg(connectedBoardId() == FRAME_BOARD_ID_WD7104 ? QStringLiteral("WD7104 高速 4 路")
+                                                                 : QStringLiteral("WD6522 低速 32 路"));
+        } else {
+            rep.deviceSummary = QStringLiteral("%1:%2 (%3)")
+                .arg(m_deviceAddress).arg(m_devicePort)
+                .arg(connectedBoardId() == FRAME_BOARD_ID_WD7104 ? QStringLiteral("WD7104")
+                                                                 : QStringLiteral("WD6522"));
+        }
+    } else if (m_replayBrowser && m_replayBrowser->currentWidget() == m_recordPanel && plot->replayRecord()) {
+        rep.deviceSummary = QStringLiteral("存储记录回放 #%1").arg(plot->replayRecord()->info.recordId);
+    } else {
+        rep.deviceSummary = QStringLiteral("离线标准文件回放");
+    }
+
+    QList<int> chs = (plot->replayRecord() != nullptr)
+        ? plot->selectedChannels()
+        : displayedChannelsForPlot(model, plot);
+    if (chs.isEmpty()) chs = model->enabledChannels();
+
+    double primaryRate = 0.0;
+    if (plot->replayRecord() && plot->replayRecord()->info.sampleRate > 0) {
+        primaryRate = double(plot->replayRecord()->info.sampleRate);
+    } else if (!chs.isEmpty()) {
+        const int c0 = chs.first();
+        primaryRate = model->completedCapture().received && model->completedCapture().sampleRate > 0
+            ? double(model->completedCapture().sampleRate)
+            : model->channel(c0).sampleRate;
+    }
+    if (primaryRate <= 0.0 && live)
+        primaryRate = selectedSampleRateHz();
+    rep.sampleRateText = (primaryRate > 0.0)
+        ? SiUnitParser::formatSiAuto(primaryRate, 1.0, QStringLiteral("Sa/s"), QString(), 4)
+        : QStringLiteral("--");
+
+    rep.timebaseText = SiUnitParser::formatSiAuto(
+        plot->timeScaleMs(), 1e-3, QStringLiteral("s"), QStringLiteral("/div"), 3);
+
+    if (model->trigMode() == TrigMode::Software) {
+        rep.triggerSummary = QStringLiteral("软件自由触发");
+    } else {
+        const QString modeName = (model->trigMode() == TrigMode::PulseWidth)
+            ? QStringLiteral("脉宽触发") : QStringLiteral("边沿触发");
+        const QString edgeName = (model->trigEdge() == TrigEdge::Falling)
+            ? QStringLiteral("下降沿 ↓") : QStringLiteral("上升沿 ↑");
+        rep.triggerSummary = QStringLiteral("%1 · CH%2 · %3 · %4")
+            .arg(modeName)
+            .arg(model->trigSource())
+            .arg(edgeName)
+            .arg(SiUnitParser::formatSiAuto(model->trigLevel(), 1.0, QStringLiteral("V"), QString(), 3));
+    }
+
+    rep.screenshot = renderWaveformScreenshot();
+
+    for (int ch : chs) {
+        if (ch < 0 || ch >= model->numChannels()) continue;
+        const ChannelData &cd = model->channel(ch);
+        const QString unit = cd.unit.isEmpty() ? QStringLiteral("V") : cd.unit;
+        const double vdiv = plot->effectiveVerticalScale(ch);
+        const double voff = plot->effectiveVerticalOffset(ch);
+
+        TestReportChannelRow crow;
+        crow.channelLabel = cd.displayName(ch);
+        crow.colorHex = cd.color.name();
+        crow.scalePerDiv = SiUnitParser::formatSiAuto(vdiv, 1.0, unit, QStringLiteral("/div"), 3);
+        crow.offsetText = SiUnitParser::formatSiAuto(voff, 1.0, unit, QString(), 3);
+        crow.coupling = (cd.coupling == CouplingMode::AC) ? QStringLiteral("AC")
+                      : (cd.coupling == CouplingMode::GND) ? QStringLiteral("GND")
+                      : QStringLiteral("DC");
+        if (cd.imp50Ohm) crow.coupling += QStringLiteral(" · 50Ω");
+        crow.probe = QStringLiteral("%1×").arg(cd.probe > 0.0 ? cd.probe : 1.0, 0, 'g', 4);
+        crow.bandwidth = (cd.bwLimitHz > 0)
+            ? ScopeDsp::formatSiValue(double(cd.bwLimitHz), QStringLiteral("Hz"), 3)
+            : QStringLiteral("全带宽");
+        rep.channels.append(crow);
+
+        const Measurement m = measureSamplesForChannel(ch, model);
+        TestReportMeasureRow mrow;
+        mrow.channelLabel = crow.channelLabel;
+        mrow.colorHex = crow.colorHex;
+        mrow.unit = unit;
+        mrow.result = m.result;
+        rep.measurements.append(mrow);
+    }
+
+    const WaveformWidget::MaskTestStats ms = plot->maskTestStats();
+    rep.mask.enabled = ms.enabled;
+    rep.mask.sourceChannel = QStringLiteral("CH%1").arg(ms.sourceChannel);
+    rep.mask.toleranceText = QStringLiteral("±%1 div (X) × ±%2 div (Y)")
+        .arg(ms.tolXDiv, 0, 'g', 3).arg(ms.tolYDiv, 0, 'g', 3);
+    rep.mask.testedFrames = ms.testedFrames;
+    rep.mask.failedFrames = ms.failedFrames;
+    rep.mask.failedPoints = ms.failedPoints;
+
+    if (m_protocolDock && !m_protocolDock->isHidden() && m_protocolController) {
+        ProtocolPanel *pp = currentProtocolPanel();
+        QAbstractItemModel *tm = (pp && pp->tableView()) ? pp->tableView()->model() : nullptr;
+        if (tm && tm->rowCount() > 0) {
+            rep.protocol.active = true;
+            switch (m_protocolController->activeBus()) {
+            case ProtocolBusKind::Spi:      rep.protocol.busName = QStringLiteral("SPI"); break;
+            case ProtocolBusKind::I2c:      rep.protocol.busName = QStringLiteral("I²C"); break;
+            case ProtocolBusKind::Can:      rep.protocol.busName = QStringLiteral("CAN"); break;
+            case ProtocolBusKind::Arinc429: rep.protocol.busName = QStringLiteral("ARINC 429"); break;
+            case ProtocolBusKind::Mil1553:  rep.protocol.busName = QStringLiteral("MIL-STD-1553B"); break;
+            case ProtocolBusKind::Serial:
+            default:                        rep.protocol.busName = QStringLiteral("UART / Modbus"); break;
+            }
+            const int rows = tm->rowCount();
+            const int cols = tm->columnCount();
+            rep.protocol.totalFrames = quint64(rows);
+            quint64 errCnt = 0;
+            const int previewCap = qMin(rows, 12);
+            for (int r = 0; r < qMin(rows, 2000); ++r) {
+                QStringList fields;
+                bool rowErr = false;
+                for (int c = 0; c < cols; ++c) {
+                    const QString cell = tm->data(tm->index(r, c), Qt::DisplayRole).toString().trimmed();
+                    if (!cell.isEmpty()) fields << cell;
+                    if (cell.contains(QStringLiteral("错误")) || cell.contains(QStringLiteral("ERR")) ||
+                        cell.contains(QStringLiteral("CRC")) || cell.contains(QStringLiteral("NACK")) ||
+                        cell.contains(QStringLiteral("奇偶"))) {
+                        if (c == cols - 1 || cell.contains(QStringLiteral("错误")) || cell.contains(QStringLiteral("ERR")))
+                            rowErr = true;
+                    }
+                }
+                if (rowErr) ++errCnt;
+                if (r < previewCap && !fields.isEmpty())
+                    rep.protocol.sampleFrameLines << fields.join(QStringLiteral("  |  "));
+            }
+            rep.protocol.errorFrames = errCnt;
+        }
+    }
+
+    return TestReportExporter::writeHtmlToFile(filePath, rep, errOut);
+}
+
+void MainWindow::exportTestReport()
+{
+    const QString defaultName = QStringLiteral("scope_report_%1.html")
+        .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_hhmmss")));
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("生成工程测试报告"),
+        defaultName,
+        QStringLiteral("HTML5 测试报告 (*.html)"));
+    if (path.isEmpty()) return;
+
+    QString err;
+    if (!exportHtmlReportToFile(path, &err)) {
+        QMessageBox::warning(this, QStringLiteral("生成报告失败"),
+                             err.isEmpty() ? QStringLiteral("无法写入测试报告文件") : err);
+        return;
+    }
+    statusBar()->showMessage(QStringLiteral("已生成测试报告（可直接浏览器打开或打印 PDF）：%1").arg(path), 6000);
+    ScopeToast::showToast(this,
+                          QStringLiteral("已生成 HTML5 测试报告：%1").arg(QFileInfo(path).fileName()),
+                          ScopeToast::Level::Success, 3500);
 }

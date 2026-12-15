@@ -88,6 +88,7 @@ public:
 
     void applyWheelKnobStep(KnobKind kind, int dir, Qt::KeyboardModifiers mods);
     void setCompactVerticalMode(bool compact);
+    void showTriggerFlyoutAt(const QRect &globalAnchorRect);
 
 signals:
     void requestRunStop();
@@ -97,6 +98,7 @@ signals:
     void requestSave();
     void requestExportCsv();
     void requestExportScreenshot();
+    void requestExportTestReport();
     void requestExportRecordSelection();
     void requestSavePreset();
     void requestLoadPreset();

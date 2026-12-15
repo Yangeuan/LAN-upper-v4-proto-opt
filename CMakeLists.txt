@@ -42,10 +42,14 @@ set(SCOPE_CORE_SOURCES
     src/app/workspace_preset_io.cpp
     src/app/scope_thread_pools.h
     src/app/scope_thread_pools.cpp
+    src/app/test_report_exporter.h
+    src/app/test_report_exporter.cpp
 
     # --- backend ---
     src/backend/scope_device_backend.h
     src/backend/scope_device_backend.cpp
+    src/backend/demo_signal_engine.h
+    src/backend/demo_signal_engine.cpp
 
     # --- local (Win / Linux dual-board PCIe + local v2 recorder) ---
     src/local/local_v2_recorder.h
@@ -148,6 +152,12 @@ set(SCOPE_CORE_SOURCES
     src/ui/scope_theme.cpp
     src/ui/scope_icons.h
     src/ui/scope_icons.cpp
+    src/ui/si_unit_input.h
+    src/ui/si_unit_input.cpp
+    src/ui/toast_notification.h
+    src/ui/toast_notification.cpp
+    src/ui/channel_quick_popup.h
+    src/ui/channel_quick_popup.cpp
 
     # --- Qt resources ---
     ui_assets.qrc

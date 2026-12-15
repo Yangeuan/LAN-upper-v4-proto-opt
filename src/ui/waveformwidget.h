@@ -71,6 +71,8 @@ public:
     double zoomFactor() const { return m_zoomFactor; }
     void setTraceRenderMode(TraceRenderMode mode);
     TraceRenderMode traceRenderMode() const { return m_traceRenderMode; }
+    void setPhosphorGradingEnabled(bool enabled);
+    bool phosphorGradingEnabled() const { return m_phosphorGrading; }
     void setPersistenceMs(int ms);
     int persistenceMs() const { return m_persistenceMs; }
     void clearPersistence();
@@ -215,12 +217,47 @@ public:
 
     static QMargins plotMargins();
 
+    // ---- 模板越界合格判定 (Mask Limit Pass/Fail) ----
+    struct MaskTestStats {
+        bool enabled = false;
+        int sourceChannel = 0;
+        double tolXDiv = 0.15;
+        double tolYDiv = 0.35;
+        bool stopOnViolation = false;
+        quint64 testedFrames = 0;
+        quint64 failedFrames = 0;
+        quint64 failedPoints = 0;
+    };
+    bool buildAutoMask(int sourceCh = -1, double tolXDiv = 0.15, double tolYDiv = 0.35);
+    void setMaskTestEnabled(bool enabled);
+    bool isMaskTestEnabled() const { return m_maskEnabled && !m_maskUpperV.isEmpty(); }
+    void setMaskStopOnViolation(bool stopOnFail) { m_maskStopOnFail = stopOnFail; }
+    bool maskStopOnViolation() const { return m_maskStopOnFail; }
+    void resetMaskStats();
+    MaskTestStats maskTestStats() const;
+
+    // ---- 自动测量波形可视化标注 (On-Trace Measurement Callout) ----
+    void setMeasurementCallout(int channel, MeasureMetric metric, bool enabled = true);
+    void clearMeasurementCallout();
+    bool hasMeasurementCallout() const { return m_calloutEnabled; }
+    int calloutChannel() const { return m_calloutCh; }
+    MeasureMetric calloutMetric() const { return m_calloutMetric; }
+
+    void setDemoModeBannerState(bool demoActive) {
+        if (m_demoBannerActive != demoActive) { m_demoBannerActive = demoActive; update(); }
+    }
+
 signals:
     void activated(WaveformWidget *widget);
     void titleDoubleClicked(WaveformWidget *widget);
     void triggerBadgeClicked();
+    void triggerBadgePopupRequested(const QRect &globalAnchorRect);
     void axisScaleBadgeClicked(WaveformWidget *widget, bool focusVertical);
     void channelBadgeDoubleClicked(int ch);
+    void channelBadgePopupRequested(int ch, const QRect &globalAnchorRect);
+    void addChannelBadgeClicked(const QRect &globalAnchorRect);
+    void startDemoRequested();
+    void maskViolationDetected(int sourceCh, quint64 failedFrames, quint64 failedPoints);
     void focusChannelChanged(int ch);
     void zoomStateChanged(bool enabled, double factor);
     void t0ResetRequested();
@@ -277,6 +314,12 @@ private:
     void drawXyPlot(QPainter &p, const QRect &r);
     void drawBaselineMarkers(QPainter &p, const QRect &r);
     void drawChannelBadges(QPainter &p);
+    void drawMaskOverlay(QPainter &p, const QRect &r);
+    void drawMeasurementCallout(QPainter &p, const QRect &r);
+    void drawEmptyStateOverlay(QPainter &p, const QRect &r);
+    void evaluateMaskLatestFrame();
+    QVector<double> extractVisibleChannelSamples(int ch, const QRect &r,
+                                                 double &outFirstTimeMs, double &outDtMs) const;
     void drawSerialDecodeOverlay(QPainter &p, const QRect &r);
     void drawSpiDecodeOverlay(QPainter &p, const QRect &r);
     void drawBusDecodeOverlay(QPainter &p, const QRect &r);
@@ -475,6 +518,9 @@ private:
     mutable QRect m_hBadgeRect;
     mutable QRect m_vBadgeRect;
     mutable QRect m_tBadgeRect;
+    mutable QRect m_addChannelHitRect;
+    mutable QRect m_demoStartHitRect;
+    mutable QRect m_maskBadgeHitRect;
     mutable QVector<BaselineHit> m_baselineHits;
     mutable QVector<BaselineHit> m_badgeHits;
     mutable QVector<SerialHitRect> m_serialHits;
@@ -520,6 +566,27 @@ private:
     mutable QVector<int> m_colMaxY;
     mutable QVector<quint8> m_colHas;
     mutable QVector<QLine> m_colLines;
+    bool m_phosphorGrading = true;
+    bool m_demoBannerActive = false;
+
+    // Mask Pass/Fail state
+    bool m_maskEnabled = false;
+    bool m_maskStopOnFail = false;
+    int m_maskSourceCh = 0;
+    double m_maskTolXDiv = 0.15;
+    double m_maskTolYDiv = 0.35;
+    QVector<double> m_maskUpperV;
+    QVector<double> m_maskLowerV;
+    quint64 m_maskTestedFrames = 0;
+    quint64 m_maskFailedFrames = 0;
+    quint64 m_maskFailedPoints = 0;
+    quint64 m_maskLastEvalSeq = 0;
+    QVector<QPointF> m_maskViolationNormPts; // (xRatio 0..1, physicalV)
+
+    // On-Trace Measurement Callout state
+    bool m_calloutEnabled = false;
+    int m_calloutCh = 0;
+    MeasureMetric m_calloutMetric = MeasureMetric::Vpp;
 
     QPixmap m_traceCache;
     QSize m_traceCacheSize;

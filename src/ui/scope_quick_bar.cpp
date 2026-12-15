@@ -1,6 +1,7 @@
 #include "scope_quick_bar.h"
 #include "frame_def.h"
 #include "scope_icons.h"
+#include "si_unit_input.h"
 
 #include <QAbstractItemView>
 #include <QApplication>
@@ -641,7 +642,7 @@ double ScopeQuickBar::stepOneTwoFive(double current, int steps, double minVal, d
 namespace {
 void updateTimeBaseSpinDecimals(QDoubleSpinBox *spin, double val, bool editing)
 {
-    if (!spin) return;
+    if (!spin || qobject_cast<SiDoubleSpinBox *>(spin)) return;
     int target = editing ? 5 : (val < 0.001 ? 5 : (val < 1.0 ? 3 : 2));
     if (!editing && target < 5) {
         const double scale = std::pow(10.0, target);
@@ -656,7 +657,7 @@ void updateTimeBaseSpinDecimals(QDoubleSpinBox *spin, double val, bool editing)
 
 void updateHPosSpinDecimals(QDoubleSpinBox *spin, double timeBaseMs, double val, bool editing)
 {
-    if (!spin) return;
+    if (!spin || qobject_cast<SiDoubleSpinBox *>(spin)) return;
     int target = editing ? 6 : (timeBaseMs < 0.001 ? 6 : (timeBaseMs < 0.1 ? 4 : 3));
     if (!editing && target < 6) {
         const double scale = std::pow(10.0, target);
@@ -778,6 +779,7 @@ ScopeQuickBar::ScopeQuickBar(QWidget *parent)
     expMenu->addAction(QStringLiteral("导出波形 (NI TDMS .tdms)..."), this, &ScopeQuickBar::requestSave);
     expMenu->addAction(QStringLiteral("导出 CSV 表格 (.csv)..."), this, &ScopeQuickBar::requestExportCsv);
     expMenu->addAction(QStringLiteral("保存波形截图 (.png)..."), this, &ScopeQuickBar::requestExportScreenshot);
+    expMenu->addAction(QStringLiteral("生成测试报告 (.html)..."), this, &ScopeQuickBar::requestExportTestReport);
     m_exportRecordSelAct = expMenu->addAction(
         QStringLiteral("导出活动屏区间 (.tdms)..."), this, &ScopeQuickBar::requestExportRecordSelection);
     m_exportRecordSelAct->setVisible(false);
@@ -816,19 +818,17 @@ ScopeQuickBar::ScopeQuickBar(QWidget *parent)
     vertLay->addWidget(m_focusChCombo);
 
     auto *vDown = makeStepButton(QStringLiteral("−"), QStringLiteral("quickVoltDownBtn"), vertBody);
-    m_voltSpin = new QDoubleSpinBox(vertBody);
+    m_voltSpin = new SiDoubleSpinBox(1.0, QStringLiteral("V"), QStringLiteral("/div"), true, vertBody);
     m_voltSpin->setObjectName(QStringLiteral("quickVoltSpin"));
     m_voltSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
     m_voltSpin->setRange(0.001, 1000000.0);
-    m_voltSpin->setDecimals(3);
     m_voltSpin->setValue(1.0);
-    m_voltSpin->setSuffix(QStringLiteral(" V/div"));
     m_voltSpin->setAlignment(Qt::AlignRight);
     m_voltSpin->setKeyboardTracking(false);
     m_voltSpin->setCorrectionMode(QAbstractSpinBox::CorrectToNearestValue);
-    m_voltSpin->setFixedSize(94, 24);
+    m_voltSpin->setFixedSize(98, 24);
     m_voltSpin->setStyleSheet(knobSpinStyle(QStringLiteral("#7FE0FF")));
-    m_voltSpin->setToolTip(QStringLiteral("垂直档位（单击直接输入数值按回车生效；悬停滚轮按 1-2-5 调节；Shift 粗调 / Ctrl 微调）"));
+    m_voltSpin->setToolTip(QStringLiteral("垂直档位（支持直输 20m / 500mV / 1.5V 按回车生效；悬停滚轮按 1-2-5 调节；Shift 粗调 / Ctrl 微调）"));
     installSpinEditBehavior(m_voltSpin);
     auto *vUp = makeStepButton(QStringLiteral("+"), QStringLiteral("quickVoltUpBtn"), vertBody);
     connect(vDown, &QPushButton::clicked, this, [this]() { applyWheelKnobStep(KnobVoltScale, -1, QApplication::keyboardModifiers()); });
@@ -843,12 +843,10 @@ ScopeQuickBar::ScopeQuickBar(QWidget *parent)
     vertLay->addWidget(vUp);
 
     // 保留隐藏的垂直位移状态模型（在通道设置面板或画布基准箭头调节，修改 V/div 时保持当前通道位移不变）
-    m_vOffSpin = new QDoubleSpinBox(this);
+    m_vOffSpin = new SiDoubleSpinBox(1.0, QStringLiteral("V"), QString(), false, this);
     m_vOffSpin->setObjectName(QStringLiteral("quickVOffSpin"));
     m_vOffSpin->setRange(-1e7, 1e7);
-    m_vOffSpin->setDecimals(3);
     m_vOffSpin->setSingleStep(0.1);
-    m_vOffSpin->setSuffix(QStringLiteral(" V"));
     m_vOffSpin->hide();
     connect(m_vOffSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double off) {
         if (m_updating) return;
@@ -889,19 +887,17 @@ ScopeQuickBar::ScopeQuickBar(QWidget *parent)
     horizLay->setSpacing(2);
 
     auto *tDown = makeStepButton(QStringLiteral("−"), QStringLiteral("quickTimeBaseDownBtn"), horizBody);
-    m_timeBaseSpin = new QDoubleSpinBox(horizBody);
+    m_timeBaseSpin = new SiDoubleSpinBox(1e-3, QStringLiteral("s"), QStringLiteral("/div"), true, horizBody);
     m_timeBaseSpin->setObjectName(QStringLiteral("quickTimeBaseSpin"));
     m_timeBaseSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
     m_timeBaseSpin->setRange(0.00001, 1000000.0);
-    m_timeBaseSpin->setDecimals(3);
     m_timeBaseSpin->setValue(0.05);
-    m_timeBaseSpin->setSuffix(QStringLiteral(" ms/div"));
     m_timeBaseSpin->setAlignment(Qt::AlignRight);
     m_timeBaseSpin->setKeyboardTracking(false);
     m_timeBaseSpin->setCorrectionMode(QAbstractSpinBox::CorrectToNearestValue);
     m_timeBaseSpin->setFixedSize(106, 24);
     m_timeBaseSpin->setStyleSheet(knobSpinStyle(QStringLiteral("#7AF0CA")));
-    m_timeBaseSpin->setToolTip(QStringLiteral("水平时基（单击直接输入数值按回车生效，最低支持 0.00001 ms/div 即 10 ns/div；悬停滚轮按 1-2-5 调节；Shift 粗调 / Ctrl 微调）"));
+    m_timeBaseSpin->setToolTip(QStringLiteral("水平时基（支持直输 500n / 25u / 10ms 按回车生效，最低 10 ns/div；悬停滚轮按 1-2-5 调节；Shift 粗调 / Ctrl 微调）"));
     installSpinEditBehavior(m_timeBaseSpin);
     auto *tUp = makeStepButton(QStringLiteral("+"), QStringLiteral("quickTimeBaseUpBtn"), horizBody);
     connect(tDown, &QPushButton::clicked, this, [this]() { applyWheelKnobStep(KnobTimeScale, -1, QApplication::keyboardModifiers()); });
@@ -920,19 +916,17 @@ ScopeQuickBar::ScopeQuickBar(QWidget *parent)
     horizLay->addWidget(hpLbl);
 
     auto *hLeft = makeStepButton(QStringLiteral("◀"), QStringLiteral("quickHPosLeftBtn"), horizBody);
-    m_hPosSpin = new QDoubleSpinBox(horizBody);
+    m_hPosSpin = new SiDoubleSpinBox(1e-3, QStringLiteral("s"), QString(), false, horizBody);
     m_hPosSpin->setObjectName(QStringLiteral("quickHPosSpin"));
     m_hPosSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
     m_hPosSpin->setRange(-1e7, 1e7);
-    m_hPosSpin->setDecimals(3);
     m_hPosSpin->setSingleStep(0.01);
-    m_hPosSpin->setSuffix(QStringLiteral(" ms"));
     m_hPosSpin->setAlignment(Qt::AlignRight);
     m_hPosSpin->setKeyboardTracking(false);
     m_hPosSpin->setCorrectionMode(QAbstractSpinBox::CorrectToNearestValue);
-    m_hPosSpin->setFixedSize(96, 24);
+    m_hPosSpin->setFixedSize(98, 24);
     m_hPosSpin->setStyleSheet(knobSpinStyle(QStringLiteral("#8CF5D5")));
-    m_hPosSpin->setToolTip(QStringLiteral("水平位置 / 视窗中心时间 (ms)：相对 T0 居中为 0，负值左移(触发前)，正值右移(触发后)；单击直接输入按回车生效"));
+    m_hPosSpin->setToolTip(QStringLiteral("水平位置 / 视窗中心时间（支持直输 -50u / 2.5ms 按回车生效；相对 T0 居中为 0）"));
     installSpinEditBehavior(m_hPosSpin);
     auto *hRight = makeStepButton(QStringLiteral("▶"), QStringLiteral("quickHPosRightBtn"), horizBody);
     m_resetT0Btn = new QPushButton(QStringLiteral("▼T0"), horizBody);
@@ -991,19 +985,17 @@ ScopeQuickBar::ScopeQuickBar(QWidget *parent)
     trigLay->addWidget(m_trigCapsuleBtn);
 
     auto *lDown = makeStepButton(QStringLiteral("−"), QStringLiteral("quickTrigLevelDownBtn"), trigBody);
-    m_trigLevelSpin = new QDoubleSpinBox(trigBody);
+    m_trigLevelSpin = new SiDoubleSpinBox(1.0, QStringLiteral("V"), QString(), false, trigBody);
     m_trigLevelSpin->setObjectName(QStringLiteral("quickTrigLevelSpin"));
     m_trigLevelSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
     m_trigLevelSpin->setRange(-1000000.0, 1000000.0);
-    m_trigLevelSpin->setDecimals(3);
     m_trigLevelSpin->setSingleStep(0.05);
-    m_trigLevelSpin->setSuffix(QStringLiteral(" V"));
     m_trigLevelSpin->setAlignment(Qt::AlignRight);
     m_trigLevelSpin->setKeyboardTracking(false);
     m_trigLevelSpin->setCorrectionMode(QAbstractSpinBox::CorrectToNearestValue);
-    m_trigLevelSpin->setFixedSize(76, 24);
+    m_trigLevelSpin->setFixedSize(82, 24);
     m_trigLevelSpin->setStyleSheet(knobSpinStyle(QStringLiteral("#E8B66D")));
-    m_trigLevelSpin->setToolTip(QStringLiteral("触发电平（单击直接输入数值按回车生效；悬停滚轮直接调节；Shift 粗调 / Ctrl 微调）"));
+    m_trigLevelSpin->setToolTip(QStringLiteral("触发电平（支持直输 1.65V / 250m 按回车生效；悬停滚轮直接调节；Shift 粗调 / Ctrl 微调）"));
     installSpinEditBehavior(m_trigLevelSpin);
     auto *lUp = makeStepButton(QStringLiteral("+"), QStringLiteral("quickTrigLevelUpBtn"), trigBody);
     m_halfLevelBtn = new QPushButton(QStringLiteral("50%"), trigBody);
@@ -1144,8 +1136,12 @@ void ScopeQuickBar::syncSpinValueSafely(QDoubleSpinBox *spin, double value, cons
     const double clamped = qBound(spin->minimum(), value, spin->maximum());
     m_lastSyncedSpinVal.insert(spin, clamped);
     if (isSpinEditing(spin)) return;
-    if (!suffix.isEmpty() && spin->suffix() != suffix)
+    if (auto *si = qobject_cast<SiDoubleSpinBox *>(spin)) {
+        if (!suffix.isEmpty())
+            si->setBaseUnitSymbol(suffix);
+    } else if (!suffix.isEmpty() && spin->suffix() != suffix) {
         spin->setSuffix(suffix);
+    }
     if (std::fabs(spin->value() - clamped) > 1e-9)
         spin->setValue(clamped);
 }
@@ -1466,8 +1462,10 @@ void ScopeQuickBar::syncVertical(int focusCh,
     m_vertModeBtn->setText(perChannel ? QStringLiteral("叠加") : QStringLiteral("共轴"));
 
     const QString u = unit.trimmed().isEmpty() ? QStringLiteral("V") : unit.trimmed();
-    syncSpinValueSafely(m_voltSpin, vPerDiv, QStringLiteral(" %1/div").arg(u));
-    syncSpinValueSafely(m_vOffSpin, offsetVal, QStringLiteral(" %1").arg(u));
+    syncSpinValueSafely(m_voltSpin, vPerDiv,
+                        qobject_cast<SiDoubleSpinBox *>(m_voltSpin) ? u : QStringLiteral(" %1/div").arg(u));
+    syncSpinValueSafely(m_vOffSpin, offsetVal,
+                        qobject_cast<SiDoubleSpinBox *>(m_vOffSpin) ? u : QStringLiteral(" %1").arg(u));
 
     m_updating = prev;
 }
@@ -1614,25 +1612,32 @@ void ScopeQuickBar::syncCursorMode(int mode)
     m_updating = prev;
 }
 
-void ScopeQuickBar::showTriggerFlyout()
+void ScopeQuickBar::showTriggerFlyoutAt(const QRect &globalAnchorRect)
 {
-    if (!m_trigFlyout || !m_trigCapsuleBtn) return;
+    if (!m_trigFlyout) return;
     if (m_trigFlyout->isVisible()) {
         m_trigFlyout->hide();
         return;
     }
     m_trigFlyout->adjustSize();
-    QPoint pos = m_trigCapsuleBtn->mapToGlobal(QPoint(0, m_trigCapsuleBtn->height() + 2));
-    if (QScreen *scr = QApplication::screenAt(pos)) {
+    QPoint pos = globalAnchorRect.bottomLeft() + QPoint(0, 4);
+    if (QScreen *scr = QApplication::screenAt(globalAnchorRect.center())) {
         const QRect avail = scr->availableGeometry();
-        if (pos.x() + m_trigFlyout->width() > avail.right())
-            pos.setX(qMax(avail.left(), avail.right() - m_trigFlyout->width()));
-        if (pos.y() + m_trigFlyout->height() > avail.bottom())
-            pos.setY(qMax(avail.top(), m_trigCapsuleBtn->mapToGlobal(QPoint(0, 0)).y() - m_trigFlyout->height() - 2));
+        if (pos.x() + m_trigFlyout->width() > avail.right() - 4)
+            pos.setX(qMax(avail.left() + 4, avail.right() - m_trigFlyout->width() - 4));
+        if (pos.y() + m_trigFlyout->height() > avail.bottom() - 4)
+            pos.setY(qMax(avail.top() + 4, globalAnchorRect.top() - m_trigFlyout->height() - 4));
     }
     m_trigFlyout->move(pos);
     m_trigFlyout->show();
     m_trigFlyout->raise();
+}
+
+void ScopeQuickBar::showTriggerFlyout()
+{
+    if (!m_trigCapsuleBtn) return;
+    const QRect anchor(m_trigCapsuleBtn->mapToGlobal(QPoint(0, 0)), m_trigCapsuleBtn->size());
+    showTriggerFlyoutAt(anchor);
 }
 
 void ScopeQuickBar::setCompactVerticalMode(bool compact)
@@ -1909,14 +1914,13 @@ AxisScaleFlyoutPopup::AxisScaleFlyoutPopup(QWidget *parent)
     auto *vMinus = new QPushButton(QStringLiteral("−"), this);
     vMinus->setStyleSheet(stepBtnCss);
     vMinus->setCursor(Qt::PointingHandCursor);
-    m_vDivSpin = new QDoubleSpinBox(this);
+    m_vDivSpin = new SiDoubleSpinBox(1.0, QStringLiteral("V"), QStringLiteral("/div"), true, this);
     m_vDivSpin->setObjectName(QStringLiteral("axisFlyoutVoltDivSpin"));
     m_vDivSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
     m_vDivSpin->setRange(0.001, 1000000.0);
-    m_vDivSpin->setDecimals(3);
-    m_vDivSpin->setSuffix(QStringLiteral(" V/div"));
     m_vDivSpin->setAlignment(Qt::AlignRight);
     m_vDivSpin->setKeyboardTracking(false);
+    m_vDivSpin->setToolTip(QStringLiteral("支持直输 SI 单位（如 20m、500mV、2V）按回车生效"));
     auto *vPlus = new QPushButton(QStringLiteral("+"), this);
     vPlus->setStyleSheet(stepBtnCss);
     vPlus->setCursor(Qt::PointingHandCursor);
@@ -1947,14 +1951,13 @@ AxisScaleFlyoutPopup::AxisScaleFlyoutPopup(QWidget *parent)
     auto *vOffRow = new QHBoxLayout;
     vOffRow->setContentsMargins(0, 0, 0, 0);
     vOffRow->setSpacing(4);
-    m_vOffSpin = new QDoubleSpinBox(this);
+    m_vOffSpin = new SiDoubleSpinBox(1.0, QStringLiteral("V"), QString(), false, this);
     m_vOffSpin->setObjectName(QStringLiteral("axisFlyoutVOffSpin"));
     m_vOffSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
     m_vOffSpin->setRange(-1000000.0, 1000000.0);
-    m_vOffSpin->setDecimals(3);
-    m_vOffSpin->setSuffix(QStringLiteral(" V"));
     m_vOffSpin->setAlignment(Qt::AlignRight);
     m_vOffSpin->setKeyboardTracking(false);
+    m_vOffSpin->setToolTip(QStringLiteral("支持直输 SI 单位（如 -250m、1.65V）按回车生效"));
     auto *vZero = new QPushButton(QStringLiteral("归零"), this);
     vZero->setObjectName(QStringLiteral("axisFlyoutVOffZeroBtn"));
     vZero->setStyleSheet(zeroBtnCss);
@@ -2093,14 +2096,18 @@ void AxisScaleFlyoutPopup::syncValues(double timeScaleMs, double hPosMs,
         m_hPosSpin->setValue(posVal);
     }
 
-    const QString vDivSuf = QStringLiteral(" %1/div").arg(m_vertUnit);
-    const QString vOffSuf = QStringLiteral(" %1").arg(m_vertUnit);
     if (!m_vDivSpin->hasFocus()) {
-        if (m_vDivSpin->suffix() != vDivSuf) m_vDivSpin->setSuffix(vDivSuf);
+        if (auto *si = qobject_cast<SiDoubleSpinBox *>(m_vDivSpin))
+            si->setBaseUnitSymbol(m_vertUnit);
+        else if (m_vDivSpin->suffix() != QStringLiteral(" %1/div").arg(m_vertUnit))
+            m_vDivSpin->setSuffix(QStringLiteral(" %1/div").arg(m_vertUnit));
         m_vDivSpin->setValue(vPerDiv);
     }
     if (!m_vOffSpin->hasFocus()) {
-        if (m_vOffSpin->suffix() != vOffSuf) m_vOffSpin->setSuffix(vOffSuf);
+        if (auto *si = qobject_cast<SiDoubleSpinBox *>(m_vOffSpin))
+            si->setBaseUnitSymbol(m_vertUnit);
+        else if (m_vOffSpin->suffix() != QStringLiteral(" %1").arg(m_vertUnit))
+            m_vOffSpin->setSuffix(QStringLiteral(" %1").arg(m_vertUnit));
         m_vOffSpin->setValue(vOffsetVal);
     }
 

@@ -106,6 +106,7 @@ public:
 
     QString formatCursorReadoutText(bool csv = false) const;
     bool exportCursorReadoutCsv(const QString &filePath, QString *errOut = nullptr) const;
+    void clearActiveCallout();
 
 signals:
     void metricsChanged();
@@ -115,6 +116,7 @@ signals:
     void cursorSelectionChanged();
     void enableTimeCursorRequested();
     void statusNotice(const QString &message);
+    void metricCalloutRequested(int channel, MeasureMetric metric, bool active);
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
@@ -182,6 +184,8 @@ private:
     QVector<QString> m_rowUnits;
     QVector<int> m_rowPoints;
     QVector<QString> m_rowCustomTips;
+    int m_calloutCh = -1;
+    MeasureMetric m_calloutMetric = MeasureMetric::Vpp;
 };
 
 #endif // MEASURE_PANEL_H

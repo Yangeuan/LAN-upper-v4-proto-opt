@@ -72,6 +72,7 @@ WaveformWidget::WaveformWidget(WaveformModel *model, QWidget *parent)
             }
             invalidateTraceCache();
             if (m_persistenceMs != 0) stampPersistence(mainPlotRect());
+            if (m_maskEnabled && !m_maskUpperV.isEmpty()) evaluateMaskLatestFrame();
             syncCursorsOnViewChange();
             update();
         });
@@ -240,6 +241,14 @@ void WaveformWidget::setTraceRenderMode(TraceRenderMode mode)
 {
     if (m_traceRenderMode == mode) return;
     m_traceRenderMode = mode;
+    invalidateTraceCache();
+    update();
+}
+
+void WaveformWidget::setPhosphorGradingEnabled(bool enabled)
+{
+    if (m_phosphorGrading == enabled) return;
+    m_phosphorGrading = enabled;
     invalidateTraceCache();
     update();
 }
@@ -1209,6 +1218,9 @@ void WaveformWidget::paintEvent(QPaintEvent *)
     m_vBadgeRect = QRect();
     m_tBadgeRect = QRect();
     m_labelModeRect = QRect();
+    m_addChannelHitRect = QRect();
+    m_demoStartHitRect = QRect();
+    m_maskBadgeHitRect = QRect();
 
     // 左侧状态胶囊 + 标题
     QString stateTxt = QStringLiteral("已停止");
@@ -1658,6 +1670,8 @@ void WaveformWidget::paintEvent(QPaintEvent *)
     }
 
     if (m_showTriggerMarkers) drawTimeReference(p, mainPr, true);
+    drawMaskOverlay(p, mainPr);
+    drawMeasurementCallout(p, mainPr);
     drawCursors(p, mainPr);
     if (isGenericBusKind(m_activeDecodeBus))
         drawBusDecodeOverlay(p, mainPr);
@@ -1665,6 +1679,7 @@ void WaveformWidget::paintEvent(QPaintEvent *)
         drawSpiDecodeOverlay(p, mainPr);
     else
         drawSerialDecodeOverlay(p, mainPr);
+    drawEmptyStateOverlay(p, mainPr);
     p.restore();
 
     drawBaselineMarkers(p, mainPr);
@@ -1784,7 +1799,7 @@ void WaveformWidget::flushPixelColumns(QPainter &p, const QRect &pr,
     const int w = pr.width();
     if (w <= 0) return;
 
-    // 1x DPI 直接光栅化快路径：绕过 QLine 构造与 QRasterPaintEngine 调度开销
+    // 1x DPI 直接光栅化快路径：支持 DPO 数字荧光密度灰度（热核高亮 + 噪声边缘柔化余晖）
     if (m_directRasterBits != nullptr) {
         uchar *const bits = m_directRasterBits;
         const int bpl = m_directRasterBpl;
@@ -1792,18 +1807,78 @@ void WaveformWidget::flushPixelColumns(QPainter &p, const QRect &pr,
         const int imgH = m_directRasterH;
         const int ox = m_directRasterOrigin.x();
         const int oy = m_directRasterOrigin.y();
-        const QRgb rgb = p.pen().color().rgb();
+        const QColor baseCol = p.pen().color();
+        const int cr = baseCol.red();
+        const int cg = baseCol.green();
+        const int cb = baseCol.blue();
+        const QRgb solidRgb = baseCol.rgb();
         const int baseX = pr.left() - ox;
+        const bool dpo = m_phosphorGrading;
+
+        auto blendPixel = [&](int ix, int iy, int alpha, int whiteBoost) {
+            if (static_cast<unsigned>(ix) >= static_cast<unsigned>(imgW) ||
+                static_cast<unsigned>(iy) >= static_cast<unsigned>(imgH) || alpha <= 0) {
+                return;
+            }
+            QRgb *dstPtr = reinterpret_cast<QRgb *>(bits + size_t(iy) * size_t(bpl) + size_t(ix) * 4u);
+            if (!dpo || (alpha >= 254 && whiteBoost <= 0)) {
+                *dstPtr = solidRgb;
+                return;
+            }
+            const int sr = qMin(255, cr + ((255 - cr) * whiteBoost >> 8));
+            const int sg = qMin(255, cg + ((255 - cg) * whiteBoost >> 8));
+            const int sb = qMin(255, cb + ((255 - cb) * whiteBoost >> 8));
+            const QRgb bg = *dstPtr;
+            const int invA = 256 - qMin(256, alpha);
+            // Screen-biased phosphor blend so overlapping traces and graticule glow naturally
+            const int nr = qMin(255, ((qRed(bg) * invA) >> 8) + ((sr * alpha) >> 8));
+            const int ng = qMin(255, ((qGreen(bg) * invA) >> 8) + ((sg * alpha) >> 8));
+            const int nb = qMin(255, ((qBlue(bg) * invA) >> 8) + ((sb * alpha) >> 8));
+            *dstPtr = qRgb(nr, ng, nb);
+        };
 
         auto drawVSpan = [&](int ix, int iy0, int iy1) {
             if (ix < 0 || ix >= imgW) return;
             if (iy0 > iy1) std::swap(iy0, iy1);
             if (iy1 < 0 || iy0 >= imgH) return;
-            if (iy0 < 0) iy0 = 0;
-            if (iy1 >= imgH) iy1 = imgH - 1;
-            uchar *row = bits + size_t(iy0) * size_t(bpl) + size_t(ix) * 4u;
-            for (int y = iy0; y <= iy1; ++y, row += bpl)
-                *reinterpret_cast<QRgb *>(row) = rgb;
+            if (!dpo) {
+                const int c0 = qMax(0, iy0);
+                const int c1 = qMin(imgH - 1, iy1);
+                uchar *row = bits + size_t(c0) * size_t(bpl) + size_t(ix) * 4u;
+                for (int y = c0; y <= c1; ++y, row += bpl)
+                    *reinterpret_cast<QRgb *>(row) = solidRgb;
+                return;
+            }
+            const int span = iy1 - iy0;
+            if (span == 0) {
+                blendPixel(ix, iy0 - 1, 58, 0);
+                blendPixel(ix, iy0,     246, 56);
+                blendPixel(ix, iy0 + 1, 58, 0);
+                return;
+            }
+            if (span <= 2) {
+                blendPixel(ix, iy0 - 1, 44, 0);
+                for (int y = iy0; y <= iy1; ++y)
+                    blendPixel(ix, y, 228, 44);
+                blendPixel(ix, iy1 + 1, 44, 0);
+                return;
+            }
+            // DPO Intensity Grading across multi-sample column envelope:
+            // High hit-density incandescent core near center, translucent phosphor halo toward noise/glitch extremes
+            const double mid = 0.5 * double(iy0 + iy1);
+            const double invHalf = 1.0 / qMax(1.0, 0.5 * double(span));
+            const int c0 = qMax(0, iy0);
+            const int c1 = qMin(imgH - 1, iy1);
+            blendPixel(ix, iy0 - 1, 34, 0);
+            for (int y = c0; y <= c1; ++y) {
+                const double d = qMin(1.0, std::fabs(double(y) - mid) * invHalf);
+                // Smooth bell-shaped phosphor hit-density curve: (1 - d^2)
+                const double dens = 1.0 - d * d * 0.78;
+                const int alpha = qBound(56, int(62.0 + 184.0 * dens), 248);
+                const int hotCore = (d < 0.36) ? int((0.36 - d) * 195.0) : 0;
+                blendPixel(ix, y, alpha, hotCore);
+            }
+            blendPixel(ix, iy1 + 1, 34, 0);
         };
 
         auto drawSeg = [&](int x0, int y0, int x1, int y1) {
@@ -1826,9 +1901,13 @@ void WaveformWidget::flushPixelColumns(QPainter &p, const QRect &pr,
             int err = dx + dy;
             int cx = ix0, cy = iy0;
             for (;;) {
-                if (static_cast<unsigned>(cx) < static_cast<unsigned>(imgW) &&
-                    static_cast<unsigned>(cy) < static_cast<unsigned>(imgH)) {
-                    *reinterpret_cast<QRgb *>(bits + size_t(cy) * size_t(bpl) + size_t(cx) * 4u) = rgb;
+                if (dpo) {
+                    blendPixel(cx, cy - 1, 46, 0);
+                    blendPixel(cx, cy,     236, 48);
+                    blendPixel(cx, cy + 1, 46, 0);
+                } else if (static_cast<unsigned>(cx) < static_cast<unsigned>(imgW) &&
+                           static_cast<unsigned>(cy) < static_cast<unsigned>(imgH)) {
+                    *reinterpret_cast<QRgb *>(bits + size_t(cy) * size_t(bpl) + size_t(cx) * 4u) = solidRgb;
                 }
                 if (cx == ix1 && cy == iy1) break;
                 const int e2 = err << 1;
@@ -1930,18 +2009,61 @@ void WaveformWidget::drawGrid(QPainter &p, const QRect &r)
 {
     p.save();
     p.setRenderHint(QPainter::Antialiasing, false);
-    p.setPen(QPen(QColor(0x1E, 0x2C, 0x40), 0));
-    for (int i = 0; i <= 10; ++i) {
+
+    // Deep obsidian CRT/OLED canvas with subtle vertical vignette depth
+    QLinearGradient bgGrad(r.topLeft(), r.bottomLeft());
+    bgGrad.setColorAt(0.0, QColor(0x03, 0x06, 0x0B));
+    bgGrad.setColorAt(0.5, QColor(0x05, 0x09, 0x11));
+    bgGrad.setColorAt(1.0, QColor(0x03, 0x06, 0x0B));
+    p.fillRect(r, bgGrad);
+
+    // Minor 10x8 graticule lines (fine precision dotted divisions)
+    QPen minorPen(QColor(0x17, 0x26, 0x38), 0, Qt::DotLine);
+    p.setPen(minorPen);
+    for (int i = 1; i < 10; ++i) {
+        if (i == 5) continue;
         const int x = r.left() + i * r.width() / 10;
         p.drawLine(x, r.top(), x, r.bottom());
     }
-    for (int i = 0; i <= 8; ++i) {
+    for (int i = 1; i < 8; ++i) {
+        if (i == 4) continue;
         const int y = r.top() + i * r.height() / 8;
         p.drawLine(r.left(), y, r.right(), y);
     }
-    p.setPen(QPen(QColor(0x33, 0x4A, 0x66), 0));
-    p.drawLine(r.left(), r.center().y(), r.right(), r.center().y());
-    p.drawLine(r.center().x(), r.top(), r.center().x(), r.bottom());
+
+    // Center X / Y optical crosshair reticles + 5-subdivision tick marks (0.2 div precision reticle)
+    const int cx = r.left() + r.width() / 2;
+    const int cy = r.top() + r.height() / 2;
+    p.setPen(QPen(QColor(0x28, 0x3F, 0x5A), 0));
+    p.drawLine(r.left(), cy, r.right(), cy);
+    p.drawLine(cx, r.top(), cx, r.bottom());
+
+    p.setPen(QPen(QColor(0x37, 0x54, 0x75), 0));
+    for (int sub = 1; sub < 50; ++sub) {
+        if (sub % 5 == 0) continue;
+        const int tx = r.left() + int(std::round(double(sub) * double(r.width()) / 50.0));
+        p.drawLine(tx, cy - 2, tx, cy + 2);
+    }
+    for (int sub = 1; sub < 40; ++sub) {
+        if (sub % 5 == 0) continue;
+        const int ty = r.top() + int(std::round(double(sub) * double(r.height()) / 40.0));
+        p.drawLine(cx - 2, ty, cx + 2, ty);
+    }
+    // Major division ticks on center axes
+    p.setPen(QPen(QColor(0x46, 0x68, 0x8F), 0));
+    for (int i = 1; i < 10; ++i) {
+        const int tx = r.left() + i * r.width() / 10;
+        p.drawLine(tx, cy - 4, tx, cy + 4);
+    }
+    for (int i = 1; i < 8; ++i) {
+        const int ty = r.top() + i * r.height() / 8;
+        p.drawLine(cx - 4, ty, cx + 4, ty);
+    }
+
+    // Crisp outer instrument graticule bezel
+    p.setPen(QPen(QColor(0x23, 0x36, 0x4D), 0));
+    p.setBrush(Qt::NoBrush);
+    p.drawRect(r.adjusted(0, 0, -1, -1));
     p.restore();
 }
 
@@ -2304,14 +2426,28 @@ void WaveformWidget::drawChannelBadges(QPainter &p)
         QStringList hidden;
         for (; index < badges.size(); ++index) hidden.append(badges.at(index).text);
         m_badgeOverflowText = hidden.join(QLatin1Char('\n'));
-    } else if (maxX - x > 180) {
+        x += overflowWidth + gap;
+    }
+
+    // "+" Quick Channel Selector Pill (TekScope / PicoScope 7 style)
+    if (!m_recordReplay && x + 28 <= maxX) {
+        m_addChannelHitRect = QRect(x, y, 24, 19);
+        p.setPen(QPen(QColor(0x2C, 0x44, 0x5E), 1.0));
+        p.setBrush(QColor(0x0E, 0x18, 0x26));
+        p.drawRoundedRect(m_addChannelHitRect, 4, 4);
+        p.setPen(QColor(0x7D, 0xD3, 0xFC));
+        p.drawText(m_addChannelHitRect, Qt::AlignCenter, QStringLiteral("+"));
+        x += 24 + gap;
+    }
+
+    if (maxX - x > 190) {
         QFont hintFont(QStringLiteral("Microsoft YaHei UI"));
         hintFont.setPixelSize(10);
         p.setFont(hintFont);
         p.setPen(QColor(0x52, 0x67, 0x80));
         const QString hint = m_recordReplay
             ? QStringLiteral("单击通道芯片显隐 · 滚轮调档位 · Shift+滚轮调偏置")
-            : QStringLiteral("单击选中 · 滚轮调档位 · 双击通道设置");
+            : QStringLiteral("单击选中/调参 · 右键快捷卡片 · 滚轮调档位");
         p.drawText(QRect(x + 8, y, maxX - x - 8, 19), Qt::AlignRight | Qt::AlignVCenter, hint);
     }
 }
@@ -2434,8 +2570,11 @@ void WaveformWidget::drawSeriesTrace(QPainter &p, const QRect &pr, const QVector
     QPolygonF trace;
     const int visCount = hi - lo;
 
-    // 1) Sinc 插值（仅主视图且样点稀疏时）
-    if (!overview && m_traceRenderMode == TraceRenderMode::Sinc && visCount >= 2 && visCount <= pr.width() / 3) {
+    // 1) Sinc 插值（样点稀疏时自动启用平滑重构，或用户显式选择 Sinc）
+    const bool autoSinc = m_phosphorGrading && (m_traceRenderMode != TraceRenderMode::Dots) &&
+                          (visCount >= 3 && visCount <= pr.width() / 4);
+    if (!overview && (m_traceRenderMode == TraceRenderMode::Sinc || autoSinc) &&
+        visCount >= 2 && visCount <= pr.width() / 3) {
         const int subSteps = qBound(4, pr.width() / qMax(2, visCount * 2), 12);
         const QVector<QPointF> interp = ScopeDsp::interpolateSinc(vals, lo, hi - 1, subSteps, 8);
         trace.reserve(interp.size());
@@ -2445,8 +2584,29 @@ void WaveformWidget::drawSeriesTrace(QPainter &p, const QRect &pr, const QVector
         }
         p.save();
         p.setRenderHint(QPainter::Antialiasing, true);
-        p.setPen(QPen(color, 1.3));
+        if (m_phosphorGrading) {
+            QColor glow = color;
+            glow.setAlpha(46);
+            p.setPen(QPen(glow, 3.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawPolyline(trace);
+            const QColor hotCore(qMin(255, color.red() + 42),
+                                 qMin(255, color.green() + 42),
+                                 qMin(255, color.blue() + 42));
+            p.setPen(QPen(hotCore, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        } else {
+            p.setPen(QPen(color, 1.3));
+        }
         p.drawPolyline(trace);
+        // Deep zoom: overlay crisp sample anchor dots so actual ADC points remain unmistakable
+        if (visCount <= pr.width() / 10) {
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(255, 255, 255, 220));
+            for (int i = lo; i < hi; ++i) {
+                const double sx = pr.left() + (double(i) - firstIdxExact) * pointsToPixels;
+                const double sy = yCenter - (vals.at(i) + voff) * voltsToPixels;
+                p.drawEllipse(QPointF(sx, sy), 2.1, 2.1);
+            }
+        }
         p.restore();
         return;
     }
@@ -2506,16 +2666,30 @@ void WaveformWidget::drawSeriesTrace(QPainter &p, const QRect &pr, const QVector
         return;
     }
 
-    QPolygon iTrace;
-    iTrace.reserve(visCount);
+    QPolygonF fTrace;
+    fTrace.reserve(visCount);
     const double *vPtr = vals.constData();
     for (int i = lo; i < hi; ++i) {
-        const int x = qRound(pr.left() + (double(i) - firstIdxExact) * pointsToPixels);
-        const int y = qBound(yClampMin, qRound(yCenter - (vPtr[i] + voff) * voltsToPixels), yClampMax);
-        iTrace << QPoint(x, y);
+        const double x = pr.left() + (double(i) - firstIdxExact) * pointsToPixels;
+        const double y = qBound<double>(yClampMin, yCenter - (vPtr[i] + voff) * voltsToPixels, yClampMax);
+        fTrace << QPointF(x, y);
     }
-    if (iTrace.size() == 1) p.drawPoint(iTrace.first());
-    else if (!iTrace.isEmpty()) p.drawPolyline(iTrace);
+    if (!overview && m_phosphorGrading && fTrace.size() >= 2) {
+        p.setRenderHint(QPainter::Antialiasing, true);
+        QColor glow = color;
+        glow.setAlpha(44);
+        p.setPen(QPen(glow, 3.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPolyline(fTrace);
+        const QColor hotCore(qMin(255, color.red() + 36),
+                             qMin(255, color.green() + 36),
+                             qMin(255, color.blue() + 36));
+        p.setPen(QPen(hotCore, 1.45, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawPolyline(fTrace);
+    } else if (fTrace.size() == 1) {
+        p.drawPoint(fTrace.first().toPoint());
+    } else if (!fTrace.isEmpty()) {
+        p.drawPolyline(fTrace);
+    }
     p.restore();
 }
 
@@ -5709,9 +5883,21 @@ void WaveformWidget::mousePressEvent(QMouseEvent *event)
         }
     }
 
+    if (event->button() == Qt::LeftButton && !m_demoStartHitRect.isNull() && m_demoStartHitRect.contains(pos)) {
+        emit activated(this);
+        emit startDemoRequested();
+        return;
+    }
+
+    if (event->button() == Qt::LeftButton && !m_addChannelHitRect.isNull() && m_addChannelHitRect.contains(pos)) {
+        emit activated(this);
+        emit addChannelBadgeClicked(QRect(mapToGlobal(m_addChannelHitRect.topLeft()), m_addChannelHitRect.size()));
+        return;
+    }
+
     if (event->button() == Qt::LeftButton && !m_tBadgeRect.isNull() && m_tBadgeRect.contains(pos)) {
         emit activated(this);
-        emit triggerBadgeClicked();
+        emit triggerBadgePopupRequested(QRect(mapToGlobal(m_tBadgeRect.topLeft()), m_tBadgeRect.size()));
         return;
     }
 
@@ -5733,10 +5919,11 @@ void WaveformWidget::mousePressEvent(QMouseEvent *event)
         return;
     }
 
-    if (event->button() == Qt::LeftButton) {
+    if (event->button() == Qt::LeftButton || event->button() == Qt::RightButton) {
         for (const auto &hit : m_badgeHits) {
             if (hit.rect.contains(pos)) {
-                if (m_recordReplay && m_replayRecord && hit.ch >= 0 && hit.ch < 32) {
+                if (m_recordReplay && m_replayRecord && hit.ch >= 0 && hit.ch < 32 &&
+                    event->button() == Qt::LeftButton) {
                     const quint32 bit = (1u << hit.ch);
                     const quint32 availMask = m_replayRecord->info.channelMask;
                     const bool currentlyOn = (m_channelMask & bit) != 0;
@@ -5748,6 +5935,13 @@ void WaveformWidget::mousePressEvent(QMouseEvent *event)
                         setChannelMask(m_channelMask & ~bit);
                     } else {
                         setFocusChannel(hit.ch);
+                    }
+                } else if (hit.ch >= 0 && hit.ch < 32) {
+                    const bool wasFocused = (hit.ch == m_focusChannel);
+                    setFocusChannel(hit.ch);
+                    if (!m_recordReplay && (event->button() == Qt::RightButton || wasFocused)) {
+                        const QRect globalBox(mapToGlobal(hit.rect.topLeft()), hit.rect.size());
+                        emit channelBadgePopupRequested(hit.ch, globalBox);
                     }
                 } else if (hit.ch >= 0) {
                     setFocusChannel(hit.ch);
@@ -7815,6 +8009,508 @@ void WaveformWidget::drawSpiDecodeOverlay(QPainter &p, const QRect &r)
         p.setPen(normText);
         p.drawText(tagBox, Qt::AlignCenter, busTag);
     }
+
+    p.restore();
+}
+
+// ============================================================================
+// Flagship Features: Mask Pass/Fail Limit Testing, On-Trace Measurement Callouts,
+// and Empty-Canvas Welcome / Demo Launch Overlay
+// ============================================================================
+
+QVector<double> WaveformWidget::extractVisibleChannelSamples(int ch, const QRect &,
+                                                             double &outFirstTimeMs, double &outDtMs) const
+{
+    QVector<double> vals;
+    double baseMs = 0.0, rate = 0.0;
+    if (!extractSourceSeriesForSnap(ch, vals, baseMs, rate) || vals.size() < 2 || rate <= 0.0) {
+        outFirstTimeMs = 0.0;
+        outDtMs = 0.0;
+        return {};
+    }
+    outFirstTimeMs = baseMs;
+    outDtMs = 1000.0 / rate;
+    return vals;
+}
+
+bool WaveformWidget::buildAutoMask(int sourceCh, double tolXDiv, double tolYDiv)
+{
+    if (!m_model) return false;
+    const int ch = (sourceCh >= 0 && sourceCh < m_model->numChannels()) ? sourceCh : qBound(0, m_focusChannel, m_model->numChannels() - 1);
+    const QRect pr = mainPlotRect();
+    if (!pr.isValid() || pr.width() < 32) return false;
+
+    double firstMs = 0.0, dtMs = 0.0;
+    const QVector<double> vals = extractVisibleChannelSamples(ch, pr, firstMs, dtMs);
+    if (vals.size() < 4 || dtMs <= 0.0) return false;
+
+    double winEndMs = 0.0, winSpanMs = 0.0;
+    effectiveWindowBounds(winEndMs, winSpanMs, false);
+    const double winStartMs = winEndMs - winSpanMs;
+    if (winSpanMs <= 0.0) return false;
+
+    constexpr int kBins = 256;
+    QVector<double> binMin(kBins, std::numeric_limits<double>::infinity());
+    QVector<double> binMax(kBins, -std::numeric_limits<double>::infinity());
+    QVector<bool> binHas(kBins, false);
+
+    for (int i = 0; i < vals.size(); ++i) {
+        const double t = firstMs + double(i) * dtMs;
+        const double ratio = (t - winStartMs) / winSpanMs;
+        const int b = int(std::floor(ratio * double(kBins)));
+        if (b < 0 || b >= kBins) continue;
+        const double v = vals.at(i);
+        if (!std::isfinite(v)) continue;
+        binMin[b] = qMin(binMin[b], v);
+        binMax[b] = qMax(binMax[b], v);
+        binHas[b] = true;
+    }
+
+    // Fill any empty bins by nearest neighbor
+    double lastLo = vals.first(), lastHi = vals.first();
+    for (int b = 0; b < kBins; ++b) {
+        if (binHas[b]) { lastLo = binMin[b]; lastHi = binMax[b]; break; }
+    }
+    for (int b = 0; b < kBins; ++b) {
+        if (binHas[b]) { lastLo = binMin[b]; lastHi = binMax[b]; }
+        else { binMin[b] = lastLo; binMax[b] = lastHi; }
+    }
+
+    m_maskSourceCh = ch;
+    m_maskTolXDiv = qBound(0.02, tolXDiv, 2.0);
+    m_maskTolYDiv = qBound(0.02, tolYDiv, 3.0);
+    const double vTol = effectiveVerticalScale(ch) * m_maskTolYDiv;
+    const int xDilateBins = qBound(1, qRound((m_maskTolXDiv / 10.0) * double(kBins)), 32);
+
+    m_maskUpperV.resize(kBins);
+    m_maskLowerV.resize(kBins);
+    for (int b = 0; b < kBins; ++b) {
+        double hi = binMax[b];
+        double lo = binMin[b];
+        for (int k = qMax(0, b - xDilateBins); k <= qMin(kBins - 1, b + xDilateBins); ++k) {
+            hi = qMax(hi, binMax[k]);
+            lo = qMin(lo, binMin[k]);
+        }
+        m_maskUpperV[b] = hi + vTol;
+        m_maskLowerV[b] = lo - vTol;
+    }
+
+    m_maskEnabled = true;
+    clearPersistence();
+    resetMaskStats();
+    evaluateMaskLatestFrame();
+    update();
+    return true;
+}
+
+void WaveformWidget::setMaskTestEnabled(bool enabled)
+{
+    if (enabled && m_maskUpperV.isEmpty()) {
+        buildAutoMask(m_focusChannel, m_maskTolXDiv, m_maskTolYDiv);
+        return;
+    }
+    if (m_maskEnabled == enabled) return;
+    m_maskEnabled = enabled;
+    update();
+}
+
+void WaveformWidget::resetMaskStats()
+{
+    m_maskTestedFrames = 0;
+    m_maskFailedFrames = 0;
+    m_maskFailedPoints = 0;
+    m_maskLastEvalSeq = 0;
+    m_maskViolationNormPts.clear();
+    update();
+}
+
+WaveformWidget::MaskTestStats WaveformWidget::maskTestStats() const
+{
+    MaskTestStats st;
+    st.enabled = isMaskTestEnabled();
+    st.sourceChannel = m_maskSourceCh;
+    st.tolXDiv = m_maskTolXDiv;
+    st.tolYDiv = m_maskTolYDiv;
+    st.stopOnViolation = m_maskStopOnFail;
+    st.testedFrames = m_maskTestedFrames;
+    st.failedFrames = m_maskFailedFrames;
+    st.failedPoints = m_maskFailedPoints;
+    return st;
+}
+
+void WaveformWidget::evaluateMaskLatestFrame()
+{
+    if (!isMaskTestEnabled() || !m_model) return;
+    const quint64 seq = m_model->dataVersion() ^ (m_model->totalPushed() << 16);
+    if (seq != 0 && seq == m_maskLastEvalSeq) return;
+    m_maskLastEvalSeq = seq;
+
+    double firstMs = 0.0, dtMs = 0.0;
+    const QVector<double> vals = extractVisibleChannelSamples(m_maskSourceCh, mainPlotRect(), firstMs, dtMs);
+    if (vals.size() < 4 || dtMs <= 0.0) return;
+
+    double winEndMs = 0.0, winSpanMs = 0.0;
+    effectiveWindowBounds(winEndMs, winSpanMs, false);
+    const double winStartMs = winEndMs - winSpanMs;
+    if (winSpanMs <= 0.0) return;
+
+    const int kBins = m_maskUpperV.size();
+    quint64 viols = 0;
+    QVector<QPointF> frameViolations;
+    for (int i = 0; i < vals.size(); ++i) {
+        const double t = firstMs + double(i) * dtMs;
+        const double ratio = (t - winStartMs) / winSpanMs;
+        const int b = int(std::floor(ratio * double(kBins)));
+        if (b < 0 || b >= kBins) continue;
+        const double v = vals.at(i);
+        if (v > m_maskUpperV.at(b) || v < m_maskLowerV.at(b)) {
+            ++viols;
+            if (frameViolations.size() < 28)
+                frameViolations.append(QPointF(qBound(0.0, ratio, 1.0), v));
+        }
+    }
+
+    ++m_maskTestedFrames;
+    if (viols > 0) {
+        m_maskViolationNormPts = std::move(frameViolations);
+        ++m_maskFailedFrames;
+        m_maskFailedPoints += viols;
+        emit maskViolationDetected(m_maskSourceCh, m_maskFailedFrames, m_maskFailedPoints);
+    }
+}
+
+void WaveformWidget::drawMaskOverlay(QPainter &p, const QRect &r)
+{
+    if (!isMaskTestEnabled() || r.width() < 32 || r.height() < 32) return;
+    const int kBins = m_maskUpperV.size();
+    if (kBins < 4) return;
+
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    QPolygonF upperPoly, lowerPoly;
+    QPolygonF upperLine, lowerLine;
+    upperPoly.reserve(kBins + 2);
+    lowerPoly.reserve(kBins + 2);
+    upperPoly << QPointF(r.left(), r.top());
+    lowerPoly << QPointF(r.left(), r.bottom());
+
+    for (int b = 0; b < kBins; ++b) {
+        const double x = r.left() + (double(b) / double(kBins - 1)) * double(r.width());
+        const double yUp = qBound<double>(r.top(), voltageToYForChannel(m_maskSourceCh, m_maskUpperV.at(b), r), r.bottom());
+        const double yLo = qBound<double>(r.top(), voltageToYForChannel(m_maskSourceCh, m_maskLowerV.at(b), r), r.bottom());
+        upperPoly << QPointF(x, yUp);
+        lowerPoly << QPointF(x, yLo);
+        upperLine << QPointF(x, yUp);
+        lowerLine << QPointF(x, yLo);
+    }
+    upperPoly << QPointF(r.right(), r.top());
+    lowerPoly << QPointF(r.right(), r.bottom());
+
+    // Forbidden zone tint
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(0xEF, 0x44, 0x44, 26));
+    p.drawPolygon(upperPoly);
+    p.drawPolygon(lowerPoly);
+
+    // Mask boundary lines
+    p.setPen(QPen(QColor(0xF8, 0x71, 0x71, 180), 1.1, Qt::DashLine));
+    p.setBrush(Qt::NoBrush);
+    p.drawPolyline(upperLine);
+    p.drawPolyline(lowerLine);
+
+    // Violation collision markers
+    if (!m_maskViolationNormPts.isEmpty()) {
+        p.setPen(QPen(QColor(0xFF, 0x4D, 0x4F), 1.6));
+        p.setBrush(QColor(0xFF, 0x4D, 0x4F, 95));
+        for (const QPointF &vp : m_maskViolationNormPts) {
+            const double vx = r.left() + vp.x() * double(r.width());
+            const double vy = qBound<double>(r.top() + 3, voltageToYForChannel(m_maskSourceCh, vp.y(), r), r.bottom() - 3);
+            p.drawEllipse(QPointF(vx, vy), 4.2, 4.2);
+        }
+    }
+
+    // Compact Mask Pass/Fail HUD badge at top-left of graticule
+    const bool allPass = (m_maskFailedFrames == 0);
+    const quint64 passed = (m_maskTestedFrames >= m_maskFailedFrames)
+        ? (m_maskTestedFrames - m_maskFailedFrames) : 0;
+    const double rate = (m_maskTestedFrames > 0) ? (100.0 * double(passed) / double(m_maskTestedFrames)) : 100.0;
+    const QString statusTxt = allPass
+        ? QStringLiteral("MASK PASS  %1% (%2/%3)").arg(rate, 0, 'f', 1).arg(passed).arg(m_maskTestedFrames)
+        : QStringLiteral("MASK FAIL  越界 %1 帧 (%2 点)").arg(m_maskFailedFrames).arg(m_maskFailedPoints);
+
+    QFont f(QStringLiteral("Consolas"));
+    f.setPixelSize(11);
+    f.setBold(true);
+    p.setFont(f);
+    const int bw = p.fontMetrics().horizontalAdvance(statusTxt) + 18;
+    const QRect hud(r.left() + 8, r.top() + 8, bw, 21);
+    m_maskBadgeHitRect = hud;
+    p.setPen(QPen(allPass ? QColor(0x10, 0xB9, 0x81, 185) : QColor(0xEF, 0x44, 0x44, 215), 1.0));
+    p.setBrush(allPass ? QColor(0x06, 0x28, 0x1E, 225) : QColor(0x36, 0x0E, 0x14, 232));
+    p.drawRoundedRect(hud, 4, 4);
+    p.setPen(allPass ? QColor(0x6E, 0xE7, 0xB7) : QColor(0xFC, 0xA5, 0xA5));
+    p.drawText(hud, Qt::AlignCenter, statusTxt);
+    p.restore();
+}
+
+void WaveformWidget::setMeasurementCallout(int channel, MeasureMetric metric, bool enabled)
+{
+    m_calloutEnabled = enabled;
+    m_calloutCh = channel;
+    m_calloutMetric = metric;
+    update();
+}
+
+void WaveformWidget::clearMeasurementCallout()
+{
+    if (!m_calloutEnabled) return;
+    m_calloutEnabled = false;
+    update();
+}
+
+void WaveformWidget::drawMeasurementCallout(QPainter &p, const QRect &r)
+{
+    if (!m_calloutEnabled || !m_model || r.width() < 60 || r.height() < 60) return;
+    if (m_calloutCh < 0 || m_calloutCh >= m_model->numChannels()) return;
+    if (!analogTraceVisible(m_calloutCh)) return;
+
+    double firstMs = 0.0, dtMs = 0.0;
+    const QVector<double> vals = extractVisibleChannelSamples(m_calloutCh, r, firstMs, dtMs);
+    if (vals.size() < 8 || dtMs <= 0.0) return;
+
+    const double rateHz = 1000.0 / dtMs;
+    const ScopeMeasureResult mr = ScopeDsp::measureChannel(vals, rateHz);
+    if (!mr.valid) return;
+
+    const QString unit = sourceUnit(m_calloutCh);
+    const QColor chCol = sourceColor(m_calloutCh);
+    const QColor guideCol(0x38, 0xBD, 0xF8);
+
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    QFont font(QStringLiteral("Consolas"));
+    font.setPixelSize(11);
+    font.setBold(true);
+    p.setFont(font);
+
+    auto drawFloatingTag = [&](double cx, double cy, const QString &text) {
+        const int tw = p.fontMetrics().horizontalAdvance(text) + 16;
+        const int th = 20;
+        const int tx = qBound(r.left() + 6, int(std::round(cx - tw * 0.5)), r.right() - tw - 6);
+        const int ty = qBound(r.top() + 6, int(std::round(cy - th * 0.5)), r.bottom() - th - 6);
+        const QRect box(tx, ty, tw, th);
+        p.setPen(QPen(guideCol, 1.1));
+        p.setBrush(QColor(0x09, 0x14, 0x22, 238));
+        p.drawRoundedRect(box, 4, 4);
+        p.setPen(QColor(0xF0, 0xF9, 0xFF));
+        p.drawText(box, Qt::AlignCenter, text);
+    };
+
+    // Case A: Vertical amplitude callouts (Vpp, Max, Min, Mean, Rms, AcRms, Overshoot)
+    if (m_calloutMetric == MeasureMetric::Vpp || m_calloutMetric == MeasureMetric::Max ||
+        m_calloutMetric == MeasureMetric::Min || m_calloutMetric == MeasureMetric::Mean ||
+        m_calloutMetric == MeasureMetric::Rms || m_calloutMetric == MeasureMetric::AcRms ||
+        m_calloutMetric == MeasureMetric::Overshoot) {
+        double vHi = mr.maxV;
+        double vLo = mr.minV;
+        bool singleLine = false;
+        if (m_calloutMetric == MeasureMetric::Max) { singleLine = true; vHi = mr.maxV; }
+        else if (m_calloutMetric == MeasureMetric::Min) { singleLine = true; vHi = mr.minV; }
+        else if (m_calloutMetric == MeasureMetric::Mean) { singleLine = true; vHi = mr.meanV; }
+        else if (m_calloutMetric == MeasureMetric::Rms) { singleLine = true; vHi = mr.rmsV; }
+        else if (m_calloutMetric == MeasureMetric::Overshoot) { vHi = mr.maxV; vLo = mr.vTop; }
+
+        const double yHi = qBound<double>(r.top(), voltageToYForChannel(m_calloutCh, vHi, r), r.bottom());
+        p.setPen(QPen(QColor(guideCol.red(), guideCol.green(), guideCol.blue(), 175), 1.1, Qt::DashLine));
+        p.drawLine(QPointF(r.left(), yHi), QPointF(r.right(), yHi));
+
+        bool ok = false;
+        const double mVal = mr.metricValue(m_calloutMetric, &ok);
+        const QString valTxt = (m_calloutMetric == MeasureMetric::Overshoot)
+            ? QStringLiteral("%1%").arg(mVal, 0, 'f', 2)
+            : ScopeDsp::formatSiValue(mVal, unit, 4);
+        const QString tag = QStringLiteral("%1 %2 = %3")
+            .arg(formatAnalogChannelLabel(m_calloutCh), ScopeDsp::metricName(m_calloutMetric), valTxt);
+
+        if (!singleLine) {
+            const double yLo = qBound<double>(r.top(), voltageToYForChannel(m_calloutCh, vLo, r), r.bottom());
+            p.drawLine(QPointF(r.left(), yLo), QPointF(r.right(), yLo));
+            const double ax = r.left() + r.width() * 0.72;
+            p.setPen(QPen(chCol, 1.5));
+            p.drawLine(QPointF(ax, yHi), QPointF(ax, yLo));
+            p.setBrush(chCol);
+            p.drawEllipse(QPointF(ax, yHi), 2.8, 2.8);
+            p.drawEllipse(QPointF(ax, yLo), 2.8, 2.8);
+            drawFloatingTag(ax, 0.5 * (yHi + yLo), tag);
+        } else {
+            drawFloatingTag(r.left() + r.width() * 0.72, yHi - 14.0, tag);
+        }
+        p.restore();
+        return;
+    }
+
+    // Case B: RiseTime / FallTime (10% .. 90% edge callout)
+    if (m_calloutMetric == MeasureMetric::RiseTime || m_calloutMetric == MeasureMetric::FallTime) {
+        const bool rising = (m_calloutMetric == MeasureMetric::RiseTime);
+        const double amp = mr.vTop - mr.vBase;
+        if (amp > 1e-9) {
+            const double v10 = mr.vBase + 0.10 * amp;
+            const double v90 = mr.vBase + 0.90 * amp;
+            int idxA = -1, idxB = -1;
+            const int center = vals.size() / 2;
+            int bestDist = std::numeric_limits<int>::max();
+            for (int i = 1; i < vals.size(); ++i) {
+                if (rising) {
+                    if (vals[i - 1] <= v10 && vals[i] > v10) {
+                        for (int j = i; j < qMin(vals.size(), i + vals.size() / 2); ++j) {
+                            if (vals[j] >= v90) {
+                                const int dist = std::abs(i - center);
+                                if (dist < bestDist) { bestDist = dist; idxA = i; idxB = j; }
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    if (vals[i - 1] >= v90 && vals[i] < v90) {
+                        for (int j = i; j < qMin(vals.size(), i + vals.size() / 2); ++j) {
+                            if (vals[j] <= v10) {
+                                const int dist = std::abs(i - center);
+                                if (dist < bestDist) { bestDist = dist; idxA = i; idxB = j; }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (idxA >= 0 && idxB >= idxA) {
+                const double xA = timeMsToX(firstMs + double(idxA) * dtMs, r);
+                const double xB = timeMsToX(firstMs + double(idxB) * dtMs, r);
+                const double y10 = qBound<double>(r.top(), voltageToYForChannel(m_calloutCh, v10, r), r.bottom());
+                const double y90 = qBound<double>(r.top(), voltageToYForChannel(m_calloutCh, v90, r), r.bottom());
+                p.setPen(QPen(QColor(guideCol.red(), guideCol.green(), guideCol.blue(), 150), 1.0, Qt::DotLine));
+                p.drawLine(QPointF(r.left(), y10), QPointF(r.right(), y10));
+                p.drawLine(QPointF(r.left(), y90), QPointF(r.right(), y90));
+                p.setPen(QPen(QColor(0xFB, 0xBF, 0x24, 195), 1.2, Qt::DashLine));
+                p.drawLine(QPointF(xA, r.top()), QPointF(xA, r.bottom()));
+                p.drawLine(QPointF(xB, r.top()), QPointF(xB, r.bottom()));
+                p.setBrush(QColor(0xFB, 0xBF, 0x24));
+                p.drawEllipse(QPointF(xA, rising ? y10 : y90), 3.2, 3.2);
+                p.drawEllipse(QPointF(xB, rising ? y90 : y10), 3.2, 3.2);
+                bool ok = false;
+                const double sec = mr.metricValue(m_calloutMetric, &ok);
+                const QString tag = QStringLiteral("%1 (10%-90%) = %2")
+                    .arg(ScopeDsp::metricName(m_calloutMetric),
+                         ok ? ScopeDsp::formatSiValue(sec, QStringLiteral("s"), 4) : QStringLiteral("—"));
+                drawFloatingTag(0.5 * (xA + xB), qMax(double(r.top() + 22), qMin(y10, y90) - 18.0), tag);
+                p.restore();
+                return;
+            }
+        }
+    }
+
+    // Case C: Timing / Period / Frequency / Width / Duty (50% mid-threshold crossings)
+    {
+        const double vMid = 0.5 * (mr.vTop + mr.vBase);
+        QVector<int> risingCrossings;
+        int fallingAfterFirst = -1;
+        for (int i = 1; i < vals.size(); ++i) {
+            if (vals[i - 1] < vMid && vals[i] >= vMid) {
+                risingCrossings.append(i);
+                if (risingCrossings.size() >= 2) break;
+            } else if (risingCrossings.size() == 1 && fallingAfterFirst < 0 &&
+                       vals[i - 1] >= vMid && vals[i] < vMid) {
+                fallingAfterFirst = i;
+            }
+        }
+        if (!risingCrossings.isEmpty()) {
+            const int i0 = risingCrossings.first();
+            const int i1 = (m_calloutMetric == MeasureMetric::PosWidth && fallingAfterFirst > i0)
+                ? fallingAfterFirst
+                : (risingCrossings.size() >= 2 ? risingCrossings.at(1) : qMin(vals.size() - 1, i0 + 1));
+            const double x0 = timeMsToX(firstMs + double(i0) * dtMs, r);
+            const double x1 = timeMsToX(firstMs + double(i1) * dtMs, r);
+            const double yMid = qBound<double>(r.top(), voltageToYForChannel(m_calloutCh, vMid, r), r.bottom());
+            p.setPen(QPen(QColor(guideCol.red(), guideCol.green(), guideCol.blue(), 190), 1.2, Qt::DashLine));
+            p.drawLine(QPointF(x0, r.top()), QPointF(x0, r.bottom()));
+            p.drawLine(QPointF(x1, r.top()), QPointF(x1, r.bottom()));
+            p.setPen(QPen(chCol, 1.5));
+            p.drawLine(QPointF(x0, yMid), QPointF(x1, yMid));
+            p.setBrush(chCol);
+            p.drawEllipse(QPointF(x0, yMid), 3.0, 3.0);
+            p.drawEllipse(QPointF(x1, yMid), 3.0, 3.0);
+
+            bool ok = false;
+            const double mv = mr.metricValue(m_calloutMetric, &ok);
+            const QString valStr = (m_calloutMetric == MeasureMetric::Freq)
+                ? ScopeDsp::formatSiValue(mv, QStringLiteral("Hz"), 4)
+                : (m_calloutMetric == MeasureMetric::Duty
+                       ? QStringLiteral("%1%").arg(mv, 0, 'f', 2)
+                       : ScopeDsp::formatSiValue(mv, QStringLiteral("s"), 4));
+            drawFloatingTag(0.5 * (x0 + x1), yMid - 20.0,
+                            QStringLiteral("%1 = %2").arg(ScopeDsp::metricName(m_calloutMetric), valStr));
+        }
+    }
+    p.restore();
+}
+
+void WaveformWidget::drawEmptyStateOverlay(QPainter &p, const QRect &r)
+{
+    if (m_recordReplay || !m_model || m_model->isRunning() || m_demoBannerActive)
+        return;
+    if (r.width() < 340 || r.height() < 160)
+        return;
+
+    // Check if any enabled visible channel already has waveform samples
+    if (m_model->completedCapture().received || m_model->capturePreview().received)
+        return;
+    for (int ch = 0; ch < qMin(m_model->numChannels(), 32); ++ch) {
+        if (!analogTraceVisible(ch)) continue;
+        const auto &cd = m_model->channelInfo(ch);
+        if (!cd.samples.isEmpty() || (cd.ring && cd.ring->available() > 0))
+            return;
+    }
+
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    const int cardW = qMin(410, r.width() - 36);
+    const int cardH = 112;
+    const QRect card(r.center().x() - cardW / 2, r.center().y() - cardH / 2, cardW, cardH);
+
+    p.setPen(QPen(QColor(0x28, 0x43, 0x62, 195), 1.0));
+    p.setBrush(QColor(0x09, 0x11, 0x1D, 224));
+    p.drawRoundedRect(card, 8, 8);
+
+    QFont titleF(QStringLiteral("Microsoft YaHei UI"));
+    titleF.setPixelSize(13);
+    titleF.setBold(true);
+    p.setFont(titleF);
+    p.setPen(QColor(0xE2, 0xEB, 0xF5));
+    p.drawText(QRect(card.left() + 16, card.top() + 13, card.width() - 32, 20),
+               Qt::AlignCenter, QStringLiteral("待机 · 尚未接入实时信号"));
+
+    QFont subF(QStringLiteral("Microsoft YaHei UI"));
+    subF.setPixelSize(11);
+    p.setFont(subF);
+    p.setPen(QColor(0x88, 0xA2, 0xBD));
+    p.drawText(QRect(card.left() + 16, card.top() + 36, card.width() - 32, 20),
+               Qt::AlignCenter, QStringLiteral("连接设备采集、打开 .tdms / .csv 回放，或直接体验内置混合信号源"));
+
+    const int btnW = 216;
+    const int btnH = 28;
+    m_demoStartHitRect = QRect(card.center().x() - btnW / 2, card.bottom() - btnH - 13, btnW, btnH);
+    p.setPen(QPen(QColor(0x38, 0xBD, 0xF8), 1.2));
+    QLinearGradient btnGrad(m_demoStartHitRect.topLeft(), m_demoStartHitRect.bottomLeft());
+    btnGrad.setColorAt(0.0, QColor(0x13, 0x45, 0x63));
+    btnGrad.setColorAt(1.0, QColor(0x0E, 0x31, 0x4A));
+    p.setBrush(btnGrad);
+    p.drawRoundedRect(m_demoStartHitRect, 5, 5);
+
+    titleF.setPixelSize(12);
+    p.setFont(titleF);
+    p.setPen(QColor(0xF0, 0xF9, 0xFF));
+    p.drawText(m_demoStartHitRect, Qt::AlignCenter, QStringLiteral("▶ 启动内置仿真信号源 (Demo)"));
 
     p.restore();
 }

@@ -15,7 +15,11 @@
 #include "replay_timeline_bar.h"
 #include "scope_icons.h"
 #include "scope_quick_bar.h"
+#include "channel_quick_popup.h"
+#include "demo_signal_engine.h"
+#include "si_unit_input.h"
 #include "tdms_reader.h"
+#include "toast_notification.h"
 #include "waveformwidget.h"
 
 #include <QAction>
@@ -832,6 +836,86 @@ void MainWindow::setupUi()
 
     // 3. 构建实时与回放共用的面板容器
     m_quickBar = new ScopeQuickBar(this);
+    m_channelQuickPopup = new ChannelQuickPopup(this);
+    m_addChannelQuickPopup = new AddChannelQuickPopup(this);
+
+    connect(m_channelQuickPopup, &ChannelQuickPopup::channelModified, this, [this](int ch) {
+        if (m_channelSidebar) m_channelSidebar->syncFromModel();
+        refreshFocusVerticalUi();
+        refreshScopeSummary();
+        if (currentPlotArea()) {
+            for (WaveformWidget *plot : currentPlotArea()->widgets()) {
+                if (!plot) continue;
+                plot->clearPersistence();
+                plot->refreshCursorReadouts();
+                plot->update();
+            }
+        }
+        if (!m_fftDock->isHidden() && currentModel()->fftConfig().enabled)
+            currentFftPanel()->refreshSpectrum();
+        updateMeasurements();
+        scheduleSerialDecode();
+        if (currentModel() == m_model && ch == m_model->trigSource() && canLiveReconfigure())
+            scheduleLiveReconfigure();
+    });
+    connect(m_channelQuickPopup, &ChannelQuickPopup::disableChannelRequested, this, [this](int ch) {
+        WaveformModel *model = currentModel();
+        if (!model || ch < 0 || ch >= model->numChannels()) return;
+        if (model == m_model && m_running && m_sessionArchive) return;
+        model->setChannelEnabled(ch, false);
+        model->setChannelVisible(ch, false);
+        if (auto *plot = activePlot())
+            plot->setChannelMask(plot->channelMask() & ~(1u << ch));
+        if (model == m_model && m_channelSidebar) m_channelSidebar->syncFromModel();
+        refreshFocusVerticalUi();
+        refreshScopeSummary();
+        updateCaptureTiming();
+        updateMeasurements();
+        if (model == m_model && canLiveReconfigure()) scheduleLiveReconfigure();
+    });
+    connect(m_channelQuickPopup, &ChannelQuickPopup::openFullSidebarRequested, this, [this](int ch) {
+        if (m_channelsDock) {
+            m_channelsDock->show();
+            m_channelsDock->raise();
+        }
+        if (currentModel() == m_model && m_channelSidebar && ch >= 0 && ch < m_model->numChannels())
+            m_channelSidebar->setSelectedChannel(ch);
+    });
+    connect(m_addChannelQuickPopup, &AddChannelQuickPopup::toggleChannelRequested, this, [this](int ch, bool enable) {
+        WaveformModel *model = currentModel();
+        WaveformWidget *plot = activePlot();
+        if (!model || !plot || ch < 0 || ch >= model->numChannels()) return;
+        if (model == m_model && m_running && m_sessionArchive) return;
+        if (enable) {
+            model->setChannelEnabled(ch, true);
+            model->setChannelVisible(ch, true);
+            plot->setChannelMask(plot->channelMask() | (1u << ch));
+            plot->setFocusChannel(ch);
+        } else {
+            plot->setChannelMask(plot->channelMask() & ~(1u << ch));
+            if (model == m_model) {
+                // 若所有分屏都未显示该通道，则同步关闭该通道采集
+                bool anyShown = false;
+                for (WaveformWidget *w : m_plotArea->widgets()) {
+                    if (w && (w->channelMask() & (1u << ch))) { anyShown = true; break; }
+                }
+                if (!anyShown) {
+                    model->setChannelEnabled(ch, false);
+                    model->setChannelVisible(ch, false);
+                }
+            } else {
+                model->setChannelVisible(ch, false);
+            }
+        }
+        if (model == m_model && m_channelSidebar) m_channelSidebar->syncFromModel();
+        if (auto *pp = currentParamPanel()) pp->refreshCursorSources();
+        refreshFocusVerticalUi();
+        refreshScopeSummary();
+        updateCaptureTiming();
+        updateMeasurements();
+        scheduleSerialDecode();
+        if (model == m_model && canLiveReconfigure()) scheduleLiveReconfigure();
+    });
     m_axisScaleFlyout = new AxisScaleFlyoutPopup(this);
     connect(m_axisScaleFlyout, &AxisScaleFlyoutPopup::timeBaseChanged, this, &MainWindow::applyTimeBaseMs);
     connect(m_axisScaleFlyout, &AxisScaleFlyoutPopup::horizontalOffsetChanged, this, &MainWindow::applyHorizontalOffsetMs);
@@ -1134,6 +1218,21 @@ void MainWindow::setupUi()
         connect(mp, &MeasurePanel::statusNotice, this, [this](const QString &msg) {
             if (statusBar()) statusBar()->showMessage(msg, 3500);
         });
+        connect(mp, &MeasurePanel::metricCalloutRequested, this,
+                [this](int ch, MeasureMetric metric, bool active) {
+            if (WaveformWidget *w = activePlot()) {
+                if (active) {
+                    w->setMeasurementCallout(ch, metric, true);
+                    ScopeToast::showToast(
+                        this,
+                        QStringLiteral("已在 CH%1 波形标出「%2」测量基准线（再次单击该单元格可关闭）")
+                            .arg(ch).arg(ScopeDsp::metricName(metric)),
+                        ScopeToast::Level::Info, 2600);
+                } else {
+                    w->clearMeasurementCallout();
+                }
+            }
+        });
     }
     auto bindMeasurePeerSync = [this](MeasurePanel *src, MeasurePanel *dst) {
         if (!src) return;
@@ -1245,6 +1344,8 @@ void MainWindow::setupUi()
                 w->focusTimeRangeMs(startMs, endMs);
             }
             statusBar()->showMessage(QStringLiteral("协议软触发命中即停：%1").arg(summary), 5000);
+            ScopeToast::showToast(this, QStringLiteral("协议软触发命中：%1").arg(summary),
+                                  ScopeToast::Level::Warning, 3600);
         });
         connect(m_protocolDockWidget, &ProtocolDockWidget::busAutoThresholdRequested,
                 m_protocolController, &ProtocolDecodeController::handleAutoThreshold);
@@ -1608,6 +1709,7 @@ void MainWindow::setupUi()
     connect(m_quickBar, &ScopeQuickBar::requestSave, this, &MainWindow::exportTdms);
     connect(m_quickBar, &ScopeQuickBar::requestExportCsv, this, &MainWindow::exportCsv);
     connect(m_quickBar, &ScopeQuickBar::requestExportScreenshot, this, &MainWindow::exportScreenshot);
+    connect(m_quickBar, &ScopeQuickBar::requestExportTestReport, this, &MainWindow::exportTestReport);
     connect(m_quickBar, &ScopeQuickBar::requestExportRecordSelection, this, [this]() {
         if (m_recordPanel) m_recordPanel->exportSelectionTdms();
     });
@@ -2034,6 +2136,44 @@ void MainWindow::setupUi()
                 refreshQuickBarHorizontalUi();
             });
             connect(w, &WaveformWidget::t0ResetRequested, this, &MainWindow::resetT0ToCenter);
+            connect(w, &WaveformWidget::startDemoRequested, this, [this]() {
+                setDemoModeEnabled(true);
+            });
+            connect(w, &WaveformWidget::channelBadgePopupRequested, this,
+                    [this, model, live](int ch, const QRect &globalAnchorRect) {
+                if (ch == WaveformModel::kMathChannelIndex) {
+                    if (m_mathDock) { m_mathDock->show(); m_mathDock->raise(); }
+                    return;
+                }
+                if (m_channelQuickPopup && model && ch >= 0 && ch < model->numChannels()) {
+                    const bool canHw = live && !(m_running && m_sessionArchive);
+                    m_channelQuickPopup->openForChannel(model, ch, canHw, globalAnchorRect);
+                }
+            });
+            connect(w, &WaveformWidget::addChannelBadgeClicked, this,
+                    [this, w, model, live](const QRect &globalAnchorRect) {
+                if (!m_addChannelQuickPopup || !model) return;
+                const int maxCh = live
+                    ? (isDemoModeEnabled() ? 8 : qBound(1, m_deviceAnalogChannels, model->numChannels()))
+                    : model->numChannels();
+                const bool canEnable = !(live && m_running && m_sessionArchive);
+                m_addChannelQuickPopup->openForModel(model, maxCh, w->channelMask(), canEnable, globalAnchorRect);
+            });
+            connect(w, &WaveformWidget::triggerBadgePopupRequested, this,
+                    [this](const QRect &globalAnchorRect) {
+                if (m_quickBar) m_quickBar->showTriggerFlyoutAt(globalAnchorRect);
+            });
+            connect(w, &WaveformWidget::maskViolationDetected, this,
+                    [this, w, live](int sourceCh, quint64 failedFrames, quint64 failedPoints) {
+                if (!live) return;
+                if (w->maskStopOnViolation() && m_running && !m_recordingMode) {
+                    startStop();
+                    const QString msg = QStringLiteral("模板越界自动停机：CH%1 本帧 %2 点越界（累计 %3 帧 FAIL）")
+                                            .arg(sourceCh).arg(failedPoints).arg(failedFrames);
+                    statusBar()->showMessage(msg, 5000);
+                    ScopeToast::showToast(this, msg, ScopeToast::Level::Error, 4200);
+                }
+            });
             connect(w, &WaveformWidget::triggerBadgeClicked, this, [this]() {
                 if (m_acqDispDock) {
                     m_acqDispDock->show();
@@ -2125,6 +2265,7 @@ void MainWindow::setupMenus()
     fileMenu->addAction(QStringLiteral("导出波形 (NI TDMS .tdms)..."), this, &MainWindow::exportTdms);
     fileMenu->addAction(QStringLiteral("导出表格 (CSV .csv)..."), this, &MainWindow::exportCsv);
     fileMenu->addAction(QStringLiteral("保存波形截图 (.png)..."), this, &MainWindow::exportScreenshot);
+    fileMenu->addAction(QStringLiteral("生成测试报告 (.html)..."), this, &MainWindow::exportTestReport);
     fileMenu->addAction(QStringLiteral("导出设备记录的活动屏区间 (.tdms)..."), this, [this]() {
         if (m_stack->currentWidget() == m_replayPage && m_replayBrowser->currentWidget() == m_recordPanel)
             m_recordPanel->exportSelectionTdms();
@@ -2143,6 +2284,12 @@ void MainWindow::setupMenus()
     addAction(m_runAct);
     m_singleAct = acqMenu->addAction(QStringLiteral("单次"), this, &MainWindow::singleShot);
     m_autoAct = acqMenu->addAction(QStringLiteral("自动设置"), this, &MainWindow::autoSet);
+    acqMenu->addSeparator();
+    m_demoModeAct = acqMenu->addAction(QStringLiteral("内置混合信号演示源 (Demo)"));
+    m_demoModeAct->setCheckable(true);
+    connect(m_demoModeAct, &QAction::triggered, this, [this](bool checked) {
+        setDemoModeEnabled(checked);
+    });
     acqMenu->addSeparator();
     acqMenu->addAction(QStringLiteral("保存当前参数为设备脱机默认"), this, &MainWindow::saveDeviceDefaultPreset);
     acqMenu->addSeparator();
@@ -2189,6 +2336,94 @@ void MainWindow::setupMenus()
         QStringLiteral("波形连续性检测..."), this, &MainWindow::openContinuityCheckDialog);
     m_continuityCheckAct->setStatusTip(
         QStringLiteral("检测当前波形或存储记录是否存在跳变断点、斜率折点、平直卡死或采样率不足"));
+
+    m_phosphorGradingAct = m_viewMenu->addAction(QStringLiteral("DPO 数字荧光余辉灰度"));
+    m_phosphorGradingAct->setCheckable(true);
+    m_phosphorGradingAct->setChecked(true);
+    connect(m_phosphorGradingAct, &QAction::toggled, this, [this](bool enabled) {
+        for (PlotArea *area : {m_plotArea, m_replayPlotArea}) {
+            if (!area) continue;
+            for (WaveformWidget *w : area->widgets())
+                if (w) w->setPhosphorGradingEnabled(enabled);
+        }
+        ScopeToast::showToast(this,
+                              enabled ? QStringLiteral("已开启 DPO 数字荧光密度灰度渲染")
+                                      : QStringLiteral("已切换为传统单色实线波形渲染"),
+                              ScopeToast::Level::Info, 2200);
+    });
+
+    QMenu *maskMenu = m_viewMenu->addMenu(QStringLiteral("模板越界测试 (Mask Pass/Fail)"));
+    m_maskEnableAct = maskMenu->addAction(QStringLiteral("启用模板越界判定"));
+    m_maskEnableAct->setCheckable(true);
+    connect(maskMenu, &QMenu::aboutToShow, this, [this]() {
+        const WaveformWidget *w = activePlot();
+        if (m_maskEnableAct) {
+            const QSignalBlocker b(m_maskEnableAct);
+            m_maskEnableAct->setChecked(w && w->isMaskTestEnabled());
+        }
+        if (m_maskStopOnFailAct) {
+            const QSignalBlocker b(m_maskStopOnFailAct);
+            m_maskStopOnFailAct->setChecked(w && w->maskStopOnViolation());
+        }
+    });
+    connect(m_maskEnableAct, &QAction::triggered, this, [this](bool on) {
+        WaveformWidget *w = activePlot();
+        if (!w) return;
+        if (on) {
+            if (!w->isMaskTestEnabled() && !w->buildAutoMask(-1, 0.15, 0.35)) {
+                m_maskEnableAct->setChecked(false);
+                ScopeToast::showToast(this, QStringLiteral("当前焦点通道暂无有效样点，无法建立容差模板"),
+                                      ScopeToast::Level::Warning, 2800);
+                return;
+            }
+            w->setMaskTestEnabled(true);
+            ScopeToast::showToast(this, QStringLiteral("已开启 Mask 模板越界合格判定"),
+                                  ScopeToast::Level::Success, 2500);
+        } else {
+            w->setMaskTestEnabled(false);
+            ScopeToast::showToast(this, QStringLiteral("已关闭 Mask 模板越界判定"),
+                                  ScopeToast::Level::Info, 2000);
+        }
+    });
+    maskMenu->addSeparator();
+    maskMenu->addAction(QStringLiteral("按当前波形生成标准模板 (±0.15 div × ±0.35 div)"), this, [this]() {
+        WaveformWidget *w = activePlot();
+        if (!w || !w->buildAutoMask(-1, 0.15, 0.35)) {
+            ScopeToast::showToast(this, QStringLiteral("请先采集或回放一段有效波形再生成模板"),
+                                  ScopeToast::Level::Warning, 2800);
+            return;
+        }
+        ScopeToast::showToast(this,
+                              QStringLiteral("已为 CH%1 生成标准包络模板 (±0.15 div / ±0.35 div)")
+                                  .arg(w->maskTestStats().sourceChannel),
+                              ScopeToast::Level::Success, 2800);
+    });
+    maskMenu->addAction(QStringLiteral("按当前波形生成严苛模板 (±0.08 div × ±0.18 div)"), this, [this]() {
+        WaveformWidget *w = activePlot();
+        if (!w || !w->buildAutoMask(-1, 0.08, 0.18)) {
+            ScopeToast::showToast(this, QStringLiteral("请先采集或回放一段有效波形再生成模板"),
+                                  ScopeToast::Level::Warning, 2800);
+            return;
+        }
+        ScopeToast::showToast(this,
+                              QStringLiteral("已为 CH%1 生成严苛包络模板 (±0.08 div / ±0.18 div)")
+                                  .arg(w->maskTestStats().sourceChannel),
+                              ScopeToast::Level::Success, 2800);
+    });
+    m_maskStopOnFailAct = maskMenu->addAction(QStringLiteral("越界即自动停机 (Stop on Fail)"));
+    m_maskStopOnFailAct->setCheckable(true);
+    connect(m_maskStopOnFailAct, &QAction::triggered, this, [this](bool on) {
+        if (WaveformWidget *w = activePlot())
+            w->setMaskStopOnViolation(on);
+    });
+    maskMenu->addSeparator();
+    maskMenu->addAction(QStringLiteral("清零 Pass/Fail 统计计数"), this, [this]() {
+        if (WaveformWidget *w = activePlot()) {
+            w->resetMaskStats();
+            ScopeToast::showToast(this, QStringLiteral("已清零模板越界统计计数"),
+                                  ScopeToast::Level::Info, 2000);
+        }
+    });
 
     m_generalDock->toggleViewAction()->setShortcut(QKeySequence(Qt::CTRL + Qt::Key_1));
     m_channelsDock->toggleViewAction()->setShortcut(QKeySequence(Qt::CTRL + Qt::Key_2));
@@ -2650,6 +2885,27 @@ void MainWindow::setupToolbar()
     updateConnectionUI(ScopeDeviceBackend::Disconnected);
     rightLayout->addWidget(connectionPod);
 
+    m_demoModeBtn = new QPushButton(QStringLiteral("◇ 演示源"), rightGroup);
+    m_demoModeBtn->setObjectName(QStringLiteral("demoSignalToggleBtn"));
+    m_demoModeBtn->setCheckable(true);
+    m_demoModeBtn->setFixedHeight(28);
+    m_demoModeBtn->setCursor(Qt::PointingHandCursor);
+    m_demoModeBtn->setToolTip(QStringLiteral(
+        "开启 / 关闭内置 8 通道混合信号实时仿真源（无需实板即可体验 DPO 荧光毛刺捕获、电源纹波与六大工业/航电协议解码）"));
+    m_demoModeBtn->setStyleSheet(QStringLiteral(
+        "QPushButton#demoSignalToggleBtn {"
+        "  background:#0D1724; color:#7DD3FC; border:1px solid #244763; border-radius:14px;"
+        "  padding:0px 10px; font-size:11px; font-weight:600; min-height:26px;"
+        "}"
+        "QPushButton#demoSignalToggleBtn:hover { background:#13283D; border-color:#38BDF8; color:#FFFFFF; }"
+        "QPushButton#demoSignalToggleBtn:checked {"
+        "  background:#0E3A2D; color:#6EE7B7; border:1px solid #10B981; font-weight:700;"
+        "}"));
+    connect(m_demoModeBtn, &QPushButton::clicked, this, [this](bool checked) {
+        setDemoModeEnabled(checked);
+    });
+    rightLayout->addWidget(m_demoModeBtn);
+
     m_paramsCollapseBtn = new QPushButton(rightGroup);
     m_paramsCollapseBtn->setObjectName(QStringLiteral("topParamsCollapseBtn"));
     m_paramsCollapseBtn->setFixedSize(28, 28);
@@ -2840,6 +3096,9 @@ void MainWindow::setupToolbar()
                 else if (isGenericBusKind(bus))
                     m_protocolDockWidget->setBusOversampleInfo(bus, sr);
             }
+        }
+        if (isDemoModeEnabled() && m_demoEngine) {
+            m_demoEngine->setSampleRateHz(qMax(200000.0, selectedSampleRateHz()));
         }
         statusBar()->showMessage(QStringLiteral("采样率设置为 %1，下一次启动采集时生效")
                                      .arg(m_sampleRateCombo->currentText()), 3000);

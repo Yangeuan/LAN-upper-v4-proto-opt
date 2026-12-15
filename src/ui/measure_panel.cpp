@@ -472,6 +472,21 @@ MeasurePanel::MeasurePanel(QWidget *parent)
     m_table->setMinimumHeight(76);
     m_table->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     m_table->viewport()->installEventFilter(this);
+    connect(m_table, &QTableWidget::cellClicked, this, [this](int row, int col) {
+        if (m_tableInReadoutLayout || row < 0 || row >= m_rowChannels.size()) return;
+        if (col < 1 || col > m_enabledMetrics.size()) return;
+        const int ch = m_rowChannels.at(row);
+        const MeasureMetric metric = m_enabledMetrics.at(col - 1);
+        if (m_calloutCh == ch && m_calloutMetric == metric) {
+            m_calloutCh = -1;
+            emit metricCalloutRequested(ch, metric, false);
+        } else {
+            m_calloutCh = ch;
+            m_calloutMetric = metric;
+            emit metricCalloutRequested(ch, metric, true);
+        }
+        emit metricsChanged();
+    });
     root->addWidget(m_table, 1);
 
     connect(m_statsCheck, &QCheckBox::toggled, this, [this](bool on) {
@@ -822,21 +837,26 @@ bool MeasurePanel::eventFilter(QObject *watched, QEvent *event)
                 QToolTip::showText(he->globalPos(), tip, m_table->viewport());
                 return true;
             }
-            if (m_statsCheck->isChecked() && col >= 1 && col <= m_enabledMetrics.size()) {
+            if (col >= 1 && col <= m_enabledMetrics.size()) {
                 const int ch = m_rowChannels.at(row);
                 const QString &unit = m_rowUnits.at(row);
                 const MeasureMetric metric = m_enabledMetrics.at(col - 1);
-                const MetricStats st = m_stats.stats(ch, metric);
-                if (st.count > 0) {
-                    const QString tip = QStringLiteral("轮数 %1\n均值 %2\n最小 %3\n最大 %4\n标准差 %5")
-                        .arg(st.count)
-                        .arg(ScopeDsp::formatMetricValue(metric, st.mean, true, unit))
-                        .arg(ScopeDsp::formatMetricValue(metric, st.minimum, true, unit))
-                        .arg(ScopeDsp::formatMetricValue(metric, st.maximum, true, unit))
-                        .arg(ScopeDsp::formatMetricValue(metric, st.stdDev(), true, unit));
-                    QToolTip::showText(he->globalPos(), tip, m_table->viewport());
-                    return true;
+                QString tip = (m_calloutCh == ch && m_calloutMetric == metric)
+                    ? QStringLiteral("◉ 已在波形画布标出该项测量辅助线（再次单击取消标注）")
+                    : QStringLiteral("单击此单元格可在波形画布直观标出测量基准线");
+                if (m_statsCheck->isChecked()) {
+                    const MetricStats st = m_stats.stats(ch, metric);
+                    if (st.count > 0) {
+                        tip += QStringLiteral("\n\n轮数 %1\n均值 %2\n最小 %3\n最大 %4\n标准差 %5")
+                            .arg(st.count)
+                            .arg(ScopeDsp::formatMetricValue(metric, st.mean, true, unit))
+                            .arg(ScopeDsp::formatMetricValue(metric, st.minimum, true, unit))
+                            .arg(ScopeDsp::formatMetricValue(metric, st.maximum, true, unit))
+                            .arg(ScopeDsp::formatMetricValue(metric, st.stdDev(), true, unit));
+                    }
                 }
+                QToolTip::showText(he->globalPos(), tip, m_table->viewport());
+                return true;
             }
         }
     }
@@ -883,14 +903,24 @@ void MeasurePanel::updateRow(int row, int ch, const QString &label, const QColor
                     .arg(ScopeDsp::formatMetricValue(metric, st.stdDev(), true, unit));
             }
         }
+        const bool isCalloutActive = (m_calloutCh == ch && m_calloutMetric == metric);
+        if (isCalloutActive)
+            text = QStringLiteral("◉ ") + text;
         QTableWidgetItem *it = m_table->item(row, colIdx);
         if (!it) {
             it = new QTableWidgetItem;
             m_table->setItem(row, colIdx, it);
         }
         if (it->text() != text) it->setText(text);
-        if (it->foreground().style() != Qt::NoBrush)
-            it->setData(Qt::ForegroundRole, QVariant());
+        if (isCalloutActive) {
+            it->setForeground(QColor(0x7D, 0xD3, 0xFC));
+            it->setBackground(QColor(0x10, 0x2A, 0x3D));
+        } else {
+            if (it->foreground().style() != Qt::NoBrush)
+                it->setData(Qt::ForegroundRole, QVariant());
+            if (it->background().style() != Qt::NoBrush)
+                it->setData(Qt::BackgroundRole, QVariant());
+        }
         const Qt::Alignment align = hasVal ? (Qt::AlignRight | Qt::AlignVCenter)
                                            : (Qt::AlignCenter);
         if (it->textAlignment() != int(align)) it->setTextAlignment(align);
@@ -1188,6 +1218,11 @@ void MeasurePanel::applyDualResult(const DualMeasureResult &res)
 void MeasurePanel::clearDualResult()
 {
     m_dualResultLabel->setText(QStringLiteral("--"));
+}
+
+void MeasurePanel::clearActiveCallout()
+{
+    m_calloutCh = -1;
 }
 
 void MeasurePanel::setDualSupported(bool supported)

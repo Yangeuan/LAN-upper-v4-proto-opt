@@ -1,15 +1,25 @@
 #include "MainWindow.h"
 #include "bus_protocol_decoders.h"
+#include "channel_quick_popup.h"
+#include "demo_signal_engine.h"
 #include "local_pcie_backend.h"
 #include "local_v2_recorder.h"
+#include "measure_panel.h"
+#include "protocol_decode_controller.h"
 #include "protocol_decode_store.h"
 #include "protocol_dock_widget.h"
 #include "protocol_error_monitor.h"
 #include "protocol_panel.h"
+#include "scope_quick_bar.h"
+#include "scope_theme.h"
 #include "serial_decoder.h"
+#include "si_unit_input.h"
 #include "smb_protocol_engine.h"
 #include "smb_record_reader.h"
 #include "tdms_reader.h"
+#include "test_report_exporter.h"
+#include "toast_notification.h"
+#include "voltageconverter.h"
 #include "waveformmodel.h"
 #include "waveformwidget.h"
 
@@ -826,12 +836,210 @@ void testMainWindowTdmsAndJsonPresetRoundTrip()
     CHECK(win.loadPresetFromFile(presetPath, &err));
 }
 
+// ============================================================================
+// 9. Flagship Product Transformation: SI Input, DPO Phosphor, Live Demo Engine,
+//    Mask Limit Pass/Fail, On-Trace Callouts, Popovers & HTML5 Test Report
+// ============================================================================
+void testFlagshipUiPhosphorDemoMaskSiAndReport()
+{
+    std::printf("--- 9. Flagship UI: SI SpinBox, DPO Phosphor, Demo Engine, Mask, Callouts & HTML5 Report ---\n");
+
+    // 9.1 SI Physical Quantity Parser & Auto-Ranging SpinBox
+    {
+        double v = 0.0;
+        CHECK(SiUnitParser::parseSiText(QStringLiteral("500n"), 1e-3, QStringLiteral("s"), &v));
+        CHECK(std::fabs(v - 0.0005) < 1e-9);
+        CHECK(SiUnitParser::formatSiAuto(0.0005, 1e-3, QStringLiteral("s"), QStringLiteral("/div"))
+              == QStringLiteral("500 ns/div"));
+
+        CHECK(SiUnitParser::parseSiText(QStringLiteral("25u"), 1e-3, QStringLiteral("s"), &v));
+        CHECK(std::fabs(v - 0.025) < 1e-9);
+        CHECK(SiUnitParser::formatSiAuto(0.025, 1e-3, QStringLiteral("s"), QStringLiteral("/div"))
+              == QStringLiteral("25 µs/div"));
+
+        CHECK(SiUnitParser::parseSiText(QStringLiteral("10ms"), 1e-3, QStringLiteral("s"), &v));
+        CHECK(std::fabs(v - 10.0) < 1e-9);
+
+        CHECK(SiUnitParser::parseSiText(QStringLiteral("20mV"), 1.0, QStringLiteral("V"), &v));
+        CHECK(std::fabs(v - 0.02) < 1e-9);
+        CHECK(SiUnitParser::formatSiAuto(0.02, 1.0, QStringLiteral("V"), QStringLiteral("/div"))
+              == QStringLiteral("20 mV/div"));
+
+        CHECK(SiUnitParser::parseSiText(QStringLiteral("-1.65V"), 1.0, QStringLiteral("V"), &v));
+        CHECK(std::fabs(v - (-1.65)) < 1e-9);
+
+        CHECK(SiUnitParser::parseSiText(QStringLiteral("115.2kHz"), 1.0, QStringLiteral("Hz"), &v));
+        CHECK(std::fabs(v - 115200.0) < 1e-3);
+
+        SiDoubleSpinBox spin(1.0, QStringLiteral("V"), QStringLiteral("/div"), true);
+        spin.setRange(0.001, 1000.0);
+        spin.setValue(0.02);
+        CHECK(spin.textFromValue(spin.value()) == QStringLiteral("20 mV/div"));
+        spin.stepBy(1);
+        CHECK(std::fabs(spin.value() - 0.05) < 1e-9);
+        spin.stepBy(1);
+        CHECK(std::fabs(spin.value() - 0.1) < 1e-9);
+        CHECK(std::fabs(spin.valueFromText(QStringLiteral("2.5V")) - 2.5) < 1e-9);
+    }
+
+    QTemporaryDir tmp;
+    CHECK(tmp.isValid());
+    const QString qaDir = qEnvironmentVariable("QA_SCREENSHOT_DIR");
+    if (!qaDir.isEmpty())
+        QDir().mkpath(qaDir);
+
+    auto *backend = new LocalPcieBackend(nullptr);
+    backend->setLocalStorageRoot(tmp.path());
+    backend->setCustomBoardProbe([]() {
+        LocalBoardProbeResult r;
+        r.diagnostics << QStringLiteral("模拟无卡离线环境");
+        return r;
+    });
+
+    MainWindow win(nullptr, MainWindow::Edition::LocalPcie, backend);
+    win.resize(1480, 880);
+    if (!qaDir.isEmpty()) {
+        win.show();
+        QApplication::processEvents();
+        win.grab().save(QDir(qaDir).filePath(QStringLiteral("01_empty_welcome_hud.png")), "PNG");
+    }
+
+    // Verify ScopeQuickBar SI timebase formatting fixes sub-microsecond display
+    CHECK(win.quickBar() != nullptr);
+    if (win.quickBar() && win.quickBar()->timeBaseSpin()) {
+        win.quickBar()->syncHorizontal(0.0005, 0.0, false, 1.0);
+        CHECK(win.quickBar()->timeBaseSpin()->text() == QStringLiteral("500 ns/div"));
+        win.quickBar()->syncHorizontal(0.05, 0.0, false, 1.0);
+        CHECK(win.quickBar()->timeBaseSpin()->text() == QStringLiteral("50 µs/div"));
+    }
+
+    // 9.2 Activate 8-Channel Mixed-Signal Demo Engine
+    win.setDemoModeEnabled(true);
+    CHECK(win.isDemoModeEnabled());
+    CHECK(win.isRunning());
+    CHECK(win.demoModeButton() && win.demoModeButton()->isChecked());
+    CHECK(win.demoSignalEngine() && win.demoSignalEngine()->isStreaming());
+
+    // Pump 16 frames (ending on non-glitch frame #16, while frames #5 and #13 stamped faint phosphor glitches!)
+    for (int f = 0; f < 16; ++f) {
+        QMetaObject::invokeMethod(win.demoSignalEngine(), "onTick", Qt::DirectConnection);
+    }
+    QApplication::processEvents();
+
+    auto *model = win.model();
+    auto *plot = win.livePlotArea() ? win.livePlotArea()->activeWidget() : nullptr;
+    CHECK(model != nullptr && plot != nullptr);
+    if (!model || !plot) return;
+
+    CHECK(plot->phosphorGradingEnabled());
+    CHECK(model->channel(0).ring && model->channel(0).ring->available() >= 16384u);
+    CHECK(model->channel(1).ring && model->channel(1).ring->available() >= 16384u);
+
+    // 9.3 Freeze Demo stream via Run/Stop, enable on-trace measurement callout & auto Mask Pass/Fail
+    win.quickBar()->runButton()->click();
+    CHECK(win.isDemoModeEnabled());
+    CHECK(!win.isRunning());
+
+    plot->setMeasurementCallout(0, MeasureMetric::Vpp, true);
+    CHECK(plot->hasMeasurementCallout());
+    CHECK(plot->calloutChannel() == 0);
+    CHECK(plot->calloutMetric() == MeasureMetric::Vpp);
+
+    if (!qaDir.isEmpty()) {
+        QApplication::processEvents();
+        win.grab().save(QDir(qaDir).filePath(QStringLiteral("02_demo_phosphor_glitch_callout.png")), "PNG");
+    }
+
+    // Build standard mask around current CH0 carrier wave -> initial evaluation should PASS
+    CHECK(plot->buildAutoMask(0, 0.18, 0.45));
+    CHECK(plot->isMaskTestEnabled());
+    CHECK(plot->maskTestStats().testedFrames >= 1ULL);
+    CHECK(plot->maskTestStats().failedFrames == 0ULL);
+
+    // Enable CH2 (Modbus RTU) BEFORE injecting CH0 mask violation spike so 03 shows active spike + latched collision circles + CH2 digital frames!
+    if (!qaDir.isEmpty()) {
+        model->setChannelEnabled(2, true);
+        model->setChannelVisible(2, true);
+        plot->setChannelMask(plot->channelMask() | (1u << 2));
+        QMetaObject::invokeMethod(win.demoSignalEngine(), "onTick", Qt::DirectConnection);
+    }
+
+    // Inject an explicit +4.85V spike inside the visible 0.5 ms tail viewport on CH0 to trigger a Mask Limit Violation (FAIL)!
+    {
+        auto &cd0 = model->channelWritable(0);
+        const double k = VoltageConverter::makeK(cd0.rangeVpp, cd0.probe, cd0.cardRange);
+        QVector<qint16> spikeBatch(16384, 0);
+        for (int i = 0; i < 16384; ++i) {
+            const double t = double(i) / cd0.sampleRate;
+            double v = 2.85 * std::sin(6.283185307179586 * 10000.0 * t);
+            if (i >= 15860 && i <= 15910) v = 4.85; // Huge violation spike right in the visible center!
+            spikeBatch[i] = qint16(qBound(-32767.0, std::round(v / k), 32767.0));
+        }
+        cd0.ring->write(spikeBatch.constData(), 16384u);
+        model->notifyDataArrived(1u, 0, cd0.ring->totalWritten());
+    }
+    QApplication::processEvents();
+    CHECK(plot->maskTestStats().failedFrames >= 1ULL);
+    CHECK(plot->maskTestStats().failedPoints >= 1ULL);
+
+    // Also test RiseTime & Freq callout rendering paths without crash
+    plot->setMeasurementCallout(0, MeasureMetric::RiseTime, true);
+    CHECK(!plot->grab().isNull());
+    plot->setMeasurementCallout(0, MeasureMetric::Freq, true);
+    CHECK(!plot->grab().isNull());
+    plot->setMeasurementCallout(0, MeasureMetric::Vpp, true);
+
+    if (!qaDir.isEmpty()) {
+        QApplication::processEvents();
+        win.grab().save(QDir(qaDir).filePath(QStringLiteral("03_demo_mask_fail_mixed_signal.png")), "PNG");
+    }
+
+    // 9.4 Non-blocking Popovers & Toast Notification smoke test
+    {
+        ChannelQuickPopup chPop;
+        chPop.openForChannel(model, 0, true, QRect(200, 600, 120, 24));
+        CHECK(chPop.isVisible());
+        chPop.hide();
+
+        AddChannelQuickPopup addPop;
+        addPop.openForModel(model, 8, plot->channelMask(), true, QRect(340, 600, 28, 24));
+        CHECK(addPop.isVisible());
+        addPop.hide();
+
+        ScopeToast::showToast(&win, QStringLiteral("自动化测试通知"), ScopeToast::Level::Success, 200);
+    }
+
+    // 9.5 Standalone HTML5 Engineering Test Report Generation
+    const QString htmlPath = QDir(tmp.path()).filePath(QStringLiteral("flagship_report.html"));
+    QString err;
+    CHECK(win.exportHtmlReportToFile(htmlPath, &err));
+    QFile rf(htmlPath);
+    CHECK(rf.open(QIODevice::ReadOnly));
+    const QByteArray htmlBytes = rf.readAll();
+    CHECK(htmlBytes.size() > 10000);
+    CHECK(htmlBytes.contains("<!DOCTYPE html>"));
+    CHECK(htmlBytes.contains("data:image/png;base64,"));
+    CHECK(htmlBytes.contains("@media print"));
+    CHECK(htmlBytes.contains("Mask"));
+    CHECK(htmlBytes.contains("FAIL"));
+    CHECK(htmlBytes.contains("2 MSa/s"));
+    CHECK(!htmlBytes.contains("100%%"));
+    if (!qaDir.isEmpty()) {
+        QFile::copy(htmlPath, QDir(qaDir).filePath(QStringLiteral("flagship_report.html")));
+    }
+
+    win.setDemoModeEnabled(false);
+    CHECK(!win.isDemoModeEnabled());
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     QApplication app(argc, argv);
+    if (!qEnvironmentVariableIsEmpty("QA_SCREENSHOT_DIR"))
+        ScopeTheme::applyIndustrialTheme(app);
 
     testI2cDecoder();
     testCanDecoder();
@@ -841,6 +1049,7 @@ int main(int argc, char **argv)
     testHighLevelSemanticsHla();
     testOutOfCoreWddecMonitorSoftTriggerAndNyquist();
     testMainWindowTdmsAndJsonPresetRoundTrip();
+    testFlagshipUiPhosphorDemoMaskSiAndReport();
 
     std::printf("\n========================================\n");
     std::printf("Bus Decoders Tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

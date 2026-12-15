@@ -45,6 +45,9 @@ class DeviceStorageController;
 class DockTitleBar;
 class FftPanel;
 class AxisScaleFlyoutPopup;
+class AddChannelQuickPopup;
+class ChannelQuickPopup;
+class DemoSignalEngine;
 class MeasurePanel;
 class ParameterPanel;
 class ProtocolDecodeController;
@@ -179,10 +182,19 @@ public:
     bool exportTdmsToFile(const QString &filePath, QString *errOut = nullptr);
     bool exportCsvToFile(const QString &filePath, quint64 firstPoint = 0, quint64 endPoint = 0,
                          bool hasRange = false, QString *errOut = nullptr);
+    bool exportHtmlReportToFile(const QString &filePath, QString *errOut = nullptr);
     QImage renderWaveformScreenshot() const;
     bool savePresetToFile(const QString &filePath, QString *errOut = nullptr) const;
     bool loadPresetFromFile(const QString &filePath, QString *errOut = nullptr);
     void resetToDefaultConfig();
+
+    DemoSignalEngine *demoSignalEngine() const { return m_demoEngine; }
+    QPushButton *demoModeButton() const { return m_demoModeBtn; }
+    bool isDemoModeEnabled() const;
+    void setDemoModeEnabled(bool enabled);
+
+public slots:
+    void exportTestReport();
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -383,6 +395,14 @@ private:
     ProtocolDecodeController *m_protocolController = nullptr;
     ProtocolErrorMonitor *m_errorMonitor = nullptr;
     DeviceStorageController *m_storageController = nullptr;
+    DemoSignalEngine *m_demoEngine = nullptr;
+    ChannelQuickPopup *m_channelQuickPopup = nullptr;
+    AddChannelQuickPopup *m_addChannelQuickPopup = nullptr;
+    QPointer<QPushButton> m_demoModeBtn;
+    QAction *m_demoModeAct = nullptr;
+    QAction *m_phosphorGradingAct = nullptr;
+    QAction *m_maskEnableAct = nullptr;
+    QAction *m_maskStopOnFailAct = nullptr;
 
     QStackedWidget *m_stack = nullptr;
     QWidget *m_livePage = nullptr;
