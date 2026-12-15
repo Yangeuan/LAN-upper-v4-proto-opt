@@ -24,11 +24,14 @@
 
 #include <QApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QTableView>
 #include <QTemporaryDir>
+#include <QThread>
 #include <array>
 #include <cstdio>
 
@@ -1047,6 +1050,429 @@ void testFlagshipUiMaskSiCalloutAndReport()
     CHECK(!htmlBytes.contains("100%%"));
 }
 
+// ============================================================================
+// 10. Six-Protocol Standard NI TDMS Showcase Suite Generation & Auto-Decode Test
+// ============================================================================
+quint16 calcModbusCrc16Test(const QVector<quint8> &bytes)
+{
+    quint16 crc = 0xFFFFu;
+    for (quint8 b : bytes) {
+        crc ^= quint16(b);
+        for (int i = 0; i < 8; ++i)
+            crc = (crc & 1u) ? quint16((crc >> 1) ^ 0xA001u) : quint16(crc >> 1);
+    }
+    return crc;
+}
+
+bool writeProtocolShowcaseTdms(const QString &filePath,
+                               const QString &title,
+                               const QString &busKey,
+                               const QJsonObject &decodeCfg,
+                               double sampleRateHz,
+                               const QStringList &aliases,
+                               const QVector<QVector<double>> &physChs,
+                               const QVector<double> &vdivs,
+                               const QVector<double> &voffs)
+{
+    if (physChs.isEmpty() || physChs.first().isEmpty()) return false;
+    const int nCh = physChs.size();
+    const int nPts = physChs.first().size();
+
+    QVector<TdmsChannelDef> defs;
+    QVector<QVector<qint16>> rawBufs(nCh);
+    QVector<const qint16 *> rawPtrs;
+    defs.reserve(nCh);
+    rawPtrs.reserve(nCh);
+
+    for (int c = 0; c < nCh; ++c) {
+        double maxAbs = 1.0;
+        for (double v : physChs.at(c))
+            maxAbs = qMax(maxAbs, std::fabs(v));
+        const double rangeV = (maxAbs <= 4.5) ? 5.0 : 10.0;
+        const double slope = rangeV / 32768.0;
+
+        rawBufs[c].resize(nPts);
+        for (int i = 0; i < nPts; ++i)
+            rawBufs[c][i] = qint16(qBound(-32767.0, std::round(physChs.at(c).at(i) / slope), 32767.0));
+        rawPtrs.append(rawBufs[c].constData());
+
+        TdmsChannelDef def;
+        def.name = QStringLiteral("CH%1").arg(c);
+        def.unitString = QStringLiteral("V");
+        def.sampleType = TdmsSampleType::Int16;
+        def.sampleRateHz = sampleRateHz;
+        def.scaleVPerLsb = slope;
+        def.offsetV = 0.0;
+        def.applyNiLinearScale = true;
+        def.extraProps.append(TdmsProperty::fromInt32(QStringLiteral("channel_index"), c));
+        def.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("range_vpp"), rangeV));
+        def.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("probe"), 1.0));
+        def.extraProps.append(TdmsProperty::fromUInt32(QStringLiteral("card_range"), 0u));
+        if (c < aliases.size() && !aliases.at(c).isEmpty())
+            def.extraProps.append(TdmsProperty::fromString(QStringLiteral("channel_alias"), aliases.at(c)));
+        if (c < vdivs.size() && vdivs.at(c) > 0.0)
+            def.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("wd_display_vdiv"), vdivs.at(c)));
+        if (c < voffs.size())
+            def.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("wd_display_offset_v"), voffs.at(c)));
+        defs.append(def);
+    }
+
+    TdmsFileMeta meta;
+    meta.title = title;
+    meta.author = QStringLiteral("WDScope V4 Protocol Showcase");
+    meta.boardModel = (sampleRateHz > 1000000.0) ? QStringLiteral("WD7104") : QStringLiteral("WD6522");
+    meta.extraProps.append(TdmsProperty::fromString(QStringLiteral("wd_decode_bus"), busKey));
+    meta.extraProps.append(TdmsProperty::fromString(
+        QStringLiteral("wd_decode_json"),
+        QString::fromUtf8(QJsonDocument(decodeCfg).toJson(QJsonDocument::Compact))));
+
+    TdmsWriter writer;
+    QString err;
+    if (!writer.open(filePath, meta, QStringLiteral("Waveforms"), defs, &err)) return false;
+    if (!writer.writeInt16Segment(rawPtrs, quint64(nPts), &err)) return false;
+    return writer.close(&err);
+}
+
+void testAndGenerateSixProtocolTdmsShowcase()
+{
+    std::printf("--- 10. Six-Protocol NI TDMS Showcase Suite Generation & Auto-Decode Round-Trip ---\n");
+    QTemporaryDir tmp;
+    CHECK(tmp.isValid());
+    const QString envOut = qEnvironmentVariable("GENERATE_PROTOCOL_SAMPLES_DIR").trimmed();
+    const QString outDir = envOut.isEmpty() ? tmp.path() : envOut;
+    QDir().mkpath(outDir);
+
+    // 1) 01_UART_ModbusRTU_115200.tdms (2 MSa/s)
+    const QString fUart = QDir(outDir).filePath(QStringLiteral("01_UART_ModbusRTU_115200.tdms"));
+    {
+        const double sr = 2000000.0;
+        const double spb = sr / 115200.0;
+        QVector<double> tx;
+        auto pushIdleUs = [&](double us) {
+            const int n = qMax(4, int(std::lround(us * 1e-6 * sr)));
+            for (int i = 0; i < n; ++i) tx.append(3.3);
+        };
+        auto pushPacket = [&](QVector<quint8> pdu, bool badCrc) {
+            quint16 crc = calcModbusCrc16Test(pdu);
+            if (badCrc) crc ^= 0xFFFFu;
+            pdu.append(quint8(crc & 0xFFu));
+            pdu.append(quint8((crc >> 8) & 0xFFu));
+            double acc = double(tx.size());
+            auto pushBit = [&](bool hi) {
+                acc += spb;
+                const int target = int(std::lround(acc));
+                while (tx.size() < target) tx.append(hi ? 3.3 : 0.0);
+            };
+            for (quint8 byte : pdu) {
+                pushBit(false); // start
+                for (int b = 0; b < 8; ++b) pushBit(((byte >> b) & 1u) != 0);
+                pushBit(true);  // stop
+                pushBit(true);  // 1-bit inter-char margin
+            }
+            pushIdleUs(600.0); // > 3.5 char Modbus RTU silent gap
+        };
+        pushIdleUs(300.0);
+        pushPacket({0x01, 0x03, 0x00, 0x10, 0x00, 0x02}, false);               // Read Holding Regs 0x0010..0x0011
+        pushPacket({0x01, 0x03, 0x04, 0x09, 0xC4, 0x01, 0xF4}, false);         // Resp: [2500, 500]
+        pushPacket({0x01, 0x06, 0x00, 0x20, 0x03, 0xE8}, false);               // Write Single Reg 0x0020 = 1000
+        pushPacket({0x01, 0x06, 0x00, 0x20, 0x03, 0xE8}, false);               // Echo Resp
+        pushPacket({0x02, 0x03, 0x00, 0x00, 0x00, 0x01}, /*badCrc=*/true);     // Injected CRC16 Error
+
+        QJsonObject cfg;
+        cfg.insert(QStringLiteral("protocol"), 0);
+        cfg.insert(QStringLiteral("chA"), 0);
+        cfg.insert(QStringLiteral("baudRate"), 115200);
+        cfg.insert(QStringLiteral("dataBits"), 8);
+        cfg.insert(QStringLiteral("parity"), 0);
+        cfg.insert(QStringLiteral("stopBits"), 1.0);
+        cfg.insert(QStringLiteral("thresholdV"), 1.65);
+        cfg.insert(QStringLiteral("packetGapChars"), 3.5);
+        cfg.insert(QStringLiteral("decodeModbusRtu"), true);
+        CHECK(writeProtocolShowcaseTdms(fUart, QStringLiteral("UART / Modbus RTU 115200 bps"),
+                                        QStringLiteral("serial"), cfg, sr,
+                                        {QStringLiteral("Modbus_UART")}, {tx}, {1.0}, {-1.5}));
+    }
+
+    // 2) 02_SPI_4Wire_Mode0_1MHz.tdms (10 MSa/s, 4 stacked lanes)
+    const QString fSpi = QDir(outDir).filePath(QStringLiteral("02_SPI_4Wire_Mode0_1MHz.tdms"));
+    {
+        const double sr = 10000000.0;
+        const int halfClk = 5; // 1 MHz SCLK @ 10 MSa/s
+        QVector<double> sclk, mosi, miso, csn;
+        auto pushState = [&](bool clk, bool mo, bool mi, bool cs, int n) {
+            for (int i = 0; i < n; ++i) {
+                sclk.append(clk ? 3.3 : 0.0);
+                mosi.append(mo ? 3.3 : 0.0);
+                miso.append(mi ? 3.3 : 0.0);
+                csn.append(cs ? 3.3 : 0.0);
+            }
+        };
+        auto pushTx = [&](const QVector<quint8> &txB, const QVector<quint8> &rxB) {
+            pushState(false, false, false, false, halfClk * 3); // CS# assert setup
+            const int len = qMin(txB.size(), rxB.size());
+            for (int i = 0; i < len; ++i) {
+                for (int b = 7; b >= 0; --b) {
+                    const bool mo = ((txB[i] >> b) & 1u) != 0;
+                    const bool mi = ((rxB[i] >> b) & 1u) != 0;
+                    pushState(false, mo, mi, false, halfClk);
+                    pushState(true,  mo, mi, false, halfClk);
+                }
+                pushState(false, false, false, false, halfClk * 2);
+            }
+            pushState(false, false, false, true, halfClk * 14); // CS# deassert idle
+        };
+        pushState(false, false, false, true, halfClk * 12);
+        pushTx({0x9F, 0x00, 0x00, 0x00}, {0xFF, 0xEF, 0x40, 0x18});             // Read JEDEC Flash ID
+        pushTx({0x02, 0x00, 0x10, 0xA5, 0x5A, 0x3C}, {0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00}); // Page Write
+        pushTx({0x05, 0x00}, {0xFF, 0x01});                                     // Read Status Reg (BUSY=1)
+
+        QJsonObject cfg;
+        cfg.insert(QStringLiteral("sclkCh"), 0);
+        cfg.insert(QStringLiteral("mosiCh"), 1);
+        cfg.insert(QStringLiteral("misoCh"), 2);
+        cfg.insert(QStringLiteral("csCh"), 3);
+        cfg.insert(QStringLiteral("cpol"), 0);
+        cfg.insert(QStringLiteral("cpha"), 0);
+        cfg.insert(QStringLiteral("wordBits"), 8);
+        cfg.insert(QStringLiteral("bitOrder"), 1); // MSB First
+        cfg.insert(QStringLiteral("csActiveLow"), true);
+        cfg.insert(QStringLiteral("thresholdV"), 1.65);
+        CHECK(writeProtocolShowcaseTdms(
+            fSpi, QStringLiteral("SPI 4-Wire Mode 0 1 MHz"), QStringLiteral("spi"), cfg, sr,
+            {QStringLiteral("SPI_SCLK"), QStringLiteral("SPI_MOSI"), QStringLiteral("SPI_MISO"), QStringLiteral("SPI_CS#")},
+            {sclk, mosi, miso, csn},
+            {3.5, 3.5, 3.5, 3.5},
+            {6.0, 1.5, -3.0, -7.5}));
+    }
+
+    // 3) 03_I2C_100kHz_7bit_10bit_NACK.tdms (2 MSa/s, 2 stacked lanes)
+    const QString fI2c = QDir(outDir).filePath(QStringLiteral("03_I2C_100kHz_7bit_10bit_NACK.tdms"));
+    {
+        const double sr = 2000000.0;
+        QVector<BusProtocolDecoders::I2cSynthTx> txs;
+        BusProtocolDecoders::I2cSynthTx t1;
+        t1.address = 0x50; t1.isRead = false; t1.data = {0x00, 0x20}; t1.repeatedStartAfter = true;
+        txs.append(t1);
+        BusProtocolDecoders::I2cSynthTx t2;
+        t2.address = 0x50; t2.isRead = true; t2.data = {0x48, 0x65, 0x6C, 0x6C};
+        txs.append(t2);
+        BusProtocolDecoders::I2cSynthTx t3;
+        t3.address = 0x1A5; t3.is10Bit = true; t3.isRead = false; t3.data = {0x0F, 0xFF};
+        txs.append(t3);
+        BusProtocolDecoders::I2cSynthTx t4;
+        t4.address = 0x77; t4.isRead = false; t4.nackAddress = true; // Missing slave NACK error
+        txs.append(t4);
+
+        QVector<double> scl, sda;
+        BusProtocolDecoders::synthesizeI2cWaveform(txs, 100000.0, sr, scl, sda, 3.3, 0.0);
+
+        QJsonObject cfg;
+        cfg.insert(QStringLiteral("sclCh"), 0);
+        cfg.insert(QStringLiteral("sdaCh"), 1);
+        cfg.insert(QStringLiteral("sclThreshV"), 1.65);
+        cfg.insert(QStringLiteral("sdaThreshV"), 1.65);
+        cfg.insert(QStringLiteral("hysteresisV"), 0.20);
+        CHECK(writeProtocolShowcaseTdms(
+            fI2c, QStringLiteral("I2C 100 kHz (7-bit + ReSTART + 10-bit + NACK)"), QStringLiteral("i2c"), cfg, sr,
+            {QStringLiteral("I2C_SCL"), QStringLiteral("I2C_SDA")},
+            {scl, sda}, {2.5, 2.5}, {3.0, -4.5}));
+    }
+
+    // 4) 04_CAN_500kbps_Std_Ext_DBC.tdms + 04_CAN_Vehicle_Signals.dbc (5 MSa/s)
+    const QString fCan = QDir(outDir).filePath(QStringLiteral("04_CAN_500kbps_Std_Ext_DBC.tdms"));
+    const QString fDbc = QDir(outDir).filePath(QStringLiteral("04_CAN_Vehicle_Signals.dbc"));
+    {
+        QFile dbcFile(fDbc);
+        CHECK(dbcFile.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text));
+        dbcFile.write(
+            "VERSION \"1.0\"\n\n"
+            "BO_ 291 EngineStatus: 4 ECU_Engine\n"
+            " SG_ EngineRPM : 0|16@1+ (0.25,0) [0|8000] \"rpm\" Vector__XXX\n"
+            " SG_ CoolantTemp : 16|8@1+ (1,-40) [-40|215] \"degC\" Vector__XXX\n"
+            " SG_ ThrottlePos : 24|8@1+ (0.4,0) [0|100] \"%\" Vector__XXX\n\n"
+            "BO_ 2566844672 CCVS1_VehicleSpeed: 4 ECU_Vehicle\n"
+            " SG_ WheelSpeed : 8|16@1+ (0.00390625,0) [0|250] \"km/h\" Vector__XXX\n"
+        );
+        dbcFile.close();
+
+        const double sr = 5000000.0;
+        QVector<BusProtocolDecoders::CanSynthFrame> frames;
+        // 0x123 (291): RPM=2450 (9800=0x2648 LE -> 48 26), Temp=88C (128=0x80), Throttle=36% (90=0x5A)
+        BusProtocolDecoders::CanSynthFrame f1;
+        f1.id = 0x123; f1.extended = false; f1.data = {0x48, 0x26, 0x80, 0x5A};
+        frames.append(f1);
+        // 0x18FEF100 (Ext 29-bit -> DBC ID 0x80000000 | 0x18FEF100 = 2566844672): Speed=96.5 km/h (24704=0x6080 LE at byte 1..2)
+        BusProtocolDecoders::CanSynthFrame f2;
+        f2.id = 0x18FEF100u; f2.extended = true; f2.data = {0x00, 0x80, 0x60, 0x00};
+        frames.append(f2);
+        // Remote frame RTR
+        BusProtocolDecoders::CanSynthFrame f3;
+        f3.id = 0x321; f3.rtr = true; f3.dlc = 4;
+        frames.append(f3);
+        // Injected CRC15 Error frame
+        BusProtocolDecoders::CanSynthFrame f4;
+        f4.id = 0x555; f4.data = {0xDE, 0xAD}; f4.corruptCrc = true;
+        frames.append(f4);
+
+        QVector<double> canH, canL;
+        BusProtocolDecoders::synthesizeCanWaveform(frames, 500000, sr, true, canH, canL);
+
+        QJsonObject cfg;
+        cfg.insert(QStringLiteral("differential"), true);
+        cfg.insert(QStringLiteral("chA"), 0);
+        cfg.insert(QStringLiteral("chB"), 1);
+        cfg.insert(QStringLiteral("bitrate"), 500000);
+        cfg.insert(QStringLiteral("samplePointPct"), 75.0);
+        cfg.insert(QStringLiteral("thresholdV"), 0.90);
+        cfg.insert(QStringLiteral("hysteresisV"), 0.20);
+        cfg.insert(QStringLiteral("invertLogic"), true);
+        cfg.insert(QStringLiteral("enableDbc"), true);
+        cfg.insert(QStringLiteral("dbcFileName"), QStringLiteral("04_CAN_Vehicle_Signals.dbc"));
+        CHECK(writeProtocolShowcaseTdms(
+            fCan, QStringLiteral("CAN 2.0A/2.0B 500 kbps + Vector DBC"), QStringLiteral("can"), cfg, sr,
+            {QStringLiteral("CAN_H"), QStringLiteral("CAN_L")},
+            {canH, canL}, {1.0, 1.0}, {-1.0, -4.0}));
+    }
+
+    // 5) 05_ARINC429_100kbps_Avionics_BNR.tdms (2 MSa/s)
+    const QString fA429 = QDir(outDir).filePath(QStringLiteral("05_ARINC429_100kbps_Avionics_BNR.tdms"));
+    {
+        const double sr = 2000000.0;
+        QVector<BusProtocolDecoders::Arinc429WordSpec> words;
+        words.append({0203, 0, 35000u, 3, true, false}); // Baro Altitude
+        words.append({0206, 0, 280u,   3, true, false}); // Computed Airspeed
+        words.append({0205, 0, 785u,   3, true, false}); // Mach
+        words.append({0324, 0, 1240u,  3, true, false}); // Pitch Angle
+        words.append({0312, 1, 450u,   3, true, true});  // Ground Speed with Odd-Parity Error!
+
+        QVector<double> chA, chB;
+        BusProtocolDecoders::synthesizeArinc429Waveform(words, 100000, sr, true, chA, chB);
+
+        QJsonObject cfg;
+        cfg.insert(QStringLiteral("differential"), true);
+        cfg.insert(QStringLiteral("chA"), 0);
+        cfg.insert(QStringLiteral("chB"), 1);
+        cfg.insert(QStringLiteral("bitrate"), 100000);
+        cfg.insert(QStringLiteral("highThreshV"), 3.0);
+        cfg.insert(QStringLiteral("lowThreshV"), -3.0);
+        cfg.insert(QStringLiteral("hysteresisV"), 0.5);
+        cfg.insert(QStringLiteral("oddParity"), true);
+        cfg.insert(QStringLiteral("decodeEngineeringUnits"), true);
+        CHECK(writeProtocolShowcaseTdms(
+            fA429, QStringLiteral("ARINC 429 100 kbps Avionics BNR"), QStringLiteral("arinc429"), cfg, sr,
+            {QStringLiteral("A429_A(+)"), QStringLiteral("A429_B(-)")},
+            {chA, chB}, {5.0, 5.0}, {7.5, -7.5}));
+    }
+
+    // 6) 06_MIL_STD_1553B_1Mbps_BC_RT.tdms (20 MSa/s)
+    const QString f1553 = QDir(outDir).filePath(QStringLiteral("06_MIL_STD_1553B_1Mbps_BC_RT.tdms"));
+    {
+        const double sr = 20000000.0;
+        using BusProtocolDecoders::Mil1553WordKind;
+        using BusProtocolDecoders::Mil1553WordSpec;
+        using BusProtocolDecoders::packMil1553Command;
+        QVector<Mil1553WordSpec> words;
+        // Tx 1: BC -> RT5 Receive 2 words, normal 6.0 us RT5 Status response
+        words.append({Mil1553WordKind::Command, packMil1553Command(5, false, 2, 2), false, false, 0.0});
+        words.append({Mil1553WordKind::Data,    0x1234u, false, false, 0.0});
+        words.append({Mil1553WordKind::Data,    0x5678u, false, false, 6.0});
+        words.append({Mil1553WordKind::Status,  quint16(5u << 11), false, false, 24.0});
+        // Tx 2: BC <- RT12 Transmit 2 words, normal 6.5 us RT12 Status + Data
+        words.append({Mil1553WordKind::Command, packMil1553Command(12, true, 4, 2), false, false, 6.5});
+        words.append({Mil1553WordKind::Status,  quint16(12u << 11), false, false, 0.0});
+        words.append({Mil1553WordKind::Data,    0xCAFEu, false, false, 0.0});
+        words.append({Mil1553WordKind::Data,    0xBEEFu, false, false, 24.0});
+        // Tx 3: BC -> RT9 Receive 1 word, 16.0 us RT9 Response Timeout (>12 us spec limit!)
+        words.append({Mil1553WordKind::Command, packMil1553Command(9, false, 1, 1), false, false, 0.0});
+        words.append({Mil1553WordKind::Data,    0xABCDu, false, false, 16.0});
+        words.append({Mil1553WordKind::Status,  quint16(9u << 11), false, false, 24.0});
+        // Injected Parity Error Command
+        words.append({Mil1553WordKind::Command, packMil1553Command(3, true, 1, 1), true, false, 10.0});
+
+        QVector<double> busP, busN;
+        BusProtocolDecoders::synthesizeMil1553Waveform(words, 1000000, sr, true, busP, busN);
+
+        QJsonObject cfg;
+        cfg.insert(QStringLiteral("differential"), true);
+        cfg.insert(QStringLiteral("chA"), 0);
+        cfg.insert(QStringLiteral("chB"), 1);
+        cfg.insert(QStringLiteral("bitrate"), 1000000);
+        cfg.insert(QStringLiteral("highThreshV"), 2.0);
+        cfg.insert(QStringLiteral("lowThreshV"), -2.0);
+        cfg.insert(QStringLiteral("hysteresisV"), 0.3);
+        cfg.insert(QStringLiteral("checkTransactionRules"), true);
+        CHECK(writeProtocolShowcaseTdms(
+            f1553, QStringLiteral("MIL-STD-1553B 1 Mbps BC-RT Transaction & Timing Audit"),
+            QStringLiteral("mil1553"), cfg, sr,
+            {QStringLiteral("1553B_BusA(+)"), QStringLiteral("1553B_BusA(-)")},
+            {busP, busN}, {4.0, 4.0}, {6.0, -6.0}));
+    }
+
+    if (!envOut.isEmpty()) {
+        QFile readme(QDir(outDir).filePath(QStringLiteral("README_协议波形使用说明.txt")));
+        if (readme.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            readme.write(
+                "6 大工业/车载/航电总线标准 NI TDMS 测试波形包\n"
+                "============================================================\n"
+                "使用方法（零手动配置，一键打开自动解码）：\n"
+                "  1. 打开「加固型分布式存储示波器.exe」或「加固型存储示波器_本机直连版.exe」\n"
+                "  2. 点击顶部菜单「文件 -> 打开波形/记录回放...」（或快捷键 Ctrl+O）\n"
+                "  3. 选择本目录下任意一个 .tdms 波形文件：\n"
+                "     - 01_UART_ModbusRTU_115200.tdms      : Modbus RTU 0x03/0x06 读写寄存器帧 + 1 帧 CRC16 错误\n"
+                "     - 02_SPI_4Wire_Mode0_1MHz.tdms       : 四线 SPI (SCLK/MOSI/MISO/CS#) Flash ID 与页写入事务\n"
+                "     - 03_I2C_100kHz_7bit_10bit_NACK.tdms : I2C 7-bit 复合读写(ReSTART) + 10-bit 寻址 + 1 帧地址 NACK\n"
+                "     - 04_CAN_500kbps_Std_Ext_DBC.tdms    : CAN 2.0A/2.0B + 同目录 04_CAN_Vehicle_Signals.dbc 转速/水温/车速解包 + 1 帧 CRC15 错误\n"
+                "     - 05_ARINC429_100kbps_Avionics_BNR.tdms : ARINC 429 双极性归零码 + 气压高度/空速/马赫/俯仰角工程量 + 1 帧奇偶错误\n"
+                "     - 06_MIL_STD_1553B_1Mbps_BC_RT.tdms  : 1553B 曼彻斯特 II + BC<->RT 6us 正常响应 / 16us 超时审计 + 1 帧奇偶错误\n"
+                "  4. 打开后软件会自动分离多通道轨道、自动弹出对应协议解码面板并在波形上叠加彩色字段气泡；\n"
+                "     单击底部解码表任意一行（或勾选「仅错误」），波形会自动居中放大到该帧比特跳变位置。\n"
+            );
+            readme.close();
+        }
+    }
+
+    // End-to-end verification: open all 6 TDMS files in MainWindow and verify auto-decode rows > 0!
+    auto *backend = new LocalPcieBackend(nullptr);
+    backend->setLocalStorageRoot(tmp.path());
+    backend->setCustomBoardProbe([]() { return LocalBoardProbeResult{}; });
+    MainWindow win(nullptr, MainWindow::Edition::LocalPcie, backend);
+    win.resize(1480, 880);
+
+    auto waitRows = [&](ProtocolBusKind expectedBus, int minRows) -> bool {
+        QElapsedTimer et;
+        et.start();
+        while (et.elapsed() < 2500) {
+            QApplication::processEvents();
+            auto *pc = win.protocolController();
+            auto *pp = win.replayProtocolPanel();
+            auto *m = (pp && pp->tableView()) ? pp->tableView()->model() : nullptr;
+            if (pc && pc->activeBus() == expectedBus && m && m->rowCount() >= minRows)
+                return true;
+            QThread::msleep(15);
+        }
+        return false;
+    };
+
+    QString err;
+    CHECK(win.openReplayFile(fUart, &err));
+    CHECK(waitRows(ProtocolBusKind::Serial, 5));
+
+    CHECK(win.openReplayFile(fSpi, &err));
+    CHECK(waitRows(ProtocolBusKind::Spi, 3));
+
+    CHECK(win.openReplayFile(fI2c, &err));
+    CHECK(waitRows(ProtocolBusKind::I2c, 4));
+
+    CHECK(win.openReplayFile(fCan, &err));
+    CHECK(waitRows(ProtocolBusKind::Can, 4));
+
+    CHECK(win.openReplayFile(fA429, &err));
+    CHECK(waitRows(ProtocolBusKind::Arinc429, 5));
+
+    CHECK(win.openReplayFile(f1553, &err));
+    CHECK(waitRows(ProtocolBusKind::Mil1553, 12));
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1065,6 +1491,7 @@ int main(int argc, char **argv)
     testOutOfCoreWddecMonitorSoftTriggerAndNyquist();
     testMainWindowTdmsAndJsonPresetRoundTrip();
     testFlagshipUiMaskSiCalloutAndReport();
+    testAndGenerateSixProtocolTdmsShowcase();
 
     std::printf("\n========================================\n");
     std::printf("Bus Decoders Tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

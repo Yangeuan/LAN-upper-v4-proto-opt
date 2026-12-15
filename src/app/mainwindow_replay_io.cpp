@@ -19,6 +19,7 @@
 #include "toast_notification.h"
 #include "voltageconverter.h"
 #include "waveformwidget.h"
+#include "workspace_preset_io.h"
 
 #include <QComboBox>
 #include <QDateTime>
@@ -29,6 +30,8 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QMessageBox>
 #include <QPainter>
@@ -83,6 +86,8 @@ struct ExportChannelSnap {
     ChannelConditionParams cparams;
     AcqProcessMode procMode = AcqProcessMode::Sample;
     double sampleRate = 0.0;
+    double displayVoltPerDiv = 0.0;
+    double displayOffsetV = 0.0;
     bool hasGlobalMean = false;
     double globalMeanCode = 0.0;
 
@@ -127,6 +132,8 @@ QVector<ExportChannelSnap> snapshotChannelsForExport(const WaveformModel *model,
         snap.alias = cd.alias.trimmed();
         snap.unit = cd.unit.isEmpty() ? QStringLiteral("V") : cd.unit;
         snap.procMode = model->acqProcessMode();
+        snap.displayVoltPerDiv = cd.displayVoltPerDiv;
+        snap.displayOffsetV = cd.displayOffsetV;
 
         if (completed.received && (completed.mask & (1u << ch))) {
             snap.sampleRate = completed.sampleRate > 0 ? double(completed.sampleRate) : cd.sampleRate;
@@ -445,6 +452,91 @@ QString writeCsvSnapsStreamed(const QString &filePath,
         return file.errorString();
     return {};
 }
+QVector<TdmsProperty> buildProtocolTdmsRootProps(const ProtocolDecodeController *pc, bool dockOpen)
+{
+    QVector<TdmsProperty> props;
+    if (!pc || !dockOpen || !pc->isActiveBusEnabled()) return props;
+
+    QString busKey;
+    QJsonObject cfgObj;
+    switch (pc->activeBus()) {
+    case ProtocolBusKind::Serial:
+        busKey = QStringLiteral("serial");
+        cfgObj = WorkspacePresetIo::serialConfigToJson(pc->config(), true);
+        cfgObj.insert(QStringLiteral("decodeModbusRtu"), pc->config().decodeModbusRtu);
+        break;
+    case ProtocolBusKind::Spi:
+        busKey = QStringLiteral("spi");
+        cfgObj = WorkspacePresetIo::spiConfigToJson(pc->spiConfig());
+        break;
+    case ProtocolBusKind::I2c: {
+        busKey = QStringLiteral("i2c");
+        const auto &c = pc->i2cConfig();
+        cfgObj.insert(QStringLiteral("sclCh"), c.sclCh);
+        cfgObj.insert(QStringLiteral("sdaCh"), c.sdaCh);
+        cfgObj.insert(QStringLiteral("sclThreshV"), c.sclThreshV);
+        cfgObj.insert(QStringLiteral("sdaThreshV"), c.sdaThreshV);
+        cfgObj.insert(QStringLiteral("hysteresisV"), c.hysteresisV);
+        cfgObj.insert(QStringLiteral("includeRwInAddress"), c.includeRwInAddress);
+        cfgObj.insert(QStringLiteral("radix"), int(c.radix));
+        break;
+    }
+    case ProtocolBusKind::Can: {
+        busKey = QStringLiteral("can");
+        const auto &c = pc->canConfig();
+        cfgObj.insert(QStringLiteral("differential"), c.differential);
+        cfgObj.insert(QStringLiteral("chA"), c.chA);
+        cfgObj.insert(QStringLiteral("chB"), c.chB);
+        cfgObj.insert(QStringLiteral("bitrate"), c.bitrate);
+        cfgObj.insert(QStringLiteral("samplePointPct"), c.samplePointPct);
+        cfgObj.insert(QStringLiteral("thresholdV"), c.thresholdV);
+        cfgObj.insert(QStringLiteral("hysteresisV"), c.hysteresisV);
+        cfgObj.insert(QStringLiteral("invertLogic"), c.invertLogic);
+        cfgObj.insert(QStringLiteral("enableDbc"), c.enableDbc);
+        if (!c.dbcFilePath.trimmed().isEmpty())
+            cfgObj.insert(QStringLiteral("dbcFileName"), QFileInfo(c.dbcFilePath).fileName());
+        cfgObj.insert(QStringLiteral("radix"), int(c.radix));
+        break;
+    }
+    case ProtocolBusKind::Arinc429: {
+        busKey = QStringLiteral("arinc429");
+        const auto &c = pc->arinc429Config();
+        cfgObj.insert(QStringLiteral("differential"), c.differential);
+        cfgObj.insert(QStringLiteral("chA"), c.chA);
+        cfgObj.insert(QStringLiteral("chB"), c.chB);
+        cfgObj.insert(QStringLiteral("bitrate"), c.bitrate);
+        cfgObj.insert(QStringLiteral("highThreshV"), c.highThreshV);
+        cfgObj.insert(QStringLiteral("lowThreshV"), c.lowThreshV);
+        cfgObj.insert(QStringLiteral("hysteresisV"), c.hysteresisV);
+        cfgObj.insert(QStringLiteral("oddParity"), c.oddParity);
+        cfgObj.insert(QStringLiteral("decodeEngineeringUnits"), c.decodeEngineeringUnits);
+        cfgObj.insert(QStringLiteral("radix"), int(c.radix));
+        break;
+    }
+    case ProtocolBusKind::Mil1553: {
+        busKey = QStringLiteral("mil1553");
+        const auto &c = pc->mil1553Config();
+        cfgObj.insert(QStringLiteral("differential"), c.differential);
+        cfgObj.insert(QStringLiteral("chA"), c.chA);
+        cfgObj.insert(QStringLiteral("chB"), c.chB);
+        cfgObj.insert(QStringLiteral("bitrate"), c.bitrate);
+        cfgObj.insert(QStringLiteral("highThreshV"), c.highThreshV);
+        cfgObj.insert(QStringLiteral("lowThreshV"), c.lowThreshV);
+        cfgObj.insert(QStringLiteral("hysteresisV"), c.hysteresisV);
+        cfgObj.insert(QStringLiteral("checkTransactionRules"), c.checkTransactionRules);
+        cfgObj.insert(QStringLiteral("radix"), int(c.radix));
+        break;
+    }
+    }
+    if (!busKey.isEmpty()) {
+        props.append(TdmsProperty::fromString(QStringLiteral("wd_decode_bus"), busKey));
+        props.append(TdmsProperty::fromString(
+            QStringLiteral("wd_decode_json"),
+            QString::fromUtf8(QJsonDocument(cfgObj).toJson(QJsonDocument::Compact))));
+    }
+    return props;
+}
+
 QString writeTdmsSnaps(const QString &path,
                        const QVector<ExportChannelSnap> &snaps,
                        int commonCount,
@@ -454,7 +546,8 @@ QString writeTdmsSnaps(const QString &path,
                        double t0Point,
                        const QString &boardModel,
                        const std::atomic_bool *cancel,
-                       const std::function<void(int)> &onPercent)
+                       const std::function<void(int)> &onPercent,
+                       const QVector<TdmsProperty> &extraRootProps = {})
 {
     const qint64 nowUtcNs = QDateTime::currentMSecsSinceEpoch() * 1000000LL;
     QVector<TdmsChannelDef> defs;
@@ -474,6 +567,9 @@ QString writeTdmsSnaps(const QString &path,
         def.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("range_vpp"), s.cparams.rangeVpp));
         def.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("probe"), s.cparams.probe));
         def.extraProps.append(TdmsProperty::fromUInt32(QStringLiteral("card_range"), quint32(s.cparams.cardRange)));
+        if (s.displayVoltPerDiv > 0.0)
+            def.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("wd_display_vdiv"), s.displayVoltPerDiv));
+        def.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("wd_display_offset_v"), s.displayOffsetV));
         if (!s.alias.isEmpty())
             def.extraProps.append(TdmsProperty::fromString(QStringLiteral("channel_alias"), s.alias));
 
@@ -503,6 +599,8 @@ QString writeTdmsSnaps(const QString &path,
         meta.extraProps.append(TdmsProperty::fromBool(QStringLiteral("trigger_channel_mode"), trigger.channelTrigger));
         meta.extraProps.append(TdmsProperty::fromUInt32(QStringLiteral("trigger_event"), quint32(trigger.event)));
     }
+    for (const TdmsProperty &rp : extraRootProps)
+        meta.extraProps.append(rp);
 
     QString error;
     if (!writer.open(path, meta, QStringLiteral("Waveforms"), defs, &error))
@@ -608,8 +706,10 @@ bool MainWindow::exportTdmsToFile(const QString &filePath, QString *errOut)
     }
     const QString boardModel = (connectedBoardId() == FRAME_BOARD_ID_WD7104)
         ? QStringLiteral("WD7104") : QStringLiteral("WD6522");
+    const QVector<TdmsProperty> protoProps =
+        buildProtocolTdmsRootProps(m_protocolController, m_protocolDock && !m_protocolDock->isHidden());
     const QString err = writeTdmsSnaps(filePath, snaps, commonCount, allInt16,
-                                       hasTrigger, trig, t0Point, boardModel, nullptr, {});
+                                       hasTrigger, trig, t0Point, boardModel, nullptr, {}, protoProps);
     if (!err.isEmpty()) {
         if (errOut) *errOut = err;
         return false;
@@ -722,15 +822,17 @@ void MainWindow::exportTdms()
     QEventLoop loop;
     connect(&watcher, &QFutureWatcher<QString>::finished, &loop, &QEventLoop::quit);
 
+    const QVector<TdmsProperty> protoProps =
+        buildProtocolTdmsRootProps(m_protocolController, m_protocolDock && !m_protocolDock->isHidden());
     watcher.setFuture(QtConcurrent::run(ScopeThreadPools::backgroundIoPool(),
-        [path, snaps, commonCount, allInt16, hasTrigger, trig, t0Point, boardModel, cancel, dlgPtr]() -> QString {
+        [path, snaps, commonCount, allInt16, hasTrigger, trig, t0Point, boardModel, cancel, dlgPtr, protoProps]() -> QString {
             return writeTdmsSnaps(path, snaps, commonCount, allInt16, hasTrigger, trig, t0Point, boardModel,
                                   cancel.get(), [dlgPtr](int pct) {
                 if (!dlgPtr) return;
                 QMetaObject::invokeMethod(dlgPtr, [dlgPtr, pct]() {
                     if (dlgPtr) dlgPtr->setValue(pct);
                 }, Qt::QueuedConnection);
-            });
+            }, protoProps);
         }));
     loop.exec();
     dlg.close();
@@ -1285,6 +1387,16 @@ bool MainWindow::enterTdmsReplayMode(const QString &filePath, QString *errOut)
 
         cd.displayVoltPerDiv = pickNiceVoltPerDiv(maxAbs);
         cd.displayOffsetV = 0.0;
+        if (src.properties.contains(QStringLiteral("wd_display_vdiv"))) {
+            const double savedVdiv = src.properties.value(QStringLiteral("wd_display_vdiv")).doubleValue;
+            if (std::isfinite(savedVdiv) && savedVdiv > 0.0)
+                cd.displayVoltPerDiv = qBound(0.001, savedVdiv, 10000.0);
+        }
+        if (src.properties.contains(QStringLiteral("wd_display_offset_v"))) {
+            const double savedOff = src.properties.value(QStringLiteral("wd_display_offset_v")).doubleValue;
+            if (std::isfinite(savedOff))
+                cd.displayOffsetV = savedOff;
+        }
         cd.offlineData = true;
         cd.enabled = true;
         cd.visible = true;
@@ -1336,6 +1448,122 @@ bool MainWindow::enterTdmsReplayMode(const QString &filePath, QString *errOut)
 
     m_replayModel->notifyDataArrived(chMask, 0, quint64(pointCount));
     m_stack->setCurrentWidget(m_replayPage);
+    if (m_protocolController)
+        m_protocolController->onReplayRecordChanged(QString(), 0ULL, 0u);
+
+    const QString decodeBusProp = tdms.rootProperties.contains(QStringLiteral("wd_decode_bus"))
+        ? tdms.rootProperties.value(QStringLiteral("wd_decode_bus")).stringValue.trimmed().toLower()
+        : tdms.errorBusKind.trimmed().toLower();
+    if (!decodeBusProp.isEmpty() && m_protocolController) {
+        const QJsonObject cfgObj = tdms.rootProperties.contains(QStringLiteral("wd_decode_json"))
+            ? QJsonDocument::fromJson(tdms.rootProperties.value(QStringLiteral("wd_decode_json")).stringValue.toUtf8()).object()
+            : QJsonObject();
+        DecodeBus targetBus = DecodeBus::Serial;
+        QString targetLabel = QStringLiteral("串口");
+        bool recognized = true;
+
+        if (decodeBusProp == QLatin1String("serial") || decodeBusProp == QLatin1String("uart")) {
+            targetBus = DecodeBus::Serial;
+            targetLabel = QStringLiteral("串口");
+            if (!cfgObj.isEmpty()) {
+                SerialDecoderConfig sc = WorkspacePresetIo::serialConfigFromJson(cfgObj, nullptr);
+                if (cfgObj.contains(QStringLiteral("decodeModbusRtu")))
+                    sc.decodeModbusRtu = cfgObj.value(QStringLiteral("decodeModbusRtu")).toBool(sc.decodeModbusRtu);
+                sc.enabled = true;
+                m_protocolController->setConfig(sc, true);
+            }
+        } else if (decodeBusProp == QLatin1String("spi")) {
+            targetBus = DecodeBus::Spi;
+            targetLabel = QStringLiteral("SPI");
+            if (!cfgObj.isEmpty()) {
+                SpiDecoderConfig sp = WorkspacePresetIo::spiConfigFromJson(cfgObj);
+                sp.enabled = true;
+                m_protocolController->setSpiConfig(sp, true);
+            }
+        } else if (decodeBusProp == QLatin1String("i2c")) {
+            targetBus = DecodeBus::I2c;
+            targetLabel = QStringLiteral("I²C");
+            if (!cfgObj.isEmpty()) {
+                I2cDecoderConfig ic = m_protocolController->i2cConfig();
+                ic.enabled = true;
+                ic.sclCh = cfgObj.value(QStringLiteral("sclCh")).toInt(ic.sclCh);
+                ic.sdaCh = cfgObj.value(QStringLiteral("sdaCh")).toInt(ic.sdaCh);
+                ic.sclThreshV = cfgObj.value(QStringLiteral("sclThreshV")).toDouble(ic.sclThreshV);
+                ic.sdaThreshV = cfgObj.value(QStringLiteral("sdaThreshV")).toDouble(ic.sdaThreshV);
+                ic.hysteresisV = cfgObj.value(QStringLiteral("hysteresisV")).toDouble(ic.hysteresisV);
+                ic.includeRwInAddress = cfgObj.value(QStringLiteral("includeRwInAddress")).toBool(ic.includeRwInAddress);
+                ic.showBusOverlay = true;
+                m_protocolController->setI2cConfig(ic, true);
+            }
+        } else if (decodeBusProp == QLatin1String("can")) {
+            targetBus = DecodeBus::Can;
+            targetLabel = QStringLiteral("CAN");
+            if (!cfgObj.isEmpty()) {
+                CanDecoderConfig cc = m_protocolController->canConfig();
+                cc.enabled = true;
+                cc.differential = cfgObj.value(QStringLiteral("differential")).toBool(cc.differential);
+                cc.chA = cfgObj.value(QStringLiteral("chA")).toInt(cc.chA);
+                cc.chB = cfgObj.value(QStringLiteral("chB")).toInt(cc.chB);
+                cc.bitrate = cfgObj.value(QStringLiteral("bitrate")).toInt(cc.bitrate);
+                cc.samplePointPct = cfgObj.value(QStringLiteral("samplePointPct")).toDouble(cc.samplePointPct);
+                cc.thresholdV = cfgObj.value(QStringLiteral("thresholdV")).toDouble(cc.thresholdV);
+                cc.hysteresisV = cfgObj.value(QStringLiteral("hysteresisV")).toDouble(cc.hysteresisV);
+                cc.invertLogic = cfgObj.value(QStringLiteral("invertLogic")).toBool(cc.invertLogic);
+                cc.enableDbc = cfgObj.value(QStringLiteral("enableDbc")).toBool(cc.enableDbc);
+                const QString dbcName = cfgObj.value(QStringLiteral("dbcFileName")).toString().trimmed();
+                if (!dbcName.isEmpty()) {
+                    const QString siblingDbc = QFileInfo(filePath).dir().filePath(dbcName);
+                    if (QFileInfo::exists(siblingDbc))
+                        cc.dbcFilePath = siblingDbc;
+                }
+                cc.showBusOverlay = true;
+                m_protocolController->setCanConfig(cc, true);
+            }
+        } else if (decodeBusProp == QLatin1String("arinc429")) {
+            targetBus = DecodeBus::Arinc429;
+            targetLabel = QStringLiteral("ARINC 429");
+            if (!cfgObj.isEmpty()) {
+                Arinc429DecoderConfig ac = m_protocolController->arinc429Config();
+                ac.enabled = true;
+                ac.differential = cfgObj.value(QStringLiteral("differential")).toBool(ac.differential);
+                ac.chA = cfgObj.value(QStringLiteral("chA")).toInt(ac.chA);
+                ac.chB = cfgObj.value(QStringLiteral("chB")).toInt(ac.chB);
+                ac.bitrate = cfgObj.value(QStringLiteral("bitrate")).toInt(ac.bitrate);
+                ac.highThreshV = cfgObj.value(QStringLiteral("highThreshV")).toDouble(ac.highThreshV);
+                ac.lowThreshV = cfgObj.value(QStringLiteral("lowThreshV")).toDouble(ac.lowThreshV);
+                ac.hysteresisV = cfgObj.value(QStringLiteral("hysteresisV")).toDouble(ac.hysteresisV);
+                ac.oddParity = cfgObj.value(QStringLiteral("oddParity")).toBool(ac.oddParity);
+                ac.decodeEngineeringUnits = cfgObj.value(QStringLiteral("decodeEngineeringUnits")).toBool(ac.decodeEngineeringUnits);
+                ac.showBusOverlay = true;
+                m_protocolController->setArinc429Config(ac, true);
+            }
+        } else if (decodeBusProp == QLatin1String("mil1553") || decodeBusProp == QLatin1String("1553b")) {
+            targetBus = DecodeBus::Mil1553;
+            targetLabel = QStringLiteral("MIL-STD-1553B");
+            if (!cfgObj.isEmpty()) {
+                Mil1553DecoderConfig mc = m_protocolController->mil1553Config();
+                mc.enabled = true;
+                mc.differential = cfgObj.value(QStringLiteral("differential")).toBool(mc.differential);
+                mc.chA = cfgObj.value(QStringLiteral("chA")).toInt(mc.chA);
+                mc.chB = cfgObj.value(QStringLiteral("chB")).toInt(mc.chB);
+                mc.bitrate = cfgObj.value(QStringLiteral("bitrate")).toInt(mc.bitrate);
+                mc.highThreshV = cfgObj.value(QStringLiteral("highThreshV")).toDouble(mc.highThreshV);
+                mc.lowThreshV = cfgObj.value(QStringLiteral("lowThreshV")).toDouble(mc.lowThreshV);
+                mc.hysteresisV = cfgObj.value(QStringLiteral("hysteresisV")).toDouble(mc.hysteresisV);
+                mc.checkTransactionRules = cfgObj.value(QStringLiteral("checkTransactionRules")).toBool(mc.checkTransactionRules);
+                mc.showBusOverlay = true;
+                m_protocolController->setMil1553Config(mc, true);
+            }
+        } else {
+            recognized = false;
+        }
+
+        if (recognized)
+            selectDecodeBus(targetBus, targetLabel);
+    }
+    if (m_protocolController && m_protocolController->isActiveBusEnabled())
+        m_protocolController->scheduleDecode();
+
     updateAcquisitionControls();
     refreshFocusVerticalUi();
     refreshQuickBarHorizontalUi();
