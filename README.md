@@ -9,7 +9,7 @@
 - **三大工作模式**：
   - **示波模式**：连续流 / 定长触发采集、水平时基与位移、触发电平拖拽、单/双/四分屏、局部 Zoom、余晖与 X-Y 显示。
   - **存储模式**：连续录盘、多轮触发录盘（模式 3）、实时预览、磁盘容量（SMB / 本地 `QStorageInfo`）与预计可录时长监控、脱机录盘状态同步。
-  - **回放模式**：SMB/本地 v1/v2 记录目录与 CSV/TXT/BIN 异步加载、多级极值缩略渲染、多轮触发导航、绝对时间显示、CSV/TDMS/截图导出。
+  - **回放模式**：通用 **NI TDMS 2.0 (`.tdms`)** / **CSV (`.csv`)** 波形直接回放与导出、SMB/本地设备记录目录异步加载与多级极值缩略渲染、多轮触发导航、绝对时间显示、配置预设统一为 **`.json`**、截图导出 **`.png`**（底层静默兼容打开历史 `.bin`/`.raw`/`.wdcfg`）。
 - **分析与解码**：14 项自动测量、Welford 统计、双通道延时/相位、多组光标、数学通道 M1、FFT 频谱与电源品质分析、全 6 种工业/航电总线（UART/RS-232/485/422、SPI、I²C、CAN 2.0A/B、ARINC 429、MIL-STD-1553B）百 GB 分页 `.wddec` 外存协议解码、高阶应用层语义（Modbus RTU、CAN `.dbc` 物理信号、ARINC 429 BNR 航电工程量、1553B 消息字数与 RT `4~12µs` 响应审计）、奈奎斯特采样率实时护栏、7×24h 协议异常监控抓捕与“命中即停”软触发、连续性丢点自检。
 
 ## 目录结构
@@ -24,10 +24,10 @@
 | `src/local/` | 本机 PCIe 驱动加载器（`pcie_driver_loader`）、本地 v2 异步写盘器与 `LocalPcieBackend` |
 | `src/network/` | 协议帧定义 `frame_def.h`（与下位机/安卓版字节一致）、TCP/UDP 通信、设备发现与采集/存储控制器 |
 | `src/core/` | 无锁环形缓冲、32 通道数据模型、定标换算、AVX2/SSE2 SIMD、DSP 测量/FFT、光标模型 |
-| `src/storage/` | SMB/本地 v1/v2 记录异步读取、NI TDMS 2.0 导出、文件解析与回放浏览器 |
+| `src/storage/` | SMB/本地 v1/v2 记录异步读取、纯 C++ NI TDMS 2.0 读写（`tdms_writer`/`tdms_reader`）、文件解析与回放浏览器 |
 | `src/decode/` | 全 6 总线协议解码引擎、百 GB 分页 `.wddec` 外存存储、应用层协议解包（Modbus/DBC/BNR/1553B 事务）、7×24h 异常监控与软触发工作区 |
 | `src/ui/` | 波形画布、分屏容器、顶部快捷栏、通道/参数/测量/FFT/连接/连续性自检面板与工业深色主题 |
-| `tests/` | 自动化单元测试（`local_pcie_backend_test`、`protocol_engine_test`、`bus_decoders_test`、`wd7104_dual_board_test`） |
+| `tests/` | 自动化单元测试（`local_pcie_backend_test`、`protocol_engine_test`、`bus_decoders_test`、`tdms_writer_test`、`wd7104_dual_board_test`） |
 | `packaging/` | 源码同步门禁 `check_build_sync.ps1`、双版免安装打包 `build_portable.ps1` 与安装程序脚本 |
 
 ## 环境要求

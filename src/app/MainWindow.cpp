@@ -2948,7 +2948,7 @@ bool MainWindow::loadPresetFromFile(const QString &filePath, QString *errOut)
 void MainWindow::savePreset()
 {
     const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("保存示波器配置预设"),
-        QStringLiteral("scope_preset.wdcfg"), QStringLiteral("采集配置预设 (*.wdcfg);;JSON (*.json)"));
+        QStringLiteral("scope_preset.json"), QStringLiteral("配置预设 (*.json)"));
     if (path.isEmpty()) return;
     QString err;
     if (!savePresetToFile(path, &err))
@@ -2960,7 +2960,7 @@ void MainWindow::savePreset()
 void MainWindow::loadPreset()
 {
     const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("载入示波器配置预设"),
-        QString(), QStringLiteral("采集配置预设 (*.wdcfg *.json)"));
+        QString(), QStringLiteral("配置预设 (*.json);;历史预设兼容 (*.wdcfg);;所有文件 (*.*)"));
     if (path.isEmpty()) return;
     QString err;
     if (!loadPresetFromFile(path, &err))

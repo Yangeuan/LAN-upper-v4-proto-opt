@@ -90,6 +90,8 @@ set(SCOPE_CORE_SOURCES
     src/storage/smb_record_reader.cpp
     src/storage/tdms_writer.h
     src/storage/tdms_writer.cpp
+    src/storage/tdms_reader.h
+    src/storage/tdms_reader.cpp
     src/storage/record_list_model.h
     src/storage/record_list_model.cpp
     src/storage/round_table_model.h
@@ -249,4 +251,8 @@ if(SCOPE_BUILD_TESTS)
     add_executable(bus_decoders_test tests/bus_decoders_test.cpp)
     target_link_libraries(bus_decoders_test PRIVATE scope_core)
     add_test(NAME bus_decoders_test COMMAND bus_decoders_test)
+
+    add_executable(tdms_writer_test tests/tdms_writer_test.cpp)
+    target_link_libraries(tdms_writer_test PRIVATE scope_core)
+    add_test(NAME tdms_writer_test COMMAND tdms_writer_test "${CMAKE_CURRENT_BINARY_DIR}/tdms_test_out")
 endif()

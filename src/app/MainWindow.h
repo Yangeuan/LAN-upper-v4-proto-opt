@@ -176,6 +176,7 @@ public:
 
     bool openReplayFile(const QString &filePath, QString *errOut = nullptr);
     bool openStoredRecordAt(const QString &root, quint32 round = 0, bool autoOpenSingle = false, QString *errOut = nullptr);
+    bool exportTdmsToFile(const QString &filePath, QString *errOut = nullptr);
     bool exportCsvToFile(const QString &filePath, quint64 firstPoint = 0, quint64 endPoint = 0,
                          bool hasRange = false, QString *errOut = nullptr);
     QImage renderWaveformScreenshot() const;
@@ -271,6 +272,7 @@ private:
     void changeSplitMode(PlotArea::Mode mode);
     void setupScreenChannelMenu();
     void enterReplayMode(const QString &filePath);
+    bool enterTdmsReplayMode(const QString &filePath, QString *errOut = nullptr);
     bool enterCsvReplayMode(const QString &filePath, QString *errOut = nullptr);
     bool enterRawReplayMode(const QString &filePath, QString *errOut = nullptr);
     bool enterSegmentReplayMode(const QString &filePath, QString *errOut = nullptr);

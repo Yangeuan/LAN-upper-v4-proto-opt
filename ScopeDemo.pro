@@ -105,6 +105,7 @@ HEADERS += \
     src/storage/datasource.h \
     src/storage/smb_record_reader.h \
     src/storage/tdms_writer.h \
+    src/storage/tdms_reader.h \
     src/storage/record_list_model.h \
     src/storage/round_table_model.h \
     src/storage/record_replay_dialog.h
@@ -114,6 +115,7 @@ SOURCES += \
     src/storage/datasource.cpp \
     src/storage/smb_record_reader.cpp \
     src/storage/tdms_writer.cpp \
+    src/storage/tdms_reader.cpp \
     src/storage/record_list_model.cpp \
     src/storage/round_table_model.cpp \
     src/storage/record_replay_dialog.cpp

@@ -587,9 +587,8 @@ RecordReplayPanel::RecordReplayPanel(QWidget *parent)
     m_moreBtn->setStyleSheet(QStringLiteral(
         "QToolButton#replayMoreActionsBtn::menu-indicator { image: none; width: 0px; }"));
     m_moreMenu = new QMenu(m_moreBtn);
-    m_actExportCsv = m_moreMenu->addAction(QStringLiteral("导出选中区间为 CSV…"), this, &RecordReplayPanel::exportSelectionCsv);
-    m_actExportTdms = m_moreMenu->addAction(QStringLiteral("导出选中区间为 NI TDMS…"), this, &RecordReplayPanel::exportSelectionTdms);
-    m_actExportBin = m_moreMenu->addAction(QStringLiteral("导出当前采集为二进制 (.bin)…"), this, &RecordReplayPanel::exportSelectedCapture);
+    m_actExportTdms = m_moreMenu->addAction(QStringLiteral("导出波形为 NI TDMS (.tdms)…"), this, &RecordReplayPanel::exportSelectionTdms);
+    m_actExportCsv = m_moreMenu->addAction(QStringLiteral("导出选中区间为 CSV (.csv)…"), this, &RecordReplayPanel::exportSelectionCsv);
     m_moreMenu->addSeparator();
     m_actEditChannelNames = m_moreMenu->addAction(QStringLiteral("编辑通道名称…"), this, &RecordReplayPanel::editActiveRecordChannelNames);
     m_actApplyLiveChannelNames = m_moreMenu->addAction(QStringLiteral("套用当前示波通道名称"), this, &RecordReplayPanel::applyLiveChannelNamesToActiveRecord);
@@ -2739,7 +2738,11 @@ void RecordReplayPanel::exportSelectionTdms()
         emit exportStatus(QStringLiteral("当前选择区间无有效样点"));
         return;
     }
-    const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("导出 NI TDMS"), {}, "NI TDMS (*.tdms)");
+    const QString defaultTdmsName = record->round
+        ? QStringLiteral("record_%1_round_%2.tdms").arg(record->info.recordId).arg(record->round)
+        : QStringLiteral("record_%1.tdms").arg(record->info.recordId);
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("导出 NI TDMS 波形"), defaultTdmsName, QStringLiteral("NI TDMS 波形 (*.tdms)"));
     if (path.isEmpty()) return;
     m_exportPath = path;
     m_exportCancel = std::make_shared<std::atomic_bool>(false);

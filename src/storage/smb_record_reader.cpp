@@ -3828,7 +3828,16 @@ QString exportSmbRangeTdms(const SmbReplayRecording &record, const QString &path
     meta.extraProps.append(TdmsProperty::fromUInt64(QStringLiteral("record_id"), info.recordId));
     meta.extraProps.append(TdmsProperty::fromUInt32(QStringLiteral("round"), record.round));
     meta.extraProps.append(TdmsProperty::fromUInt64(QStringLiteral("first_point"), first));
-    meta.extraProps.append(TdmsProperty::fromInt64(QStringLiteral("trigger_point"), info.triggerPoint));
+    const bool trigInSlice = info.finite && info.triggerPoint >= qint64(first) && info.triggerPoint < qint64(end);
+    const qint64 relTrigPoint = trigInSlice ? (info.triggerPoint - qint64(first)) : -1;
+    if (trigInSlice) {
+        meta.extraProps.append(TdmsProperty::fromInt64(QStringLiteral("trigger_point"), relTrigPoint));
+        meta.extraProps.append(TdmsProperty::fromBool(QStringLiteral("trigger_channel_mode"), info.channelTrigger));
+        if (info.triggerChannel >= 0)
+            meta.extraProps.append(TdmsProperty::fromInt32(QStringLiteral("trigger_channel"), info.triggerChannel));
+        meta.extraProps.append(TdmsProperty::fromUInt32(QStringLiteral("trigger_edge"), quint32(info.triggerEdge)));
+        meta.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("trigger_level_v"), double(info.triggerLevelUv) / 1000000.0));
+    }
 
     const bool absolute = record.hasAbsoluteTime();
     qint64 startUtcNs = 0;
@@ -3846,9 +3855,18 @@ QString exportSmbRangeTdms(const SmbReplayRecording &record, const QString &path
         def.sampleType = TdmsSampleType::Int16;
         def.sampleRateHz = info.effectiveSampleRateHz();
         def.startUtcEpochNs = startUtcNs;
+        if (trigInSlice && def.sampleRateHz > 0.0)
+            def.startOffsetSec = -double(relTrigPoint) / def.sampleRateHz;
         def.scaleVPerLsb = info.channelScaleVPerLsb(ch);
         def.offsetV = info.channelOffsetV(ch);
         def.applyNiLinearScale = true;
+        def.extraProps.append(TdmsProperty::fromInt32(QStringLiteral("channel_index"), ch));
+        def.extraProps.append(TdmsProperty::fromUInt32(QStringLiteral("card_range"), quint32(info.cardRange)));
+        const double nomRange = VoltageConverter::nominalRangeForCode(info.rangeCodes[size_t(ch)]);
+        if (nomRange > 0.0)
+            def.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("range_vpp"), nomRange));
+        if (!info.channelNames[size_t(ch)].trimmed().isEmpty())
+            def.extraProps.append(TdmsProperty::fromString(QStringLiteral("channel_alias"), info.channelNames[size_t(ch)].trimmed()));
         if (!info.channelCoupling[size_t(ch)].isEmpty())
             def.extraProps.append(TdmsProperty::fromString(QStringLiteral("coupling"), info.channelCoupling[size_t(ch)]));
         if (info.channelImpedanceOhm[size_t(ch)] > 0)

@@ -6,6 +6,7 @@
 #include "smb_protocol_engine.h"
 #include "smb_record_reader.h"
 #include "spi_decoder.h"
+#include "tdms_reader.h"
 #include "waveformmodel.h"
 #include "waveformwidget.h"
 
@@ -1099,7 +1100,7 @@ void testLiveProtocolErrorMonitor(const QString &tmpRoot)
         CHECK(!QFileInfo::exists(QDir(monRoot).filePath(QStringLiteral("error_monitor_log.csv"))));
     }
 
-    // 8B. Inject simulated Serial error -> verify v2 recording + openSmbReplay + re-decode round-trip
+    // 8B. Inject simulated Serial error -> verify universal TDMS + CSV capture & TdmsReader round-trip
     CHECK_MSG(monitor.injectSimulatedError(&model, &err), err);
     CHECK(monitor.waitForPendingSaves(5000));
     CHECK(monitor.events().size() == 1);
@@ -1108,38 +1109,35 @@ void testLiveProtocolErrorMonitor(const QString &tmpRoot)
         CHECK(ev.recordId > 0);
         CHECK(ev.savedPoints > 5000);
         CHECK(ev.errorOffsetSample > 0 && ev.errorOffsetSample < ev.savedPoints);
-        CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("record.json"))));
-        CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("seg-00000000.bin"))));
-        CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("seg-00000000.ovw"))));
-        CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("record.end"))));
+        const QString tdmsPath = QDir(ev.recordDir).filePath(QStringLiteral("capture.tdms"));
+        CHECK(QFileInfo::exists(tdmsPath));
         CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("decoded_snippet.csv"))));
-        CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("error_event.json"))));
         CHECK(QFileInfo::exists(QDir(monRoot).filePath(QStringLiteral("error_monitor_log.csv"))));
+        // Confirm zero private legacy clutter files inside error capture directory
+        CHECK(!QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("seg-00000000.bin"))));
+        CHECK(!QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("seg-00000000.ovw"))));
+        CHECK(!QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("error_event.json"))));
+        CHECK(!QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("record.end"))));
 
-        // Verify standard Replay reader opens the captured error recording cleanly with T=0 on error!
-        const auto recs = listSmbRecords(ev.recordDir);
-        CHECK(recs.size() == 1);
-        if (!recs.isEmpty()) {
-            const SmbReplayRecording rep = openSmbReplay(recs.first(), 0);
-            CHECK_MSG(rep.error.isEmpty(), rep.error);
-            CHECK(rep.complete);
-            CHECK(rep.totalPoints == ev.savedPoints);
-            CHECK(rep.info.finite);
-            CHECK(rep.info.triggerPoint == qint64(ev.errorOffsetSample));
-
-            // Re-decode saved v2 recording using exact record scales -> must reproduce the error!
-            std::array<SerialDecoder::ChannelScaling, 32> repScaling{};
-            for (int c = 0; c < 32; ++c) {
-                repScaling[size_t(c)].scale = rep.info.channelScaleVPerLsb(c);
-                repScaling[size_t(c)].offset = rep.info.channelOffsetV(c);
-            }
-            const double trigMs = double(rep.info.triggerPoint) * 1000.0 / rep.info.effectiveSampleRateHz();
-            const SerialDecodeResult redec = SerialDecoder::decodeSmbRecordingEx(
-                rep, serCfg, repScaling, trigMs, nullptr, nullptr, nullptr, false, true);
+        // Verify pure C++ TdmsReader opens captured TDMS cleanly with T=0 on error!
+        const TdmsReadResult tdms = TdmsReader::readFile(tdmsPath);
+        CHECK_MSG(tdms.valid, tdms.error);
+        CHECK(tdms.totalPointsAvailable == ev.savedPoints);
+        CHECK(tdms.hasTrigger);
+        CHECK(tdms.triggerPoint == qint64(ev.errorOffsetSample));
+        CHECK(tdms.errorBusKind == QStringLiteral("SERIAL"));
+        CHECK(!tdms.channels.isEmpty());
+        if (!tdms.channels.isEmpty()) {
+            const auto &c0 = tdms.channels.first();
+            CHECK(c0.isInt16() && c0.hasLinearScale);
+            const QVector<double> chAV = c0.toPhysicalValues();
+            const double baseMs = -double(tdms.triggerPoint) * 1000.0 / c0.sampleRateHz;
+            const SerialDecodeResult redec = SerialDecoder::decodeBuffer(
+                serCfg, c0.sampleRateHz, baseMs, chAV, {}, {}, {});
             CHECK(redec.valid);
             CHECK(redec.frameCount() >= 3ULL);
             CHECK_MSG(redec.totalErrorFrameCount() >= 1ULL,
-                      QStringLiteral("re-decoded error frames=%1").arg(redec.totalErrorFrameCount()));
+                      QStringLiteral("re-decoded TDMS error frames=%1").arg(redec.totalErrorFrameCount()));
         }
     }
 
@@ -1185,18 +1183,27 @@ void testLiveProtocolErrorMonitor(const QString &tmpRoot)
     if (!spiMonitor.events().isEmpty()) {
         const ProtocolErrorEvent ev = spiMonitor.events().first();
         CHECK(ev.busKind == ProtocolBusKind::Spi);
-        const auto recs = listSmbRecords(ev.recordDir);
-        CHECK(recs.size() == 1);
-        if (!recs.isEmpty()) {
-            const SmbReplayRecording rep = openSmbReplay(recs.first(), 0);
-            CHECK_MSG(rep.error.isEmpty(), rep.error);
-            std::array<SpiDecoder::ChannelScaling, 32> repScaling{};
-            for (int c = 0; c < 32; ++c) {
-                repScaling[size_t(c)].scale = rep.info.channelScaleVPerLsb(c);
-                repScaling[size_t(c)].offset = rep.info.channelOffsetV(c);
-            }
-            const SpiDecodeResult redec = SpiDecoder::decodeSmbRecordingEx(
-                rep, spiCfg, repScaling, 0.0, nullptr, nullptr, nullptr, false, true);
+        const QString spiTdmsPath = QDir(ev.recordDir).filePath(QStringLiteral("capture.tdms"));
+        CHECK(QFileInfo::exists(spiTdmsPath));
+        CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("decoded_snippet.csv"))));
+        const TdmsReadResult tdms = TdmsReader::readFile(spiTdmsPath);
+        CHECK_MSG(tdms.valid, tdms.error);
+        CHECK(tdms.errorBusKind == QStringLiteral("SPI"));
+        CHECK(tdms.channels.size() >= 3);
+        if (tdms.channels.size() >= 3) {
+            auto findCh = [&](int idx) -> QVector<double> {
+                for (const auto &c : tdms.channels) {
+                    if (c.channelIndex == idx) return c.toPhysicalValues();
+                }
+                return {};
+            };
+            const double sr = tdms.channels.first().sampleRateHz;
+            const SpiDecodeResult redec = SpiDecoder::decodeBuffer(
+                spiCfg, sr, 0.0,
+                findCh(spiCfg.sclkCh),
+                findCh(spiCfg.mosiCh),
+                findCh(spiCfg.misoCh),
+                findCh(spiCfg.csCh));
             CHECK(redec.valid);
             CHECK(redec.totalErrorWordCount() >= 1ULL);
         }

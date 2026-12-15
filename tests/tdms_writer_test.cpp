@@ -1,15 +1,19 @@
+#include "tdms_reader.h"
 #include "tdms_writer.h"
 
 #include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFileInfo>
 #include <QString>
 #include <QVector>
+#include <QtEndian>
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 
@@ -110,6 +114,12 @@ void testPathEscaping()
     CHECK(TdmsWriter::formatGroupPath(QStringLiteral("Group'A")) == QStringLiteral("/'Group''A'"));
     CHECK(TdmsWriter::formatChannelPath(QStringLiteral("Group'A"), QStringLiteral("CH'0"))
           == QStringLiteral("/'Group''A'/'CH''0'"));
+    const QStringList parsed = TdmsReader::parseObjectPath(QStringLiteral("/'Group''A'/'CH''0'"));
+    CHECK(parsed.size() == 2);
+    if (parsed.size() == 2) {
+        CHECK(parsed.at(0) == QStringLiteral("Group'A"));
+        CHECK(parsed.at(1) == QStringLiteral("CH'0"));
+    }
 }
 
 void testInt16MultiSegment(const QString &outDir)
@@ -191,6 +201,50 @@ void testInt16MultiSegment(const QString &outDir)
     CHECK_MSG(writer.close(&err), err);
     CHECK(!writer.isOpen());
     CHECK(QFileInfo::exists(path));
+
+    // Read back with TdmsReader and verify bit-exact samples + metadata
+    CHECK(TdmsReader::isTdmsFile(path));
+    const TdmsReadResult rd = TdmsReader::readFile(path);
+    CHECK_MSG(rd.valid, rd.error);
+    CHECK(!rd.truncated);
+    CHECK(rd.segmentCount == 4ULL);
+    CHECK(rd.totalPointsAvailable == 4048ULL);
+    CHECK(rd.fileMeta.title == meta.title);
+    CHECK(rd.fileMeta.boardModel == QStringLiteral("WD6522"));
+    CHECK(rd.fileMeta.timeSource == QStringLiteral("ptp_hw"));
+    CHECK(rd.fileMeta.syncUncertaintyNs == 50000ULL);
+    CHECK(rd.channels.size() == 4);
+    if (rd.channels.size() == 4) {
+        int sampleMismatches = 0;
+        for (int ch = 0; ch < 4; ++ch) {
+            const auto &c = rd.channels.at(ch);
+            CHECK(c.groupName == QStringLiteral("Capture"));
+            CHECK(c.name == QStringLiteral("CH%1").arg(ch));
+            CHECK(c.channelIndex == ch);
+            CHECK(c.isInt16());
+            CHECK(c.loadedPointCount() == 4048);
+            CHECK(c.hasLinearScale);
+            CHECK(std::fabs(c.sampleRateHz - 1000000.0) < 1e-3);
+            CHECK(std::fabs(c.scaleVPerLsb - scales[ch]) < 1e-12);
+            CHECK(std::fabs(c.offsetV - offsets[ch]) < 1e-12);
+            CHECK(std::llabs(c.startUtcEpochNs - startUtcNs) <= 1LL);
+            for (int i = 0; i < 4048; ++i) {
+                const qint16 expected = static_cast<qint16>(((quint64(i) * (ch + 1) * 7 + ch * 1000) % 60000) - 30000);
+                if (c.rawInt16.at(i) != expected) ++sampleMismatches;
+            }
+            const double phys0 = c.sampleAtPhysical(0);
+            const double exp0 = double(c.rawInt16.at(0)) * scales[ch] + offsets[ch];
+            CHECK(std::fabs(phys0 - exp0) < 1e-12);
+        }
+        CHECK(sampleMismatches == 0);
+    }
+
+    // Truncated read cap verification
+    const TdmsReadResult cap = TdmsReader::readFile(path, 1234ULL);
+    CHECK_MSG(cap.valid, cap.error);
+    CHECK(cap.truncated);
+    CHECK(cap.totalPointsAvailable == 4048ULL);
+    CHECK(cap.channels.size() == 4 && cap.channels.first().loadedPointCount() == 1234);
 }
 
 void testFloat64Utf8AndSpecialPaths(const QString &outDir)
@@ -254,6 +308,151 @@ void testFloat64Utf8AndSpecialPaths(const QString &outDir)
     CHECK(writer.segmentCount() == 2ULL);
     CHECK_MSG(writer.close(&err), err);
     CHECK(QFileInfo::exists(path));
+
+    const TdmsReadResult rd = TdmsReader::readFile(path);
+    CHECK_MSG(rd.valid, rd.error);
+    CHECK(rd.fileMeta.title == meta.title);
+    CHECK(rd.fileMeta.description == meta.description);
+    CHECK(rd.fileMeta.author == meta.author);
+    CHECK(rd.fileMeta.boardModel == QStringLiteral("WD7104"));
+    CHECK(rd.channels.size() == 2);
+    if (rd.channels.size() == 2) {
+        CHECK(rd.channels.at(0).groupName == QStringLiteral("Group'测试"));
+        CHECK(rd.channels.at(0).name == QStringLiteral("CH'0"));
+        CHECK(rd.channels.at(1).name == QStringLiteral("CH'1_电压"));
+        CHECK(std::fabs(rd.channels.at(0).sampleRateHz - 125000000.0) < 1.0);
+        CHECK(std::fabs(rd.channels.at(0).startOffsetSec - (-0.0000125)) < 1e-12);
+        int mismatches = 0;
+        for (int ch = 0; ch < 2; ++ch) {
+            CHECK(!rd.channels.at(ch).isInt16());
+            CHECK(rd.channels.at(ch).loadedPointCount() == 384);
+            for (int i = 0; i < 384; ++i) {
+                const double expV = (ch == 0 ? 1.0 : -1.0) * (double(i) * 0.0125 + 0.5 * ch);
+                if (std::fabs(rd.channels.at(ch).physValues.at(i) - expV) > 1e-12) ++mismatches;
+            }
+        }
+        CHECK(mismatches == 0);
+    }
+}
+
+void testTriggerInterleavedAndPowerLossRecovery(const QString &outDir)
+{
+    // 1. Trigger & protocol error properties round-trip
+    {
+        const QString path = QDir(outDir).filePath(QStringLiteral("test_trigger_props.tdms"));
+        TdmsFileMeta meta;
+        meta.title = QStringLiteral("ErrorCapture");
+        meta.extraProps.append(TdmsProperty::fromInt64(QStringLiteral("trigger_point"), 250));
+        meta.extraProps.append(TdmsProperty::fromInt32(QStringLiteral("trigger_channel"), 1));
+        meta.extraProps.append(TdmsProperty::fromUInt32(QStringLiteral("trigger_edge"), 1));
+        meta.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("trigger_level_v"), 1.65));
+        meta.extraProps.append(TdmsProperty::fromBool(QStringLiteral("trigger_channel_mode"), true));
+        meta.extraProps.append(TdmsProperty::fromString(QStringLiteral("bus_kind"), QStringLiteral("can")));
+        meta.extraProps.append(TdmsProperty::fromString(QStringLiteral("error_type"), QStringLiteral("CRC校验错误")));
+        meta.extraProps.append(TdmsProperty::fromString(QStringLiteral("error_summary"), QStringLiteral("ID=0x123")));
+
+        TdmsChannelDef c0;
+        c0.name = QStringLiteral("CH1");
+        c0.sampleType = TdmsSampleType::Int16;
+        c0.sampleRateHz = 2000000.0;
+        c0.startOffsetSec = -250.0 / 2000000.0;
+        c0.scaleVPerLsb = 0.0005;
+        c0.extraProps.append(TdmsProperty::fromInt32(QStringLiteral("channel_index"), 1));
+        c0.extraProps.append(TdmsProperty::fromString(QStringLiteral("channel_alias"), QStringLiteral("CAN_H")));
+
+        QVector<qint16> data(1000, 1234);
+        TdmsWriter w;
+        QString err;
+        CHECK_MSG(w.open(path, meta, QStringLiteral("Waveforms"), {c0}, &err), err);
+        CHECK_MSG(w.writeInt16Segment({data.constData()}, 1000ULL, &err), err);
+        CHECK_MSG(w.close(&err), err);
+
+        const TdmsReadResult rd = TdmsReader::readFile(path);
+        CHECK_MSG(rd.valid, rd.error);
+        CHECK(rd.hasTrigger && rd.triggerPoint == 250);
+        CHECK(rd.triggerChannel == 1 && rd.triggerEdge == 1 && rd.triggerChannelMode);
+        CHECK(std::fabs(rd.triggerLevelV - 1.65) < 1e-9);
+        CHECK(rd.errorBusKind == QStringLiteral("can"));
+        CHECK(rd.errorType == QStringLiteral("CRC校验错误"));
+        CHECK(rd.channels.size() == 1 && rd.channels.first().alias == QStringLiteral("CAN_H"));
+        CHECK(rd.channels.first().channelIndex == 1);
+
+        // Simulate abrupt power loss: overwrite nextSegmentOffset of segment 0 with 0xFFFFFFFFFFFFFFFF and append junk tail
+        QByteArray rawFile;
+        {
+            QFile f(path);
+            CHECK(f.open(QIODevice::ReadOnly));
+            rawFile = f.readAll();
+        }
+        const quint64 unlim = qToLittleEndian<quint64>(0xFFFFFFFFFFFFFFFFULL);
+        std::memcpy(rawFile.data() + 12, &unlim, 8);
+        const QString powerLossPath = QDir(outDir).filePath(QStringLiteral("test_powerloss.tdms"));
+        {
+            QFile f(powerLossPath);
+            CHECK(f.open(QIODevice::WriteOnly));
+            f.write(rawFile);
+            f.write("TRUNC", 5);
+        }
+        const TdmsReadResult rec = TdmsReader::readFile(powerLossPath);
+        CHECK_MSG(rec.valid, rec.error);
+        CHECK(rec.channels.size() == 1 && rec.channels.first().loadedPointCount() == 1000);
+        CHECK(rec.channels.first().rawInt16.at(999) == 1234);
+    }
+
+    // 2. Interleaved TDMS segment (kTocInterleavedData) decoding verification
+    {
+        const QString path = QDir(outDir).filePath(QStringLiteral("test_interleaved.tdms"));
+        auto putU32 = [](QByteArray &b, quint32 v) {
+            const quint32 le = qToLittleEndian(v);
+            b.append(reinterpret_cast<const char *>(&le), 4);
+        };
+        auto putU64 = [](QByteArray &b, quint64 v) {
+            const quint64 le = qToLittleEndian(v);
+            b.append(reinterpret_cast<const char *>(&le), 8);
+        };
+        auto putStr = [&](QByteArray &b, const char *s) {
+            const QByteArray u(s);
+            putU32(b, quint32(u.size()));
+            b.append(u);
+        };
+
+        QByteArray meta;
+        putU32(meta, 4u);
+        putStr(meta, "/"); putU32(meta, 0xFFFFFFFFu); putU32(meta, 0u);
+        putStr(meta, "/'G'"); putU32(meta, 0xFFFFFFFFu); putU32(meta, 0u);
+        putStr(meta, "/'G'/'CH0'"); putU32(meta, 20u); putU32(meta, 0x02u); putU32(meta, 1u); putU64(meta, 4ULL); putU32(meta, 0u);
+        putStr(meta, "/'G'/'CH1'"); putU32(meta, 20u); putU32(meta, 0x02u); putU32(meta, 1u); putU64(meta, 4ULL); putU32(meta, 0u);
+
+        QByteArray raw;
+        const qint16 interleaved[8] = {10, 100, 20, 200, 30, 300, 40, 400};
+        for (int i = 0; i < 8; ++i) {
+            const qint16 le = qToLittleEndian(interleaved[i]);
+            raw.append(reinterpret_cast<const char *>(&le), 2);
+        }
+
+        QByteArray lead;
+        lead.append("TDSm", 4);
+        const quint32 toc = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5); // Meta + NewObj + Raw + Interleaved
+        putU32(lead, toc);
+        putU32(lead, 4713u);
+        putU64(lead, quint64(meta.size() + raw.size()));
+        putU64(lead, quint64(meta.size()));
+
+        QFile f(path);
+        CHECK(f.open(QIODevice::WriteOnly));
+        f.write(lead);
+        f.write(meta);
+        f.write(raw);
+        f.close();
+
+        const TdmsReadResult rd = TdmsReader::readFile(path);
+        CHECK_MSG(rd.valid, rd.error);
+        CHECK(rd.channels.size() == 2);
+        if (rd.channels.size() == 2) {
+            CHECK(rd.channels.at(0).rawInt16 == QVector<qint16>({10, 20, 30, 40}));
+            CHECK(rd.channels.at(1).rawInt16 == QVector<qint16>({100, 200, 300, 400}));
+        }
+    }
 }
 
 void testEmptyCloseAndErrorHandling(const QString &outDir)
@@ -377,6 +576,26 @@ void testThroughput8MB(const QString &outDir)
                 static_cast<long long>(fileSize),
                 static_cast<long long>(elapsedMs),
                 mbPerSec);
+
+    QElapsedTimer readTimer;
+    readTimer.start();
+    const TdmsReadResult rd = TdmsReader::readFile(path);
+    const qint64 readMs = readTimer.elapsed();
+    CHECK_MSG(rd.valid, rd.error);
+    CHECK(rd.channels.size() == 4);
+    CHECK(rd.totalPointsAvailable == 1000000ULL);
+    if (rd.channels.size() == 4) {
+        CHECK(rd.channels.at(0).rawInt16.size() == 1000000);
+        CHECK(rd.channels.at(3).rawInt16.at(999999) == static_cast<qint16>((124999 + 3 * 17) & 0x7FFF));
+    }
+    CHECK(readMs < 10000LL);
+    const double readMbPerSec =
+        (readMs > 0) ? (static_cast<double>(fileSize) / (1024.0 * 1024.0)) / (readMs / 1000.0)
+                     : 9999.0;
+    std::printf("[PERF] Read  4ch x 1M Int16 (%lld bytes) in %lld ms (%.1f MB/s)\n",
+                static_cast<long long>(fileSize),
+                static_cast<long long>(readMs),
+                readMbPerSec);
 }
 
 } // namespace
@@ -395,6 +614,7 @@ int main(int argc, char *argv[])
     testPathEscaping();
     testInt16MultiSegment(outDir);
     testFloat64Utf8AndSpecialPaths(outDir);
+    testTriggerInterleavedAndPowerLossRecovery(outDir);
     testEmptyCloseAndErrorHandling(outDir);
     testThroughput8MB(outDir);
 

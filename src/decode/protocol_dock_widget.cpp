@@ -928,17 +928,19 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
         auto *autoBtn = new QPushButton(QStringLiteral("自动阈值"), box);
         connect(autoBtn, &QPushButton::clicked, this, &ProtocolDockWidget::busAutoThresholdRequested);
 
-        m_canDbcCheck = new QCheckBox(QStringLiteral("启用 DBC 物理信号解包"), box);
+        m_canDbcCheck = new QCheckBox(QStringLiteral("可选：加载外部 DBC 信号库"), box);
         m_canDbcCheck->setObjectName(QStringLiteral("canDbcCheck"));
         auto *dbcRow = new QWidget(box);
+        dbcRow->setVisible(false);
         auto *dbcLay = new QHBoxLayout(dbcRow);
         dbcLay->setContentsMargins(0, 0, 0, 0);
         dbcLay->setSpacing(4);
         m_canDbcPathEdit = new QLineEdit(dbcRow);
         m_canDbcPathEdit->setObjectName(QStringLiteral("canDbcPathEdit"));
-        m_canDbcPathEdit->setPlaceholderText(QStringLiteral("选择 .dbc 数据库文件..."));
+        m_canDbcPathEdit->setPlaceholderText(QStringLiteral("可选 .dbc 数据库路径..."));
         m_canDbcBrowseBtn = new QPushButton(QStringLiteral("浏览"), dbcRow);
         m_canDbcBrowseBtn->setFixedWidth(44);
+        connect(m_canDbcCheck, &QCheckBox::toggled, dbcRow, &QWidget::setVisible);
         connect(m_canDbcBrowseBtn, &QPushButton::clicked, this, [this]() {
             const QString cur = m_canDbcPathEdit ? m_canDbcPathEdit->text().trimmed() : QString();
             const QString chosen = QFileDialog::getOpenFileName(
@@ -970,8 +972,8 @@ ProtocolDockWidget::ProtocolDockWidget(ProtocolPanel *liveTable,
         form->addRow(QStringLiteral("迟滞宽度"), m_canHystSpin);
         form->addRow(QStringLiteral("显性极性"), m_canInvertCheck);
         form->addRow(QStringLiteral("快速校准"), autoBtn);
-        form->addRow(QStringLiteral("DBC 信号库"), m_canDbcCheck);
-        form->addRow(QStringLiteral("DBC 文件"), dbcRow);
+        form->addRow(QStringLiteral("信号解析"), m_canDbcCheck);
+        form->addRow(QString(), dbcRow);
         form->addRow(QStringLiteral("显示进制"), m_canRadixCombo);
         form->addRow(QStringLiteral("波形叠加"), m_canShowBusCheck);
         form->addRow(QStringLiteral("阈值参考"), m_canShowThreshCheck);

@@ -10,6 +10,7 @@
 #include "scope_icons.h"
 #include "scope_thread_pools.h"
 #include "smb_record_reader.h"
+#include "tdms_reader.h"
 #include "tdms_writer.h"
 #include "voltageconverter.h"
 #include "waveformwidget.h"
@@ -62,124 +63,7 @@ double pickNiceVoltPerDiv(double maxAbs)
 
 void MainWindow::save()
 {
-    if (m_stack->currentWidget() == m_replayPage && m_replayBrowser->currentWidget() == m_recordPanel) {
-        m_recordPanel->exportSelectedCapture();
-        return;
-    }
-    WaveformModel *model = currentModel();
-    if (!model) return;
-
-    QString path = QFileDialog::getSaveFileName(this,
-        QStringLiteral("导出原始波形"),
-        QString("scope_%1.bin").arg(QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss")),
-        QStringLiteral("波形二进制文件 (*.bin)"));
-    if (path.isEmpty()) return;
-
-    QVector<int> chs;
-    const auto &capture = model->completedCapture();
-    int sampleCount = capture.received ? capture.received : WD_RING_SAMPLES;
-    QVector<QVector<qint16>> data(model->numChannels());
-    quint64 commonStart = 0;
-    quint64 commonEnd = std::numeric_limits<quint64>::max();
-    bool indexed = false;
-    if (model == m_model && !model->completedCapture().received) {
-        for (int ch = 0; ch < model->numChannels(); ++ch) {
-            const ChannelData &cd = model->channel(ch);
-            if (!cd.offlineData && cd.ring && cd.ring->indexed()) {
-                indexed = true;
-                break;
-            }
-        }
-    }
-    for (int ch = 0; ch < model->numChannels(); ++ch) {
-        const ChannelData &cd = model->channel(ch);
-        if (indexed && cd.ring && cd.ring->indexed()) {
-            const auto spans = cd.ring->pointSpans(cd.ring->firstPoint(), cd.ring->endPoint());
-            if (spans.isEmpty()) continue;
-            commonStart = qMax(commonStart, spans.last().first);
-            commonEnd = qMin(commonEnd, spans.last().end);
-        } else if (!cd.offlineData && cd.ring && cd.ring->available() > 0) {
-            const int avail = int(cd.ring->available());
-            data[ch].resize(avail);
-            const int n = int(cd.ring->readWindowBack(data[ch].data(), quint32(avail)));
-            data[ch].resize(n);
-            if (n <= 0) continue;
-            chs.append(ch);
-            sampleCount = qMin(sampleCount, n);
-            continue;
-        } else if (cd.samples.isEmpty()) {
-            continue;
-        }
-        chs.append(ch);
-        if (!indexed || !cd.ring || !cd.ring->indexed())
-            sampleCount = qMin(sampleCount, cd.samples.size());
-    }
-    if (chs.isEmpty()) {
-        statusBar()->showMessage(QStringLiteral("无数据可保存"), 2000);
-        return;
-    }
-    if (indexed && commonEnd != std::numeric_limits<quint64>::max()) {
-        if (commonEnd <= commonStart) {
-            statusBar()->showMessage(QStringLiteral("各通道没有共同的连续样点区间"), 4000);
-            return;
-        }
-        sampleCount = int(qMin<quint64>(sampleCount, commonEnd - commonStart));
-        for (int ch : chs) {
-            const auto *ringPtr = model->channel(ch).ring.get();
-            if (!ringPtr || !ringPtr->indexed()) continue;
-            const auto spans = ringPtr->pointSpans(commonEnd - sampleCount, commonEnd);
-            data[ch].resize(sampleCount);
-            if (spans.size() != 1 || ringPtr->readPoints(data[ch].data(), spans.first()) != quint32(sampleCount)) {
-                statusBar()->showMessage(QStringLiteral("连续区间读取失败"), 4000);
-                return;
-            }
-        }
-    }
-
-    WdFileHdr hdr;
-    std::memset(&hdr, 0, sizeof(hdr));
-    hdr.magic      = WD_MAGIC_FILE;
-    hdr.version    = WD_FILE_VERSION;
-    hdr.headerSize = WD_FILE_HDR_SIZE;
-    hdr.sampCount  = static_cast<uint32_t>(sampleCount);
-    const qint64 channelBytes = qint64(sampleCount) * sizeof(qint16);
-    quint64 offset = WD_FILE_HDR_SIZE;
-    for (int ch : chs) {
-        hdr.chMask |= 1u << ch;
-        hdr.chOffset[ch] = offset;
-        offset += channelBytes;
-        hdr.sps[ch]      = model->channel(ch).sampleRate;
-        hdr.rangeVpp[ch] = model->channel(ch).rangeVpp;
-        hdr.probe[ch]    = model->channel(ch).probe;
-        hdr.rsvd[0] = model->channel(ch).cardRange;
-    }
-    if (capture.received && sampleCount == capture.received)
-        DataParser::writeWaveFileTrigger(hdr, capture.trigger);
-    else if (model == m_replayModel && m_replayFileTriggerValid)
-        DataParser::writeWaveFileTrigger(hdr, m_replayFileTrigger);
-    QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly)) {
-        QMessageBox::warning(this, QStringLiteral("保存失败"),
-                             QStringLiteral("无法写入文件：%1").arg(file.errorString()));
-        return;
-    }
-    bool written = file.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr)) == sizeof(hdr);
-    for (int ch : chs) {
-        if (!written) break;
-        const ChannelData &cd = model->channel(ch);
-        const auto &source = data.at(ch).isEmpty() ? cd.samples : data.at(ch);
-        const auto *samples = source.constData() + (source.size() - sampleCount);
-        written = file.write(reinterpret_cast<const char*>(samples), channelBytes) == channelBytes;
-    }
-    if (!written || !file.commit()) {
-        QMessageBox::warning(this, QStringLiteral("保存失败"), file.errorString());
-        return;
-    }
-
-    statusBar()->showMessage(
-        QStringLiteral("已保存：%1（%2 通道，%3 点/通道）")
-            .arg(path).arg(chs.size()).arg(sampleCount), 5000);
-    appendLog(QStringLiteral("保存文件：%1").arg(path));
+    exportTdms();
 }
 
 namespace {
@@ -187,6 +71,7 @@ struct ExportChannelSnap {
     int ch = 0;
     QString headerName;
     QString tdmsName;
+    QString alias;
     QString unit = QStringLiteral("V");
     QVector<qint16> raw;        // O(1) 隐式共享（来自 cd.samples）或环形缓冲快照
     QVector<double> processed;  // 仅 Average/Envelope/HiRes 等存在 processedSamples 时使用
@@ -234,6 +119,7 @@ QVector<ExportChannelSnap> snapshotChannelsForExport(const WaveformModel *model,
         snap.ch = ch;
         snap.headerName = QStringLiteral("%1(%2)").arg(cd.displayName(ch), cd.unit);
         snap.tdmsName = QStringLiteral("CH%1").arg(ch);
+        snap.alias = cd.alias.trimmed();
         snap.unit = cd.unit.isEmpty() ? QStringLiteral("V") : cd.unit;
         snap.procMode = model->acqProcessMode();
 
@@ -554,7 +440,177 @@ QString writeCsvSnapsStreamed(const QString &filePath,
         return file.errorString();
     return {};
 }
+QString writeTdmsSnaps(const QString &path,
+                       const QVector<ExportChannelSnap> &snaps,
+                       int commonCount,
+                       bool allInt16,
+                       bool hasTrigger,
+                       const WaveFileTrigger &trigger,
+                       double t0Point,
+                       const QString &boardModel,
+                       const std::atomic_bool *cancel,
+                       const std::function<void(int)> &onPercent)
+{
+    const qint64 nowUtcNs = QDateTime::currentMSecsSinceEpoch() * 1000000LL;
+    QVector<TdmsChannelDef> defs;
+    defs.reserve(snaps.size());
+    for (const auto &s : snaps) {
+        TdmsChannelDef def;
+        def.name = s.tdmsName;
+        def.unitString = s.unit;
+        def.sampleRateHz = s.sampleRate > 0.0 ? s.sampleRate : 1000000.0;
+        def.startUtcEpochNs = nowUtcNs;
+        if (hasTrigger)
+            def.startOffsetSec = -double(trigger.point) / def.sampleRateHz;
+        else if (t0Point > 0.0 && t0Point < double(commonCount))
+            def.startOffsetSec = -t0Point / def.sampleRateHz;
+
+        def.extraProps.append(TdmsProperty::fromInt32(QStringLiteral("channel_index"), s.ch));
+        def.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("range_vpp"), s.cparams.rangeVpp));
+        def.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("probe"), s.cparams.probe));
+        def.extraProps.append(TdmsProperty::fromUInt32(QStringLiteral("card_range"), quint32(s.cparams.cardRange)));
+        if (!s.alias.isEmpty())
+            def.extraProps.append(TdmsProperty::fromString(QStringLiteral("channel_alias"), s.alias));
+
+        if (allInt16) {
+            def.sampleType = TdmsSampleType::Int16;
+            def.scaleVPerLsb = ScopeDsp::effectiveScale(s.cparams);
+            def.offsetV = s.cparams.offsetV;
+            def.applyNiLinearScale = true;
+        } else {
+            def.sampleType = TdmsSampleType::Float64;
+            def.applyNiLinearScale = false;
+        }
+        defs.append(def);
+    }
+
+    TdmsWriter writer;
+    TdmsFileMeta meta;
+    meta.author = QStringLiteral("WDScope V4");
+    meta.boardModel = boardModel;
+    meta.timeSource = QStringLiteral("pc_sync");
+    meta.timeScale = QStringLiteral("UTC");
+    if (hasTrigger) {
+        meta.extraProps.append(TdmsProperty::fromInt64(QStringLiteral("trigger_point"), qint64(trigger.point)));
+        meta.extraProps.append(TdmsProperty::fromInt32(QStringLiteral("trigger_channel"), trigger.source));
+        meta.extraProps.append(TdmsProperty::fromUInt32(QStringLiteral("trigger_edge"), quint32(trigger.edge)));
+        meta.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("trigger_level_v"), double(trigger.levelUv) / 1000000.0));
+        meta.extraProps.append(TdmsProperty::fromBool(QStringLiteral("trigger_channel_mode"), trigger.channelTrigger));
+        meta.extraProps.append(TdmsProperty::fromUInt32(QStringLiteral("trigger_event"), quint32(trigger.event)));
+    }
+
+    QString error;
+    if (!writer.open(path, meta, QStringLiteral("Waveforms"), defs, &error))
+        return error.isEmpty() ? QStringLiteral("无法创建 TDMS 文件") : error;
+
+    constexpr int kSegPts = 1024 * 1024;
+    int lastPct = -1;
+    for (int off = 0; off < commonCount; off += kSegPts) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+            writer.cancel();
+            return QStringLiteral("已取消");
+        }
+        const int cnt = qMin(kSegPts, commonCount - off);
+        if (allInt16) {
+            QVector<const qint16 *> ptrs;
+            ptrs.reserve(snaps.size());
+            for (const auto &s : snaps) {
+                const int base = s.raw.size() - commonCount + off;
+                ptrs.append(s.raw.constData() + base);
+            }
+            if (!writer.writeInt16Segment(ptrs, quint64(cnt), &error)) {
+                writer.cancel();
+                return error.isEmpty() ? QStringLiteral("TDMS 写入失败") : error;
+            }
+        } else {
+            QVector<QVector<double>> chunkVecs(snaps.size());
+            QVector<const double *> ptrs;
+            ptrs.reserve(snaps.size());
+            for (int i = 0; i < snaps.size(); ++i) {
+                const auto &s = snaps.at(i);
+                if (!s.processed.isEmpty()) {
+                    const int base = s.processed.size() - commonCount + off;
+                    ptrs.append(s.processed.constData() + base);
+                } else {
+                    const int base = s.raw.size() - commonCount + off;
+                    int settle = 0;
+                    if (s.cparams.bwLimitHz > 0 && s.cparams.sampleRate > 0.0)
+                        settle = qBound(64, int(std::ceil(3.0 * s.cparams.sampleRate / double(s.cparams.bwLimitHz))), 16384);
+                    else if (s.procMode == AcqProcessMode::HiRes)
+                        settle = 32;
+                    const int sliceLo = qMax(0, base - settle);
+                    const int sliceHi = qMin(s.raw.size(), base + cnt + 16);
+                    QVector<double> tmp = ScopeDsp::conditionSamples(
+                        s.raw.constData() + sliceLo, sliceHi - sliceLo, s.cparams);
+                    if (s.procMode == AcqProcessMode::HiRes)
+                        tmp = ScopeDsp::applyHiRes(tmp, qBound(4, s.raw.size() / 400, 16));
+                    chunkVecs[i] = tmp.mid(base - sliceLo, cnt);
+                    ptrs.append(chunkVecs[i].constData());
+                }
+            }
+            if (!writer.writeDoubleSegment(ptrs, quint64(cnt), &error)) {
+                writer.cancel();
+                return error.isEmpty() ? QStringLiteral("TDMS 写入失败") : error;
+            }
+        }
+        if (onPercent) {
+            const int pct = qBound(0, int((qint64(off + cnt) * 100LL) / commonCount), 100);
+            if (pct != lastPct) {
+                lastPct = pct;
+                onPercent(pct);
+            }
+        }
+    }
+    if (!writer.close(&error))
+        return error.isEmpty() ? QStringLiteral("TDMS 收尾失败") : error;
+    return {};
+}
 } // namespace
+
+bool MainWindow::exportTdmsToFile(const QString &filePath, QString *errOut)
+{
+    WaveformModel *model = currentModel();
+    if (!model) {
+        if (errOut) *errOut = QStringLiteral("没有可导出的视图");
+        return false;
+    }
+    auto channels = displayedChannelsForPlot(model, activePlot());
+    if (channels.isEmpty()) channels = model->enabledChannels();
+    if (channels.isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("无样点数据可导出");
+        return false;
+    }
+    double sampleRate = 0.0, t0Point = 0.0;
+    int commonCount = 0;
+    const auto snaps = snapshotChannelsForExport(model, channels, sampleRate, t0Point, commonCount);
+    if (snaps.isEmpty() || commonCount <= 0) {
+        if (errOut) *errOut = QStringLiteral("无样点数据可导出");
+        return false;
+    }
+    bool allInt16 = true;
+    for (const auto &s : snaps) {
+        if (!s.canExportInt16Tdms()) { allInt16 = false; break; }
+    }
+    bool hasTrigger = false;
+    WaveFileTrigger trig{};
+    const auto &capture = model->completedCapture();
+    if (capture.received && commonCount == capture.received) {
+        hasTrigger = true;
+        trig = capture.trigger;
+    } else if (model == m_replayModel && m_replayFileTriggerValid) {
+        hasTrigger = true;
+        trig = m_replayFileTrigger;
+    }
+    const QString boardModel = (connectedBoardId() == FRAME_BOARD_ID_WD7104)
+        ? QStringLiteral("WD7104") : QStringLiteral("WD6522");
+    const QString err = writeTdmsSnaps(filePath, snaps, commonCount, allInt16,
+                                       hasTrigger, trig, t0Point, boardModel, nullptr, {});
+    if (!err.isEmpty()) {
+        if (errOut) *errOut = err;
+        return false;
+    }
+    return true;
+}
 
 bool MainWindow::exportCsvToFile(const QString &filePath, quint64 firstPoint, quint64 endPoint,
                                  bool hasRange, QString *errOut)
@@ -613,8 +669,10 @@ void MainWindow::exportTdms()
         statusBar()->showMessage(QStringLiteral("无样点数据可导出"), 5000);
         return;
     }
-    const QString path = QFileDialog::getSaveFileName(this, QStringLiteral("导出 NI TDMS"),
-                                                       "scope.tdms", "NI TDMS (*.tdms)");
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("导出 NI TDMS 波形"),
+        QStringLiteral("scope_%1.tdms").arg(QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss")),
+        QStringLiteral("NI TDMS 波形 (*.tdms)"));
     if (path.isEmpty()) return;
 
     double sampleRate = 0.0, t0Point = 0.0;
@@ -630,11 +688,24 @@ void MainWindow::exportTdms()
         if (!s.canExportInt16Tdms()) { allInt16 = false; break; }
     }
 
+    bool hasTrigger = false;
+    WaveFileTrigger trig{};
+    const auto &capture = model->completedCapture();
+    if (capture.received && commonCount == capture.received) {
+        hasTrigger = true;
+        trig = capture.trigger;
+    } else if (model == m_replayModel && m_replayFileTriggerValid) {
+        hasTrigger = true;
+        trig = m_replayFileTrigger;
+    }
+    const QString boardModel = (connectedBoardId() == FRAME_BOARD_ID_WD7104)
+        ? QStringLiteral("WD7104") : QStringLiteral("WD6522");
+
     auto cancel = std::make_shared<std::atomic_bool>(false);
     QProgressDialog dlg(QStringLiteral("正在导出 NI TDMS（%1 通道，%2 点/通道）...")
                             .arg(snaps.size()).arg(commonCount),
                         QStringLiteral("取消"), 0, 100, this);
-    dlg.setWindowTitle(QStringLiteral("导出 NI TDMS"));
+    dlg.setWindowTitle(QStringLiteral("导出 NI TDMS 波形"));
     dlg.setWindowModality(Qt::WindowModal);
     dlg.setMinimumDuration(200);
     connect(&dlg, &QProgressDialog::canceled, this, [cancel]() {
@@ -647,94 +718,14 @@ void MainWindow::exportTdms()
     connect(&watcher, &QFutureWatcher<QString>::finished, &loop, &QEventLoop::quit);
 
     watcher.setFuture(QtConcurrent::run(ScopeThreadPools::backgroundIoPool(),
-        [path, snaps, commonCount, allInt16, cancel, dlgPtr]() -> QString {
-            QVector<TdmsChannelDef> defs;
-            defs.reserve(snaps.size());
-            for (const auto &s : snaps) {
-                TdmsChannelDef def;
-                def.name = s.tdmsName;
-                def.unitString = s.unit;
-                def.sampleRateHz = s.sampleRate > 0.0 ? s.sampleRate : 1000000.0;
-                if (allInt16) {
-                    def.sampleType = TdmsSampleType::Int16;
-                    def.scaleVPerLsb = ScopeDsp::effectiveScale(s.cparams);
-                    def.offsetV = s.cparams.offsetV;
-                    def.applyNiLinearScale = true;
-                } else {
-                    def.sampleType = TdmsSampleType::Float64;
-                    def.applyNiLinearScale = false;
-                }
-                defs.append(def);
-            }
-
-            TdmsWriter writer;
-            TdmsFileMeta meta;
-            meta.author = QStringLiteral("WD6522 Scope V4");
-            QString error;
-            if (!writer.open(path, meta, QStringLiteral("Waveforms"), defs, &error))
-                return error.isEmpty() ? QStringLiteral("无法创建 TDMS 文件") : error;
-
-            constexpr int kSegPts = 1024 * 1024;
-            int lastPct = -1;
-            for (int off = 0; off < commonCount; off += kSegPts) {
-                if (cancel->load(std::memory_order_relaxed)) {
-                    writer.cancel();
-                    return QStringLiteral("已取消");
-                }
-                const int cnt = qMin(kSegPts, commonCount - off);
-                if (allInt16) {
-                    QVector<const qint16 *> ptrs;
-                    ptrs.reserve(snaps.size());
-                    for (const auto &s : snaps) {
-                        const int base = s.raw.size() - commonCount + off;
-                        ptrs.append(s.raw.constData() + base);
-                    }
-                    if (!writer.writeInt16Segment(ptrs, quint64(cnt), &error)) {
-                        writer.cancel();
-                        return error.isEmpty() ? QStringLiteral("TDMS 写入失败") : error;
-                    }
-                } else {
-                    QVector<QVector<double>> chunkVecs(snaps.size());
-                    QVector<const double *> ptrs;
-                    ptrs.reserve(snaps.size());
-                    for (int i = 0; i < snaps.size(); ++i) {
-                        const auto &s = snaps.at(i);
-                        if (!s.processed.isEmpty()) {
-                            const int base = s.processed.size() - commonCount + off;
-                            ptrs.append(s.processed.constData() + base);
-                        } else {
-                            const int base = s.raw.size() - commonCount + off;
-                            int settle = 0;
-                            if (s.cparams.bwLimitHz > 0 && s.cparams.sampleRate > 0.0)
-                                settle = qBound(64, int(std::ceil(3.0 * s.cparams.sampleRate / double(s.cparams.bwLimitHz))), 16384);
-                            else if (s.procMode == AcqProcessMode::HiRes)
-                                settle = 32;
-                            const int sliceLo = qMax(0, base - settle);
-                            const int sliceHi = qMin(s.raw.size(), base + cnt + 16);
-                            QVector<double> tmp = ScopeDsp::conditionSamples(
-                                s.raw.constData() + sliceLo, sliceHi - sliceLo, s.cparams);
-                            if (s.procMode == AcqProcessMode::HiRes)
-                                tmp = ScopeDsp::applyHiRes(tmp, qBound(4, s.raw.size() / 400, 16));
-                            chunkVecs[i] = tmp.mid(base - sliceLo, cnt);
-                            ptrs.append(chunkVecs[i].constData());
-                        }
-                    }
-                    if (!writer.writeDoubleSegment(ptrs, quint64(cnt), &error)) {
-                        writer.cancel();
-                        return error.isEmpty() ? QStringLiteral("TDMS 写入失败") : error;
-                    }
-                }
-                const int pct = qBound(0, int((qint64(off + cnt) * 100LL) / commonCount), 100);
-                if (pct != lastPct && dlgPtr) {
-                    lastPct = pct;
-                    QMetaObject::invokeMethod(dlgPtr, [dlgPtr, pct]() {
-                        if (dlgPtr) dlgPtr->setValue(pct);
-                    }, Qt::QueuedConnection);
-                }
-            }
-            if (!writer.close(&error))
-                return error.isEmpty() ? QStringLiteral("TDMS 收尾失败") : error;
-            return {};
+        [path, snaps, commonCount, allInt16, hasTrigger, trig, t0Point, boardModel, cancel, dlgPtr]() -> QString {
+            return writeTdmsSnaps(path, snaps, commonCount, allInt16, hasTrigger, trig, t0Point, boardModel,
+                                  cancel.get(), [dlgPtr](int pct) {
+                if (!dlgPtr) return;
+                QMetaObject::invokeMethod(dlgPtr, [dlgPtr, pct]() {
+                    if (dlgPtr) dlgPtr->setValue(pct);
+                }, Qt::QueuedConnection);
+            });
         }));
     loop.exec();
     dlg.close();
@@ -965,10 +956,10 @@ void MainWindow::enterReplayBrowserMode()
 void MainWindow::openReplay()
 {
     const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("打开回放文件"), QString(),
-        QStringLiteral("所有支持的波形文件 (*.bin *.csv *.raw record.json);;"
-                       "波形二进制文件 (*.bin);;CSV 波形表格 (*.csv);;"
-                       "设备记录元数据 (record.json);;原始通道数据 (*.raw);;"
+        this, QStringLiteral("打开波形回放"), QString(),
+        QStringLiteral("通用波形文件 (*.tdms *.csv);;"
+                       "NI TDMS 波形 (*.tdms);;CSV 波形表格 (*.csv);;"
+                       "设备记录/历史兼容 (record.json *.bin *.raw);;"
                        "所有文件 (*.*)"));
     if (!path.isEmpty()) enterReplayMode(path);
 }
@@ -1038,6 +1029,8 @@ bool MainWindow::openReplayFile(const QString &filePath, QString *errOut)
         return openStoredRecordAt(fi.absolutePath(), 0, true, errOut);
 
     const QString suffix = fi.suffix().toLower();
+    if (suffix == QLatin1String("tdms") || TdmsReader::isTdmsFile(filePath))
+        return enterTdmsReplayMode(filePath, errOut);
     if (suffix == QLatin1String("csv"))
         return enterCsvReplayMode(filePath, errOut);
     if (suffix == QLatin1String("raw"))
@@ -1156,6 +1149,190 @@ bool MainWindow::openReplayFile(const QString &filePath, QString *errOut)
     updateMeasurements();
     const QString event = hasTrigger && trigger.event ? QStringLiteral(" · ") + triggerEventText(trigger.event) : QString();
     statusBar()->showMessage(QStringLiteral("回放文件已加载：") + filePath + event, 5000);
+    return true;
+}
+
+bool MainWindow::enterTdmsReplayMode(const QString &filePath, QString *errOut)
+{
+    const TdmsReadResult tdms = TdmsReader::readFile(filePath, WD_RING_SAMPLES);
+    if (!tdms.valid || tdms.channels.isEmpty()) {
+        if (errOut) *errOut = tdms.error.isEmpty() ? QStringLiteral("TDMS 文件无有效通道数据") : tdms.error;
+        return false;
+    }
+
+    m_recordPanel->closeRecord();
+    m_replayBrowser->setCurrentWidget(m_fileReplayPane);
+    if (m_channelsDock) m_channelsDock->show();
+    m_replayModel->clearAllBuffers();
+
+    WaveFileTrigger trig{};
+    const bool hasTrigger = tdms.hasTrigger;
+    if (hasTrigger) {
+        trig.point = qint32(qBound<qint64>(0, tdms.triggerPoint, std::numeric_limits<qint32>::max()));
+        trig.channelTrigger = tdms.triggerChannelMode;
+        trig.source = tdms.triggerChannel;
+        trig.edge = tdms.triggerEdge;
+        trig.levelUv = qint32(std::llround(tdms.triggerLevelV * 1000000.0));
+        trig.event = tdms.triggerEvent;
+    }
+    m_replayFileTriggerValid = hasTrigger;
+    m_replayFileTrigger = trig;
+
+    QString trigNote;
+    if (!tdms.errorType.isEmpty()) {
+        trigNote = tdms.errorSummary.isEmpty()
+            ? QStringLiteral("异常抓捕 · %1").arg(tdms.errorType)
+            : QStringLiteral("异常抓捕 · %1 (%2)").arg(tdms.errorType, tdms.errorSummary);
+    } else if (hasTrigger) {
+        trigNote = QStringLiteral("触发零点取自 TDMS 波形属性");
+    }
+    m_replayParamPanel->setTriggerConfiguration(hasTrigger, trigNote);
+
+    const QSignalBlocker channelsChanged(m_replayTree);
+    m_replayTree->clear();
+    for (int ch = 0; ch < WD_MAX_CH; ++ch) {
+        auto &cd = m_replayModel->channelWritable(ch);
+        cd.enabled = false;
+        cd.visible = false;
+        cd.alias.clear();
+        cd.unit = QStringLiteral("V");
+        cd.offsetV = 0.0;
+        cd.inverted = false;
+    }
+
+    quint32 chMask = 0;
+    int pointCount = 0;
+    double primaryRate = 0.0;
+
+    for (const TdmsChannelData &src : tdms.channels) {
+        const int loadedN = src.loadedPointCount();
+        if (loadedN <= 0) continue;
+
+        int ch = src.channelIndex;
+        if (ch < 0 || ch >= WD_MAX_CH || (chMask & (1u << ch))) {
+            ch = -1;
+            for (int c = 0; c < WD_MAX_CH; ++c) {
+                if (!(chMask & (1u << c))) { ch = c; break; }
+            }
+        }
+        if (ch < 0 || ch >= WD_MAX_CH) break;
+
+        chMask |= (1u << ch);
+        pointCount = qMax(pointCount, loadedN);
+        const double rate = (src.sampleRateHz > 0.0 && std::isfinite(src.sampleRateHz))
+            ? src.sampleRateHz : 1000000.0;
+        if (primaryRate <= 0.0) primaryRate = rate;
+
+        ChannelData &cd = m_replayModel->channelWritable(ch);
+        cd.sampleRate = rate;
+        cd.unit = src.unitString.isEmpty() ? QStringLiteral("V") : src.unitString;
+        cd.alias = src.alias;
+
+        double maxAbs = 0.0;
+        if (src.isInt16()) {
+            cd.samples = src.rawInt16;
+            if (src.hasLinearScale && std::isfinite(src.scaleVPerLsb) && src.scaleVPerLsb != 0.0) {
+                const double absSlope = std::fabs(src.scaleVPerLsb);
+                cd.inverted = (src.scaleVPerLsb < 0.0);
+                if (src.hasHardwareRange &&
+                    std::fabs(VoltageConverter::makeK(src.rangeVpp, src.probe, src.cardRange) - absSlope)
+                        <= absSlope * 1e-4) {
+                    cd.rangeVpp = src.rangeVpp;
+                    cd.probe = src.probe;
+                    cd.cardRange = src.cardRange;
+                } else {
+                    const double targetFs = absSlope * 32768.0;
+                    cd.cardRange = 0;
+                    cd.rangeVpp = targetFs;
+                    const double effFs = VoltageConverter::effectiveRange(cd.rangeVpp, 0);
+                    cd.probe = (effFs > 0.0) ? (targetFs / effFs) : 1.0;
+                }
+                cd.offsetV = src.offsetV;
+            } else {
+                cd.cardRange = 0;
+                cd.rangeVpp = 32768.0;
+                cd.probe = 1.0;
+                cd.offsetV = 0.0;
+            }
+            const double k = VoltageConverter::makeK(cd.rangeVpp, cd.probe, cd.cardRange) * (cd.inverted ? -1.0 : 1.0);
+            for (int i = 0; i < cd.samples.size(); ++i)
+                maxAbs = qMax(maxAbs, std::fabs(double(cd.samples.at(i)) * k + cd.offsetV));
+        } else {
+            const QVector<double> phys = src.toPhysicalValues();
+            for (double v : phys) maxAbs = qMax(maxAbs, std::fabs(v));
+            const double nominalRange = qMax(maxAbs * 1.05, 1e-3);
+            const double k = VoltageConverter::makeK(nominalRange, 1.0, 0);
+            QVector<qint16> raw(phys.size());
+            for (int i = 0; i < phys.size(); ++i)
+                raw[i] = static_cast<qint16>(qBound(-32767.0, std::round(phys.at(i) / k), 32767.0));
+            cd.samples = std::move(raw);
+            cd.rangeVpp = nominalRange;
+            cd.probe = 1.0;
+            cd.cardRange = 0;
+            cd.offsetV = 0.0;
+        }
+
+        cd.displayVoltPerDiv = pickNiceVoltPerDiv(maxAbs);
+        cd.displayOffsetV = 0.0;
+        cd.offlineData = true;
+        cd.enabled = true;
+        cd.visible = true;
+
+        auto *item = new QTreeWidgetItem(m_replayTree, {cd.displayName(ch)});
+        item->setIcon(0, ScopeIcons::colorSwatch(cd.color, 10));
+        item->setData(0, Qt::UserRole, ch);
+        item->setCheckState(0, Qt::Checked);
+    }
+
+    if (!chMask || pointCount <= 0) {
+        if (errOut) *errOut = QStringLiteral("TDMS 中无可用通道波形");
+        return false;
+    }
+    if (primaryRate <= 0.0) primaryRate = 1000000.0;
+
+    if (m_fileReplayInfoLabel) {
+        QString header = QStringLiteral("%1 (TDMS)").arg(QFileInfo(filePath).fileName());
+        if (!tdms.errorType.isEmpty())
+            header += QStringLiteral(" · %1").arg(tdms.errorType);
+        m_fileReplayInfoLabel->setText(QStringLiteral("%1\n%2 路 · %3 · %4 点/路")
+            .arg(header)
+            .arg(qPopulationCount(chMask))
+            .arg(ScopeDsp::formatSiValue(primaryRate, QStringLiteral("Hz"), 4))
+            .arg(pointCount));
+    }
+
+    if (hasTrigger) {
+        m_replayModel->setCaptureEndMs(double(qint64(pointCount) - tdms.triggerPoint) * 1000.0 / primaryRate);
+        m_replayModel->setTrigMode(trig.channelTrigger ? TrigMode::Channel : TrigMode::Software);
+        if (trig.source >= 0) m_replayModel->setTrigSource(trig.source);
+        if (trig.edge) m_replayModel->setTrigEdge(trig.edge == 1 ? TrigEdge::Falling : TrigEdge::Rising);
+        m_replayModel->setTrigLevel(tdms.triggerLevelV);
+        m_replayPlotArea->applyTriggerLevel(tdms.triggerLevelV);
+        m_replayParamPanel->syncTriggerUi(static_cast<int>(m_replayModel->trigMode()), trig.source,
+                                          static_cast<int>(m_replayModel->trigEdge()), tdms.triggerLevelV);
+    } else {
+        m_replayModel->setCaptureEndMs(0.0);
+    }
+
+    m_replayPlotArea->applyChannelMask(chMask);
+    for (auto *plot : m_replayPlotArea->widgets()) {
+        plot->setTriggerLevelEditable(!hasTrigger);
+        plot->setTimeScaleMs(qBound(0.00001, double(pointCount) * 100.0 / primaryRate, 100000.0));
+        plot->setTimeOffsetMs(0.0);
+    }
+    if (auto *plot = m_replayPlotArea->activeWidget())
+        plot->setFocusChannel(qCountTrailingZeroBits(chMask));
+
+    m_replayModel->notifyDataArrived(chMask, 0, quint64(pointCount));
+    m_stack->setCurrentWidget(m_replayPage);
+    updateAcquisitionControls();
+    refreshFocusVerticalUi();
+    refreshQuickBarHorizontalUi();
+    updateMeasurements();
+
+    const QString truncNote = tdms.truncated ? QStringLiteral("（仅加载前 1,048,576 点）") : QString();
+    statusBar()->showMessage(QStringLiteral("已加载 NI TDMS 回放：%1（%2 路，%3 点/路）%4")
+        .arg(filePath).arg(qPopulationCount(chMask)).arg(pointCount).arg(truncNote), 5000);
     return true;
 }
 

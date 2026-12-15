@@ -87,7 +87,7 @@ Q_DECLARE_METATYPE(ProtocolErrorMonitorStats)
 // 示波模式 7x24h 协议异常连续监控抓捕引擎
 //   - 正常流量零落盘、O(1) 恒定内存（复用流式 SIMD int16 串口/SPI 状态机）
 //   - 命中异常/特征后按 [preMs, postMs] 从环形缓冲或单帧采集无损截取，后台异步保存为
-//     标准 v2 记录（含 record.json + seg.bin + seg.ovw + record.end + decoded_snippet.csv + error_event.json）
+//     通用 NI TDMS + CSV 记录（仅含 capture.tdms + decoded_snippet.csv，总目录追加 error_monitor_log.csv）
 //   - 保存片段可直接一键跳转回放页打开，T=0 自动锚定异常时刻
 // ============================================================================
 class ProtocolErrorMonitor : public QObject

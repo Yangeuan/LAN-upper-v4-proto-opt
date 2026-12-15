@@ -1,4 +1,7 @@
+#include "MainWindow.h"
 #include "bus_protocol_decoders.h"
+#include "local_pcie_backend.h"
+#include "local_v2_recorder.h"
 #include "protocol_decode_store.h"
 #include "protocol_dock_widget.h"
 #include "protocol_error_monitor.h"
@@ -6,6 +9,7 @@
 #include "serial_decoder.h"
 #include "smb_protocol_engine.h"
 #include "smb_record_reader.h"
+#include "tdms_reader.h"
 #include "waveformmodel.h"
 #include "waveformwidget.h"
 
@@ -664,11 +668,52 @@ void testOutOfCoreWddecMonitorSoftTriggerAndNyquist()
 
         const ProtocolErrorEvent ev = monitor.events().first();
         CHECK(ev.busKind == bus);
+        const QString tdmsPath = QDir(ev.recordDir).filePath(QStringLiteral("capture.tdms"));
+        CHECK(QFileInfo::exists(tdmsPath));
         CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("decoded_snippet.csv"))));
-        CHECK(QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("error_event.json"))));
+        CHECK(!QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("error_event.json"))));
+        CHECK(!QFileInfo::exists(QDir(ev.recordDir).filePath(QStringLiteral("seg-00000000.bin"))));
 
-        // Open captured WD22 v2 recording & run Out-of-Core SmbProtocolEngine::decodeGenericBusRecording!
-        const auto recs = listSmbRecords(ev.recordDir);
+        // Verify pure TDMS round-trip via TdmsReader
+        const TdmsReadResult tdms = TdmsReader::readFile(tdmsPath);
+        CHECK(tdms.valid);
+        CHECK(tdms.hasTrigger && tdms.triggerPoint == qint64(ev.errorOffsetSample));
+        CHECK(!tdms.channels.isEmpty());
+
+        // Write the captured TDMS channels into a real SMB v2 recording fixture to verify
+        // Out-of-Core SmbProtocolEngine::decodeGenericBusRecording + .wddec cache + paged UI!
+        const QString smbRoot = QDir(tmpRoot.path()).filePath(QStringLiteral("smb_%1").arg(int(bus)));
+        QDir().mkpath(smbRoot);
+        LocalRecordOpenConfig recCfg;
+        recCfg.rootDir = smbRoot;
+        recCfg.acqMode = 0;
+        recCfg.sampleRateHz = quint32(qMax(1.0, tdms.channels.first().sampleRateHz));
+        recCfg.cardRange = tdms.channels.first().cardRange;
+        recCfg.configuredPointsPerCh = tdms.totalPointsAvailable;
+        recCfg.hasTrigger = true;
+        recCfg.triggerPoint = quint64(ev.errorOffsetSample);
+        std::vector<int16_t> planar;
+        const quint32 nPts = quint32(tdms.channels.first().rawInt16.size());
+        planar.reserve(size_t(tdms.channels.size()) * size_t(nPts));
+        for (const auto &ch : tdms.channels) {
+            const int chIdx = ch.channelIndex >= 0 ? ch.channelIndex : 0;
+            recCfg.channelMask |= (1u << chIdx);
+            LocalRecordChannelMeta cm;
+            cm.ch = uint8_t(chIdx);
+            cm.name = ch.name;
+            cm.rangeCode = 5;
+            cm.rangeV = 5.0;
+            cm.scaleVPerLsb = ch.scaleVPerLsb;
+            cm.offsetV = ch.offsetV;
+            recCfg.channels.push_back(cm);
+            planar.insert(planar.end(), ch.rawInt16.cbegin(), ch.rawInt16.cend());
+        }
+        LocalV2Recorder recorder;
+        CHECK(recorder.open(recCfg, &err));
+        CHECK(recorder.pushBlock(std::move(planar), nPts, 1796050800000000000LL, 1000000LL));
+        CHECK(recorder.finish(0, 1));
+
+        const auto recs = listSmbRecords(smbRoot);
         CHECK(recs.size() == 1);
         if (!recs.isEmpty()) {
             const SmbReplayRecording rep = openSmbReplay(recs.first(), 0);
@@ -722,6 +767,65 @@ void testOutOfCoreWddecMonitorSoftTriggerAndNyquist()
     ProtocolDecodeCache::setCacheDirectoryOverride(QString());
 }
 
+// ============================================================================
+// 8. MainWindow TDMS Export/Replay & JSON Preset Round-Trip
+// ============================================================================
+void testMainWindowTdmsAndJsonPresetRoundTrip()
+{
+    std::printf("--- 8. MainWindow Universal TDMS Replay & JSON Preset Round-Trip ---\n");
+    QTemporaryDir tmp;
+    CHECK(tmp.isValid());
+
+    auto *backend = new LocalPcieBackend(nullptr);
+    backend->setLocalStorageRoot(tmp.path());
+    backend->setCustomBoardProbe([]() {
+        LocalBoardProbeResult r;
+        r.diagnostics << QStringLiteral("模拟无卡离线环境");
+        return r;
+    });
+    MainWindow win(nullptr, MainWindow::Edition::LocalPcie, backend);
+    auto *liveModel = win.model();
+    CHECK(liveModel != nullptr);
+    if (!liveModel) return;
+
+    auto &c0 = liveModel->channelWritable(0);
+    c0.enabled = c0.visible = true;
+    c0.sampleRate = 2000000.0;
+    c0.rangeVpp = 5.0;
+    c0.probe = 1.0;
+    c0.cardRange = 0;
+    c0.alias = QStringLiteral("TX_MAIN");
+    c0.samples.resize(512);
+    for (int i = 0; i < 512; ++i)
+        c0.samples[i] = qint16((i * 19) % 10000 - 5000);
+    c0.offlineData = true;
+
+    const QString tdmsPath = QDir(tmp.path()).filePath(QStringLiteral("roundtrip.tdms"));
+    QString err;
+    CHECK(win.exportTdmsToFile(tdmsPath, &err));
+    CHECK(QFileInfo(tdmsPath).size() > 1024);
+
+    CHECK(win.openReplayFile(tdmsPath, &err));
+    const auto *repModel = win.replayModel();
+    CHECK(repModel != nullptr);
+    if (repModel) {
+        const auto &rc0 = repModel->channel(0);
+        CHECK(rc0.enabled);
+        CHECK(rc0.samples.size() == 512);
+        CHECK(rc0.samples.at(0) == c0.samples.at(0));
+        CHECK(rc0.samples.at(511) == c0.samples.at(511));
+        CHECK(rc0.alias == QStringLiteral("TX_MAIN"));
+        CHECK(std::fabs(rc0.sampleRate - 2000000.0) < 1.0);
+        CHECK(std::fabs(VoltageConverter::makeK(rc0.rangeVpp, rc0.probe, rc0.cardRange) -
+                        VoltageConverter::makeK(5.0, 1.0, 0)) < 1e-12);
+    }
+
+    const QString presetPath = QDir(tmp.path()).filePath(QStringLiteral("scope_preset.json"));
+    CHECK(win.savePresetToFile(presetPath, &err));
+    CHECK(QFileInfo(presetPath).size() > 64);
+    CHECK(win.loadPresetFromFile(presetPath, &err));
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -736,6 +840,7 @@ int main(int argc, char **argv)
     testPanelFilteringExportAndDockPages();
     testHighLevelSemanticsHla();
     testOutOfCoreWddecMonitorSoftTriggerAndNyquist();
+    testMainWindowTdmsAndJsonPresetRoundTrip();
 
     std::printf("\n========================================\n");
     std::printf("Bus Decoders Tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

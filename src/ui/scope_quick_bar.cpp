@@ -775,15 +775,15 @@ ScopeQuickBar::ScopeQuickBar(QWidget *parent)
         " padding:0px 14px 0px 7px; font-size:12px; }"
         "QToolButton#quickExportBtn:hover:enabled { border-color:#38BDF8; color:#FFFFFF; background:#16222F; }"));
     auto *expMenu = new QMenu(m_exportBtn);
-    expMenu->addAction(QStringLiteral("导出原始波形 (.bin)..."), this, &ScopeQuickBar::requestSave);
+    expMenu->addAction(QStringLiteral("导出波形 (NI TDMS .tdms)..."), this, &ScopeQuickBar::requestSave);
     expMenu->addAction(QStringLiteral("导出 CSV 表格 (.csv)..."), this, &ScopeQuickBar::requestExportCsv);
     expMenu->addAction(QStringLiteral("保存波形截图 (.png)..."), this, &ScopeQuickBar::requestExportScreenshot);
     m_exportRecordSelAct = expMenu->addAction(
-        QStringLiteral("导出活动屏区间 (.bin)..."), this, &ScopeQuickBar::requestExportRecordSelection);
+        QStringLiteral("导出活动屏区间 (.tdms)..."), this, &ScopeQuickBar::requestExportRecordSelection);
     m_exportRecordSelAct->setVisible(false);
     m_presetSepAct = expMenu->addSeparator();
-    m_presetActions << expMenu->addAction(QStringLiteral("保存配置预设 (.wdcfg)..."), this, &ScopeQuickBar::requestSavePreset);
-    m_presetActions << expMenu->addAction(QStringLiteral("载入配置预设 (.wdcfg)..."), this, &ScopeQuickBar::requestLoadPreset);
+    m_presetActions << expMenu->addAction(QStringLiteral("保存配置预设 (.json)..."), this, &ScopeQuickBar::requestSavePreset);
+    m_presetActions << expMenu->addAction(QStringLiteral("载入配置预设 (.json)..."), this, &ScopeQuickBar::requestLoadPreset);
     m_presetActions << expMenu->addAction(QStringLiteral("恢复默认设置"), this, &ScopeQuickBar::requestResetDefaults);
     m_exportBtn->setMenu(expMenu);
     mainLay->addWidget(m_exportBtn);

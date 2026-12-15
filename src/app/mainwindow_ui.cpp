@@ -15,6 +15,7 @@
 #include "replay_timeline_bar.h"
 #include "scope_icons.h"
 #include "scope_quick_bar.h"
+#include "tdms_reader.h"
 #include "waveformwidget.h"
 
 #include <QAction>
@@ -1351,7 +1352,17 @@ void MainWindow::setupUi()
             connect(m_protocolDockWidget, &ProtocolDockWidget::monitorReplayEventRequested, this,
                     [this](const QString &recordDir, ProtocolBusKind busKind) {
                 QString err;
-                if (!openStoredRecordAt(recordDir, 0, true, &err)) {
+                const QString tdmsPath = QDir(recordDir).filePath(QStringLiteral("capture.tdms"));
+                bool opened = false;
+                if (QFileInfo::exists(tdmsPath)) {
+                    opened = openReplayFile(tdmsPath, &err);
+                } else if (QFileInfo(recordDir).isFile() && TdmsReader::isTdmsFile(recordDir)) {
+                    opened = openReplayFile(recordDir, &err);
+                } else {
+                    // 兼容历史 v2 目录格式异常抓捕
+                    opened = openStoredRecordAt(recordDir, 0, true, &err);
+                }
+                if (!opened) {
                     QMessageBox::warning(this, QStringLiteral("无法打开异常片段"), err);
                     return;
                 }
@@ -1594,11 +1605,11 @@ void MainWindow::setupUi()
     connect(m_quickBar, &ScopeQuickBar::requestSingle, this, &MainWindow::singleShot);
     connect(m_quickBar, &ScopeQuickBar::requestAutoSet, this, &MainWindow::autoSet);
     connect(m_quickBar, &ScopeQuickBar::requestFitView, this, &MainWindow::fitReplayView);
-    connect(m_quickBar, &ScopeQuickBar::requestSave, this, &MainWindow::save);
+    connect(m_quickBar, &ScopeQuickBar::requestSave, this, &MainWindow::exportTdms);
     connect(m_quickBar, &ScopeQuickBar::requestExportCsv, this, &MainWindow::exportCsv);
     connect(m_quickBar, &ScopeQuickBar::requestExportScreenshot, this, &MainWindow::exportScreenshot);
     connect(m_quickBar, &ScopeQuickBar::requestExportRecordSelection, this, [this]() {
-        if (m_recordPanel) m_recordPanel->exportSelection();
+        if (m_recordPanel) m_recordPanel->exportSelectionTdms();
     });
     connect(m_quickBar, &ScopeQuickBar::requestSavePreset, this, &MainWindow::savePreset);
     connect(m_quickBar, &ScopeQuickBar::requestLoadPreset, this, &MainWindow::loadPreset);
@@ -2111,19 +2122,18 @@ void MainWindow::setupMenus()
     fileMenu->addAction(QStringLiteral("打开设备记录..."), this, &MainWindow::openStoredRecord);
     fileMenu->addAction(QStringLiteral("打开本地记录目录..."), this, &MainWindow::openLocalRecordDirectory);
     fileMenu->addSeparator();
-    fileMenu->addAction(QStringLiteral("导出原始波形 (.bin)..."), this, &MainWindow::save);
-    fileMenu->addAction(QStringLiteral("导出 NI TDMS (.tdms)..."), this, &MainWindow::exportTdms);
-    fileMenu->addAction(QStringLiteral("导出 CSV 表格 (.csv)..."), this, &MainWindow::exportCsv);
+    fileMenu->addAction(QStringLiteral("导出波形 (NI TDMS .tdms)..."), this, &MainWindow::exportTdms);
+    fileMenu->addAction(QStringLiteral("导出表格 (CSV .csv)..."), this, &MainWindow::exportCsv);
     fileMenu->addAction(QStringLiteral("保存波形截图 (.png)..."), this, &MainWindow::exportScreenshot);
-    fileMenu->addAction(QStringLiteral("导出设备记录的活动屏区间..."), this, [this]() {
+    fileMenu->addAction(QStringLiteral("导出设备记录的活动屏区间 (.tdms)..."), this, [this]() {
         if (m_stack->currentWidget() == m_replayPage && m_replayBrowser->currentWidget() == m_recordPanel)
-            m_recordPanel->exportSelection();
+            m_recordPanel->exportSelectionTdms();
         else
             statusBar()->showMessage(QStringLiteral("请先打开设备记录，再选择通道和时间区间"), 4000);
     });
     fileMenu->addSeparator();
-    fileMenu->addAction(QStringLiteral("保存配置预设 (.wdcfg)..."), this, &MainWindow::savePreset);
-    fileMenu->addAction(QStringLiteral("载入配置预设 (.wdcfg)..."), this, &MainWindow::loadPreset);
+    fileMenu->addAction(QStringLiteral("保存配置预设 (.json)..."), this, &MainWindow::savePreset);
+    fileMenu->addAction(QStringLiteral("载入配置预设 (.json)..."), this, &MainWindow::loadPreset);
     fileMenu->addAction(QStringLiteral("恢复默认设置"), this, &MainWindow::resetToDefaultConfig);
     fileMenu->addSeparator();
     fileMenu->addAction(QStringLiteral("退出"), qApp, &QApplication::quit);

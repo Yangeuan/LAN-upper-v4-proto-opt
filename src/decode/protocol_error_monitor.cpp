@@ -1,8 +1,8 @@
 #include "protocol_error_monitor.h"
 #include "scope_dsp.h"
-#include "scope_simd.h"
 #include "scope_thread_pools.h"
 #include "smb_record_reader.h"
+#include "tdms_writer.h"
 #include "voltageconverter.h"
 #include "waveformmodel.h"
 
@@ -10,16 +10,12 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QThread>
 #include <QtConcurrentRun>
-#include <QtEndian>
 
 #include <algorithm>
 #include <cmath>
@@ -250,7 +246,14 @@ ProtocolErrorMonitor::ProtocolErrorMonitor(QObject *parent)
 ProtocolErrorMonitor::~ProtocolErrorMonitor()
 {
     stop();
-    waitForPendingSaves(5000);
+    // 析构阶段严禁调用 QCoreApplication::processEvents()，避免在父 QWidget::deleteChildren()
+    // 期间重入事件循环向半析构兄弟控件投递 QEvent::Polish 导致崩溃。
+    if (m_inFlightSaves && m_inFlightSaves->load(std::memory_order_acquire) > 0) {
+        QElapsedTimer t;
+        t.start();
+        while (m_inFlightSaves->load(std::memory_order_acquire) > 0 && t.elapsed() < 5000)
+            QThread::msleep(5);
+    }
 }
 
 int ProtocolErrorMonitor::primaryMonitorChannel() const
@@ -1546,198 +1549,92 @@ bool ProtocolErrorMonitor::executeSaveJob(const SaveJob &job, ProtocolErrorEvent
         cardRange = c.cardRange;
     }
     const quint32 nPts = quint32(job.channels.first().samples.size());
-    const quint32 rateHz = quint32(qMax<long long>(1LL, std::llround(job.sampleRate)));
     const qint64 trigEpochNs = job.wallTimeUtc.toMSecsSinceEpoch() * 1000000LL;
     const qint64 preNs = std::llround(double(job.errorOffsetSample) * 1e9 / job.sampleRate);
     const qint64 startEpochNs = qMax<qint64>(0, trigEpochNs - preNs);
-    const QString startIso = formatUtcEpochNsIso(startEpochNs);
     const QString trigIso = formatUtcEpochNsIso(trigEpochNs);
     quint64 totalBytesWritten = 0;
 
-    // 1. 写 seg-00000000.bin (标准 v2 WD22 格式：64B 头 + 65536 点平面分块)
+    // 1. 写 capture.tdms（国际通用 NI TDMS 2.0：Int16 原始码 + NI 线性标定 + T=0 对齐异常点 + 完整事件属性）
     {
-        const QString binPath = QDir(job.recordDir).filePath(QStringLiteral("seg-00000000.bin"));
-        QFile bf(binPath);
-        if (!bf.open(QIODevice::WriteOnly)) {
-            if (errOut) *errOut = QStringLiteral("无法写入 %1: %2").arg(binPath, bf.errorString());
-            return false;
-        }
-        quint8 hdr[64]{};
-        std::memcpy(hdr, "WD22", 4);
-        qToLittleEndian<quint16>(2, hdr + 4);
-        qToLittleEndian<quint16>(64, hdr + 6);
-        qToLittleEndian<quint32>(0, hdr + 8);
-        qToLittleEndian<quint32>(0, hdr + 12);
-        qToLittleEndian<quint64>(job.recordId, hdr + 16);
-        qToLittleEndian<quint32>(chMask, hdr + 24);
-        qToLittleEndian<quint32>(rateHz, hdr + 28);
-        qToLittleEndian<quint64>(0ULL, hdr + 32);
-        qToLittleEndian<quint32>(nPts, hdr + 40);
-        qToLittleEndian<qint64>(startEpochNs, hdr + 48);
-        qToLittleEndian<qint64>(trigEpochNs, hdr + 56);
-        if (bf.write(reinterpret_cast<const char *>(hdr), 64) != 64) {
-            if (errOut) *errOut = bf.errorString();
-            return false;
+        const QString tdmsPath = QDir(job.recordDir).filePath(QStringLiteral("capture.tdms"));
+        TdmsFileMeta meta;
+        meta.title = QStringLiteral("协议异常抓捕 #%1 (%2)").arg(job.eventIndex).arg(busKindCode(job.busKind));
+        meta.description = job.summary;
+        meta.author = QStringLiteral("WDScope ProtocolErrorMonitor");
+        meta.boardModel = (cardRange == 2) ? QStringLiteral("WD7104") : QStringLiteral("WD6522");
+        meta.timeSource = QStringLiteral("pc_sync");
+        meta.timeScale = QStringLiteral("UTC");
+        meta.extraProps.append(TdmsProperty::fromUInt64(QStringLiteral("record_id"), job.recordId));
+        meta.extraProps.append(TdmsProperty::fromInt32(QStringLiteral("event_index"), job.eventIndex));
+        meta.extraProps.append(TdmsProperty::fromString(QStringLiteral("captured_utc_iso"), trigIso));
+        meta.extraProps.append(TdmsProperty::fromString(QStringLiteral("bus_kind"), busKindCode(job.busKind)));
+        meta.extraProps.append(TdmsProperty::fromString(QStringLiteral("error_type"), job.errorType));
+        meta.extraProps.append(TdmsProperty::fromString(QStringLiteral("error_summary"), job.summary));
+        meta.extraProps.append(TdmsProperty::fromInt64(QStringLiteral("trigger_point"), qint64(job.errorOffsetSample)));
+        meta.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("pre_ms"), job.monCfg.preTriggerMs));
+        meta.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("post_ms"), job.monCfg.postTriggerMs));
+
+        QVector<TdmsChannelDef> defs;
+        QVector<const qint16 *> ptrs;
+        defs.reserve(job.channels.size());
+        ptrs.reserve(job.channels.size());
+        const double startOffsetSec = (job.sampleRate > 0.0)
+            ? (-double(job.errorOffsetSample) / job.sampleRate) : 0.0;
+
+        for (const auto &c : job.channels) {
+            TdmsChannelDef def;
+            def.name = QStringLiteral("CH%1").arg(c.ch);
+            def.unitString = QStringLiteral("V");
+            def.sampleType = TdmsSampleType::Int16;
+            def.sampleRateHz = job.sampleRate > 0.0 ? job.sampleRate : 1000000.0;
+            def.startUtcEpochNs = startEpochNs;
+            def.startOffsetSec = startOffsetSec;
+            def.scaleVPerLsb = c.scaleVPerLsb;
+            def.offsetV = c.offsetV;
+            def.applyNiLinearScale = true;
+            def.extraProps.append(TdmsProperty::fromInt32(QStringLiteral("channel_index"), c.ch));
+            def.extraProps.append(TdmsProperty::fromUInt32(QStringLiteral("card_range"), quint32(c.cardRange)));
+            const double nomRange = VoltageConverter::nominalRangeForCode(c.rangeCode);
+            if (nomRange > 0.0)
+                def.extraProps.append(TdmsProperty::fromDouble(QStringLiteral("range_vpp"), nomRange));
+            if (!c.name.isEmpty() && c.name != def.name)
+                def.extraProps.append(TdmsProperty::fromString(QStringLiteral("channel_alias"), c.name));
+            if (!c.coupling.isEmpty())
+                def.extraProps.append(TdmsProperty::fromString(QStringLiteral("coupling"), c.coupling));
+            if (c.impedanceOhm > 0)
+                def.extraProps.append(TdmsProperty::fromUInt32(QStringLiteral("impedance_ohm"), c.impedanceOhm));
+            defs.append(def);
+            ptrs.append(c.samples.constData());
         }
 
+        TdmsWriter writer;
+        QString tdmsErr;
+        if (!writer.open(tdmsPath, meta, QStringLiteral("Waveforms"), defs, &tdmsErr)) {
+            if (errOut) *errOut = tdmsErr;
+            return false;
+        }
         constexpr quint32 kBlockPts = 65536u;
         for (quint32 off = 0; off < nPts; off += kBlockPts) {
             const quint32 cnt = qMin(kBlockPts, nPts - off);
-            quint8 cntRaw[4];
-            qToLittleEndian<quint32>(cnt, cntRaw);
-            if (bf.write(reinterpret_cast<const char *>(cntRaw), 4) != 4) {
-                if (errOut) *errOut = bf.errorString();
+            QVector<const qint16 *> slicePtrs;
+            slicePtrs.reserve(ptrs.size());
+            for (const qint16 *base : ptrs)
+                slicePtrs.append(base + off);
+            if (!writer.writeInt16Segment(slicePtrs, quint64(cnt), &tdmsErr)) {
+                writer.cancel();
+                if (errOut) *errOut = tdmsErr;
                 return false;
             }
-            for (const auto &c : job.channels) {
-                const qint64 bytes = qint64(cnt) * 2;
-                if (bf.write(reinterpret_cast<const char *>(c.samples.constData() + off), bytes) != bytes) {
-                    if (errOut) *errOut = bf.errorString();
-                    return false;
-                }
-            }
         }
-        bf.close();
-        totalBytesWritten += quint64(QFileInfo(binPath).size());
-    }
-
-    // 2. 写 seg-00000000.ovw (标准 WDOV 44B 头 + 256 点桶 min/max，保证回放秒开与稀疏剪枝)
-    {
-        const quint32 bucketPts = SmbOverviewBucketPoints;
-        const quint32 bucketCnt = (nPts + bucketPts - 1u) / bucketPts;
-        const QString ovwPath = QDir(job.recordDir).filePath(QStringLiteral("seg-00000000.ovw"));
-        QFile of(ovwPath);
-        if (of.open(QIODevice::WriteOnly)) {
-            quint8 oh[44]{};
-            std::memcpy(oh, "WDOV", 4);
-            qToLittleEndian<quint16>(1, oh + 4);
-            qToLittleEndian<quint16>(44, oh + 6);
-            qToLittleEndian<quint64>(job.recordId, oh + 8);
-            qToLittleEndian<quint32>(0u, oh + 16);
-            qToLittleEndian<quint32>(chMask, oh + 20);
-            qToLittleEndian<quint64>(0ULL, oh + 24);
-            qToLittleEndian<quint32>(nPts, oh + 32);
-            qToLittleEndian<quint32>(bucketPts, oh + 36);
-            qToLittleEndian<quint32>(bucketCnt, oh + 40);
-            of.write(reinterpret_cast<const char *>(oh), 44);
-
-            QVector<qint16> mm(int(bucketCnt * 2u));
-            for (const auto &c : job.channels) {
-                const qint16 *src = c.samples.constData();
-                for (quint32 b = 0; b < bucketCnt; ++b) {
-                    const quint32 i0 = b * bucketPts;
-                    const quint32 i1 = qMin(nPts, i0 + bucketPts);
-                    qint16 mn = 0, mx = 0;
-                    ScopeSimd::minMaxI16(src + i0, int(i1 - i0), mn, mx);
-                    mm[int(b * 2u)] = mn;
-                    mm[int(b * 2u + 1u)] = mx;
-                }
-                of.write(reinterpret_cast<const char *>(mm.constData()), qint64(mm.size()) * 2);
-            }
-            of.close();
-            totalBytesWritten += quint64(QFileInfo(ovwPath).size());
-        }
-    }
-
-    // 3. 写 record.json (acq_mode=0 有限定长，trigger.point=errorOffsetSample 使回放 T=0 精准对齐异常点)
-    {
-        QStringList chJson;
-        for (const auto &c : job.channels) {
-            QString safeName = c.name;
-            safeName.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
-            safeName.replace(QLatin1Char('"'), QStringLiteral("\\\""));
-            chJson << QStringLiteral(
-                "{\"ch\":%1,\"range_code\":%2,\"scale_v_per_lsb\":%3,\"offset_v\":%4,"
-                "\"coupling\":\"%5\",\"impedance_ohm\":%6,\"name\":\"%7\"}")
-                .arg(c.ch)
-                .arg(int(c.rangeCode))
-                .arg(c.scaleVPerLsb, 0, 'g', 15)
-                .arg(c.offsetV, 0, 'g', 12)
-                .arg(c.coupling)
-                .arg(c.impedanceOhm)
-                .arg(safeName);
-        }
-        const QString json = QStringLiteral(
-            "{\n"
-            "  \"schema_version\": 2,\n"
-            "  \"record_id\": \"%1\",\n"
-            "  \"acquisition\": {\n"
-            "    \"acq_mode\": 0,\n"
-            "    \"sample_rate_hz\": %2,\n"
-            "    \"actual_sample_rate_hz\": %3,\n"
-            "    \"channel_mask\": %4,\n"
-            "    \"card_range\": %5,\n"
-            "    \"trigger_run\": false,\n"
-            "    \"configured_points_per_channel\": %6\n"
-            "  },\n"
-            "  \"trigger\": {\n"
-            "    \"mode\": 0,\n"
-            "    \"point\": %7,\n"
-            "    \"trigger_epoch_ns\": %8,\n"
-            "    \"trigger_iso\": \"%9\"\n"
-            "  },\n"
-            "  \"time\": {\n"
-            "    \"time_scale\": \"UTC\",\n"
-            "    \"time_source\": \"pc_sync\",\n"
-            "    \"start_iso\": \"%10\",\n"
-            "    \"start_epoch_ns\": %11\n"
-            "  },\n"
-            "  \"channels\": [%12]\n"
-            "}\n")
-            .arg(job.recordId)
-            .arg(rateHz)
-            .arg(job.sampleRate, 0, 'g', 12)
-            .arg(chMask)
-            .arg(int(cardRange))
-            .arg(nPts)
-            .arg(job.errorOffsetSample)
-            .arg(trigEpochNs)
-            .arg(trigIso)
-            .arg(startIso)
-            .arg(startEpochNs)
-            .arg(chJson.join(QLatin1Char(',')));
-
-        const QString jPath = QDir(job.recordDir).filePath(QStringLiteral("record.json"));
-        QFile jf(jPath);
-        if (!jf.open(QIODevice::WriteOnly)) {
-            if (errOut) *errOut = jf.errorString();
+        if (!writer.close(&tdmsErr)) {
+            if (errOut) *errOut = tdmsErr;
             return false;
         }
-        const QByteArray rawJson = json.toUtf8();
-        if (jf.write(rawJson) != rawJson.size()) {
-            if (errOut) *errOut = jf.errorString();
-            return false;
-        }
-        jf.close();
-        totalBytesWritten += quint64(rawJson.size());
+        totalBytesWritten += quint64(QFileInfo(tdmsPath).size());
     }
 
-    // 4. 写 error_event.json（异常事件上下文元数据）
-    {
-        QJsonObject evObj;
-        evObj.insert(QStringLiteral("event_index"), job.eventIndex);
-        evObj.insert(QStringLiteral("record_id"), QString::number(job.recordId));
-        evObj.insert(QStringLiteral("captured_utc_iso"), trigIso);
-        evObj.insert(QStringLiteral("bus_kind"), busKindCode(job.busKind));
-        evObj.insert(QStringLiteral("error_type"), job.errorType);
-        evObj.insert(QStringLiteral("summary"), job.summary);
-        evObj.insert(QStringLiteral("sample_rate_hz"), job.sampleRate);
-        evObj.insert(QStringLiteral("channel_mask"), qint64(chMask));
-        evObj.insert(QStringLiteral("saved_points"), qint64(nPts));
-        evObj.insert(QStringLiteral("error_offset_sample"), qint64(job.errorOffsetSample));
-        evObj.insert(QStringLiteral("pre_ms"), job.monCfg.preTriggerMs);
-        evObj.insert(QStringLiteral("post_ms"), job.monCfg.postTriggerMs);
-        const QByteArray evBytes = QJsonDocument(evObj).toJson(QJsonDocument::Indented);
-        const QString evPath = QDir(job.recordDir).filePath(QStringLiteral("error_event.json"));
-        QFile ef(evPath);
-        if (ef.open(QIODevice::WriteOnly)) {
-            ef.write(evBytes);
-            ef.close();
-            totalBytesWritten += quint64(evBytes.size());
-        }
-    }
-
-    // 5. 写 decoded_snippet.csv（对该片段快速离线解码并附带 CSV，方便 Excel 直接审阅）
+    // 2. 写 decoded_snippet.csv（对该片段快速离线解码并附带 CSV，方便 Excel 直接审阅）
     {
         auto findSnap = [&](int ch) -> const ChannelSaveSnapshot * {
             for (const auto &c : job.channels) {
@@ -1856,28 +1753,7 @@ bool ProtocolErrorMonitor::executeSaveJob(const SaveJob &job, ProtocolErrorEvent
         }
     }
 
-    // 6. 最后写 record.end（作为原子完成标记，供 listSmbRecords / openSmbReplay 识别为完整记录）
-    {
-        const QString endPath = QDir(job.recordDir).filePath(QStringLiteral("record.end"));
-        QFile ef(endPath);
-        if (!ef.open(QIODevice::WriteOnly)) {
-            if (errOut) *errOut = ef.errorString();
-            return false;
-        }
-        quint8 endBytes[24]{};
-        qToLittleEndian<quint64>(job.recordId, endBytes);
-        qToLittleEndian<qint32>(0, endBytes + 8);
-        qToLittleEndian<quint32>(1u, endBytes + 12);
-        qToLittleEndian<quint64>(quint64(nPts), endBytes + 16);
-        if (ef.write(reinterpret_cast<const char *>(endBytes), 24) != 24) {
-            if (errOut) *errOut = ef.errorString();
-            return false;
-        }
-        ef.close();
-        totalBytesWritten += 24ULL;
-    }
-
-    // 7. 追加到总目录的 error_monitor_log.csv
+    // 3. 追加到总目录的 error_monitor_log.csv
     {
         QMutexLocker lk(&g_masterLogMutex);
         const QString logPath = QDir(job.saveRootDir).filePath(QStringLiteral("error_monitor_log.csv"));
