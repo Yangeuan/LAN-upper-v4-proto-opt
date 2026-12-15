@@ -245,14 +245,6 @@ void WaveformWidget::setTraceRenderMode(TraceRenderMode mode)
     update();
 }
 
-void WaveformWidget::setPhosphorGradingEnabled(bool enabled)
-{
-    if (m_phosphorGrading == enabled) return;
-    m_phosphorGrading = enabled;
-    invalidateTraceCache();
-    update();
-}
-
 void WaveformWidget::setPersistenceMs(int ms)
 {
     if (m_persistenceMs == ms) return;
@@ -1219,7 +1211,6 @@ void WaveformWidget::paintEvent(QPaintEvent *)
     m_tBadgeRect = QRect();
     m_labelModeRect = QRect();
     m_addChannelHitRect = QRect();
-    m_demoStartHitRect = QRect();
     m_maskBadgeHitRect = QRect();
 
     // 左侧状态胶囊 + 标题
@@ -1679,7 +1670,6 @@ void WaveformWidget::paintEvent(QPaintEvent *)
         drawSpiDecodeOverlay(p, mainPr);
     else
         drawSerialDecodeOverlay(p, mainPr);
-    drawEmptyStateOverlay(p, mainPr);
     p.restore();
 
     drawBaselineMarkers(p, mainPr);
@@ -1799,7 +1789,7 @@ void WaveformWidget::flushPixelColumns(QPainter &p, const QRect &pr,
     const int w = pr.width();
     if (w <= 0) return;
 
-    // 1x DPI 直接光栅化快路径：支持 DPO 数字荧光密度灰度（热核高亮 + 噪声边缘柔化余晖）
+    // 1x DPI 直接光栅化快路径：纯净单色实线扫描直绘
     if (m_directRasterBits != nullptr) {
         uchar *const bits = m_directRasterBits;
         const int bpl = m_directRasterBpl;
@@ -1807,78 +1797,18 @@ void WaveformWidget::flushPixelColumns(QPainter &p, const QRect &pr,
         const int imgH = m_directRasterH;
         const int ox = m_directRasterOrigin.x();
         const int oy = m_directRasterOrigin.y();
-        const QColor baseCol = p.pen().color();
-        const int cr = baseCol.red();
-        const int cg = baseCol.green();
-        const int cb = baseCol.blue();
-        const QRgb solidRgb = baseCol.rgb();
+        const QRgb solidRgb = p.pen().color().rgb();
         const int baseX = pr.left() - ox;
-        const bool dpo = m_phosphorGrading;
-
-        auto blendPixel = [&](int ix, int iy, int alpha, int whiteBoost) {
-            if (static_cast<unsigned>(ix) >= static_cast<unsigned>(imgW) ||
-                static_cast<unsigned>(iy) >= static_cast<unsigned>(imgH) || alpha <= 0) {
-                return;
-            }
-            QRgb *dstPtr = reinterpret_cast<QRgb *>(bits + size_t(iy) * size_t(bpl) + size_t(ix) * 4u);
-            if (!dpo || (alpha >= 254 && whiteBoost <= 0)) {
-                *dstPtr = solidRgb;
-                return;
-            }
-            const int sr = qMin(255, cr + ((255 - cr) * whiteBoost >> 8));
-            const int sg = qMin(255, cg + ((255 - cg) * whiteBoost >> 8));
-            const int sb = qMin(255, cb + ((255 - cb) * whiteBoost >> 8));
-            const QRgb bg = *dstPtr;
-            const int invA = 256 - qMin(256, alpha);
-            // Screen-biased phosphor blend so overlapping traces and graticule glow naturally
-            const int nr = qMin(255, ((qRed(bg) * invA) >> 8) + ((sr * alpha) >> 8));
-            const int ng = qMin(255, ((qGreen(bg) * invA) >> 8) + ((sg * alpha) >> 8));
-            const int nb = qMin(255, ((qBlue(bg) * invA) >> 8) + ((sb * alpha) >> 8));
-            *dstPtr = qRgb(nr, ng, nb);
-        };
 
         auto drawVSpan = [&](int ix, int iy0, int iy1) {
             if (ix < 0 || ix >= imgW) return;
             if (iy0 > iy1) std::swap(iy0, iy1);
             if (iy1 < 0 || iy0 >= imgH) return;
-            if (!dpo) {
-                const int c0 = qMax(0, iy0);
-                const int c1 = qMin(imgH - 1, iy1);
-                uchar *row = bits + size_t(c0) * size_t(bpl) + size_t(ix) * 4u;
-                for (int y = c0; y <= c1; ++y, row += bpl)
-                    *reinterpret_cast<QRgb *>(row) = solidRgb;
-                return;
-            }
-            const int span = iy1 - iy0;
-            if (span == 0) {
-                blendPixel(ix, iy0 - 1, 58, 0);
-                blendPixel(ix, iy0,     246, 56);
-                blendPixel(ix, iy0 + 1, 58, 0);
-                return;
-            }
-            if (span <= 2) {
-                blendPixel(ix, iy0 - 1, 44, 0);
-                for (int y = iy0; y <= iy1; ++y)
-                    blendPixel(ix, y, 228, 44);
-                blendPixel(ix, iy1 + 1, 44, 0);
-                return;
-            }
-            // DPO Intensity Grading across multi-sample column envelope:
-            // High hit-density incandescent core near center, translucent phosphor halo toward noise/glitch extremes
-            const double mid = 0.5 * double(iy0 + iy1);
-            const double invHalf = 1.0 / qMax(1.0, 0.5 * double(span));
             const int c0 = qMax(0, iy0);
             const int c1 = qMin(imgH - 1, iy1);
-            blendPixel(ix, iy0 - 1, 34, 0);
-            for (int y = c0; y <= c1; ++y) {
-                const double d = qMin(1.0, std::fabs(double(y) - mid) * invHalf);
-                // Smooth bell-shaped phosphor hit-density curve: (1 - d^2)
-                const double dens = 1.0 - d * d * 0.78;
-                const int alpha = qBound(56, int(62.0 + 184.0 * dens), 248);
-                const int hotCore = (d < 0.36) ? int((0.36 - d) * 195.0) : 0;
-                blendPixel(ix, y, alpha, hotCore);
-            }
-            blendPixel(ix, iy1 + 1, 34, 0);
+            uchar *row = bits + size_t(c0) * size_t(bpl) + size_t(ix) * 4u;
+            for (int y = c0; y <= c1; ++y, row += bpl)
+                *reinterpret_cast<QRgb *>(row) = solidRgb;
         };
 
         auto drawSeg = [&](int x0, int y0, int x1, int y1) {
@@ -1901,12 +1831,8 @@ void WaveformWidget::flushPixelColumns(QPainter &p, const QRect &pr,
             int err = dx + dy;
             int cx = ix0, cy = iy0;
             for (;;) {
-                if (dpo) {
-                    blendPixel(cx, cy - 1, 46, 0);
-                    blendPixel(cx, cy,     236, 48);
-                    blendPixel(cx, cy + 1, 46, 0);
-                } else if (static_cast<unsigned>(cx) < static_cast<unsigned>(imgW) &&
-                           static_cast<unsigned>(cy) < static_cast<unsigned>(imgH)) {
+                if (static_cast<unsigned>(cx) < static_cast<unsigned>(imgW) &&
+                    static_cast<unsigned>(cy) < static_cast<unsigned>(imgH)) {
                     *reinterpret_cast<QRgb *>(bits + size_t(cy) * size_t(bpl) + size_t(cx) * 4u) = solidRgb;
                 }
                 if (cx == ix1 && cy == iy1) break;
@@ -2570,10 +2496,8 @@ void WaveformWidget::drawSeriesTrace(QPainter &p, const QRect &pr, const QVector
     QPolygonF trace;
     const int visCount = hi - lo;
 
-    // 1) Sinc 插值（样点稀疏时自动启用平滑重构，或用户显式选择 Sinc）
-    const bool autoSinc = m_phosphorGrading && (m_traceRenderMode != TraceRenderMode::Dots) &&
-                          (visCount >= 3 && visCount <= pr.width() / 4);
-    if (!overview && (m_traceRenderMode == TraceRenderMode::Sinc || autoSinc) &&
+    // 1) Sinc 插值（用户显式选择 Sinc 时重构平滑曲线，深放大叠加真实采样锚点）
+    if (!overview && m_traceRenderMode == TraceRenderMode::Sinc &&
         visCount >= 2 && visCount <= pr.width() / 3) {
         const int subSteps = qBound(4, pr.width() / qMax(2, visCount * 2), 12);
         const QVector<QPointF> interp = ScopeDsp::interpolateSinc(vals, lo, hi - 1, subSteps, 8);
@@ -2584,20 +2508,8 @@ void WaveformWidget::drawSeriesTrace(QPainter &p, const QRect &pr, const QVector
         }
         p.save();
         p.setRenderHint(QPainter::Antialiasing, true);
-        if (m_phosphorGrading) {
-            QColor glow = color;
-            glow.setAlpha(46);
-            p.setPen(QPen(glow, 3.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-            p.drawPolyline(trace);
-            const QColor hotCore(qMin(255, color.red() + 42),
-                                 qMin(255, color.green() + 42),
-                                 qMin(255, color.blue() + 42));
-            p.setPen(QPen(hotCore, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        } else {
-            p.setPen(QPen(color, 1.3));
-        }
+        p.setPen(QPen(color, 1.35, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.drawPolyline(trace);
-        // Deep zoom: overlay crisp sample anchor dots so actual ADC points remain unmistakable
         if (visCount <= pr.width() / 10) {
             p.setPen(Qt::NoPen);
             p.setBrush(QColor(255, 255, 255, 220));
@@ -2674,18 +2586,7 @@ void WaveformWidget::drawSeriesTrace(QPainter &p, const QRect &pr, const QVector
         const double y = qBound<double>(yClampMin, yCenter - (vPtr[i] + voff) * voltsToPixels, yClampMax);
         fTrace << QPointF(x, y);
     }
-    if (!overview && m_phosphorGrading && fTrace.size() >= 2) {
-        p.setRenderHint(QPainter::Antialiasing, true);
-        QColor glow = color;
-        glow.setAlpha(44);
-        p.setPen(QPen(glow, 3.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        p.drawPolyline(fTrace);
-        const QColor hotCore(qMin(255, color.red() + 36),
-                             qMin(255, color.green() + 36),
-                             qMin(255, color.blue() + 36));
-        p.setPen(QPen(hotCore, 1.45, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        p.drawPolyline(fTrace);
-    } else if (fTrace.size() == 1) {
+    if (fTrace.size() == 1) {
         p.drawPoint(fTrace.first().toPoint());
     } else if (!fTrace.isEmpty()) {
         p.drawPolyline(fTrace);
@@ -5883,12 +5784,6 @@ void WaveformWidget::mousePressEvent(QMouseEvent *event)
         }
     }
 
-    if (event->button() == Qt::LeftButton && !m_demoStartHitRect.isNull() && m_demoStartHitRect.contains(pos)) {
-        emit activated(this);
-        emit startDemoRequested();
-        return;
-    }
-
     if (event->button() == Qt::LeftButton && !m_addChannelHitRect.isNull() && m_addChannelHitRect.contains(pos)) {
         emit activated(this);
         emit addChannelBadgeClicked(QRect(mapToGlobal(m_addChannelHitRect.topLeft()), m_addChannelHitRect.size()));
@@ -8451,66 +8346,5 @@ void WaveformWidget::drawMeasurementCallout(QPainter &p, const QRect &r)
                             QStringLiteral("%1 = %2").arg(ScopeDsp::metricName(m_calloutMetric), valStr));
         }
     }
-    p.restore();
-}
-
-void WaveformWidget::drawEmptyStateOverlay(QPainter &p, const QRect &r)
-{
-    if (m_recordReplay || !m_model || m_model->isRunning() || m_demoBannerActive)
-        return;
-    if (r.width() < 340 || r.height() < 160)
-        return;
-
-    // Check if any enabled visible channel already has waveform samples
-    if (m_model->completedCapture().received || m_model->capturePreview().received)
-        return;
-    for (int ch = 0; ch < qMin(m_model->numChannels(), 32); ++ch) {
-        if (!analogTraceVisible(ch)) continue;
-        const auto &cd = m_model->channelInfo(ch);
-        if (!cd.samples.isEmpty() || (cd.ring && cd.ring->available() > 0))
-            return;
-    }
-
-    p.save();
-    p.setRenderHint(QPainter::Antialiasing, true);
-
-    const int cardW = qMin(410, r.width() - 36);
-    const int cardH = 112;
-    const QRect card(r.center().x() - cardW / 2, r.center().y() - cardH / 2, cardW, cardH);
-
-    p.setPen(QPen(QColor(0x28, 0x43, 0x62, 195), 1.0));
-    p.setBrush(QColor(0x09, 0x11, 0x1D, 224));
-    p.drawRoundedRect(card, 8, 8);
-
-    QFont titleF(QStringLiteral("Microsoft YaHei UI"));
-    titleF.setPixelSize(13);
-    titleF.setBold(true);
-    p.setFont(titleF);
-    p.setPen(QColor(0xE2, 0xEB, 0xF5));
-    p.drawText(QRect(card.left() + 16, card.top() + 13, card.width() - 32, 20),
-               Qt::AlignCenter, QStringLiteral("待机 · 尚未接入实时信号"));
-
-    QFont subF(QStringLiteral("Microsoft YaHei UI"));
-    subF.setPixelSize(11);
-    p.setFont(subF);
-    p.setPen(QColor(0x88, 0xA2, 0xBD));
-    p.drawText(QRect(card.left() + 16, card.top() + 36, card.width() - 32, 20),
-               Qt::AlignCenter, QStringLiteral("连接设备采集、打开 .tdms / .csv 回放，或直接体验内置混合信号源"));
-
-    const int btnW = 216;
-    const int btnH = 28;
-    m_demoStartHitRect = QRect(card.center().x() - btnW / 2, card.bottom() - btnH - 13, btnW, btnH);
-    p.setPen(QPen(QColor(0x38, 0xBD, 0xF8), 1.2));
-    QLinearGradient btnGrad(m_demoStartHitRect.topLeft(), m_demoStartHitRect.bottomLeft());
-    btnGrad.setColorAt(0.0, QColor(0x13, 0x45, 0x63));
-    btnGrad.setColorAt(1.0, QColor(0x0E, 0x31, 0x4A));
-    p.setBrush(btnGrad);
-    p.drawRoundedRect(m_demoStartHitRect, 5, 5);
-
-    titleF.setPixelSize(12);
-    p.setFont(titleF);
-    p.setPen(QColor(0xF0, 0xF9, 0xFF));
-    p.drawText(m_demoStartHitRect, Qt::AlignCenter, QStringLiteral("▶ 启动内置仿真信号源 (Demo)"));
-
     p.restore();
 }

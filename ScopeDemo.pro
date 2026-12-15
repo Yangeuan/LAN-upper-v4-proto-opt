@@ -53,12 +53,10 @@ SOURCES += \
 
 # --- backend: 采集后端抽象接口（网络版与本地直连版共用） ---
 HEADERS += \
-    src/backend/scope_device_backend.h \
-    src/backend/demo_signal_engine.h
+    src/backend/scope_device_backend.h
 
 SOURCES += \
-    src/backend/scope_device_backend.cpp \
-    src/backend/demo_signal_engine.cpp
+    src/backend/scope_device_backend.cpp
 
 # --- local: Windows / Linux 本机直连 PCIe 后端（高速 4 路 + 低速 32 路 + 本地 v2 录盘） ---
 HEADERS += \

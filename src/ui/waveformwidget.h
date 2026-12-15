@@ -71,8 +71,6 @@ public:
     double zoomFactor() const { return m_zoomFactor; }
     void setTraceRenderMode(TraceRenderMode mode);
     TraceRenderMode traceRenderMode() const { return m_traceRenderMode; }
-    void setPhosphorGradingEnabled(bool enabled);
-    bool phosphorGradingEnabled() const { return m_phosphorGrading; }
     void setPersistenceMs(int ms);
     int persistenceMs() const { return m_persistenceMs; }
     void clearPersistence();
@@ -243,10 +241,6 @@ public:
     int calloutChannel() const { return m_calloutCh; }
     MeasureMetric calloutMetric() const { return m_calloutMetric; }
 
-    void setDemoModeBannerState(bool demoActive) {
-        if (m_demoBannerActive != demoActive) { m_demoBannerActive = demoActive; update(); }
-    }
-
 signals:
     void activated(WaveformWidget *widget);
     void titleDoubleClicked(WaveformWidget *widget);
@@ -256,7 +250,6 @@ signals:
     void channelBadgeDoubleClicked(int ch);
     void channelBadgePopupRequested(int ch, const QRect &globalAnchorRect);
     void addChannelBadgeClicked(const QRect &globalAnchorRect);
-    void startDemoRequested();
     void maskViolationDetected(int sourceCh, quint64 failedFrames, quint64 failedPoints);
     void focusChannelChanged(int ch);
     void zoomStateChanged(bool enabled, double factor);
@@ -316,7 +309,6 @@ private:
     void drawChannelBadges(QPainter &p);
     void drawMaskOverlay(QPainter &p, const QRect &r);
     void drawMeasurementCallout(QPainter &p, const QRect &r);
-    void drawEmptyStateOverlay(QPainter &p, const QRect &r);
     void evaluateMaskLatestFrame();
     QVector<double> extractVisibleChannelSamples(int ch, const QRect &r,
                                                  double &outFirstTimeMs, double &outDtMs) const;
@@ -519,7 +511,6 @@ private:
     mutable QRect m_vBadgeRect;
     mutable QRect m_tBadgeRect;
     mutable QRect m_addChannelHitRect;
-    mutable QRect m_demoStartHitRect;
     mutable QRect m_maskBadgeHitRect;
     mutable QVector<BaselineHit> m_baselineHits;
     mutable QVector<BaselineHit> m_badgeHits;
@@ -566,8 +557,6 @@ private:
     mutable QVector<int> m_colMaxY;
     mutable QVector<quint8> m_colHas;
     mutable QVector<QLine> m_colLines;
-    bool m_phosphorGrading = true;
-    bool m_demoBannerActive = false;
 
     // Mask Pass/Fail state
     bool m_maskEnabled = false;

@@ -1612,9 +1612,7 @@ bool MainWindow::exportHtmlReportToFile(const QString &filePath, QString *errOut
 
     const bool live = (!m_stack || m_stack->currentWidget() == m_livePage);
     if (live) {
-        if (isDemoModeEnabled()) {
-            rep.deviceSummary = QStringLiteral("内置 8 通道混合信号仿真源 (Demo Engine)");
-        } else if (isLocalEdition()) {
+        if (isLocalEdition()) {
             rep.deviceSummary = QStringLiteral("本机 PCIe 总线 (%1)")
                 .arg(connectedBoardId() == FRAME_BOARD_ID_WD7104 ? QStringLiteral("WD7104 高速 4 路")
                                                                  : QStringLiteral("WD6522 低速 32 路"));

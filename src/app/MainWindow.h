@@ -47,7 +47,6 @@ class FftPanel;
 class AxisScaleFlyoutPopup;
 class AddChannelQuickPopup;
 class ChannelQuickPopup;
-class DemoSignalEngine;
 class MeasurePanel;
 class ParameterPanel;
 class ProtocolDecodeController;
@@ -187,11 +186,6 @@ public:
     bool savePresetToFile(const QString &filePath, QString *errOut = nullptr) const;
     bool loadPresetFromFile(const QString &filePath, QString *errOut = nullptr);
     void resetToDefaultConfig();
-
-    DemoSignalEngine *demoSignalEngine() const { return m_demoEngine; }
-    QPushButton *demoModeButton() const { return m_demoModeBtn; }
-    bool isDemoModeEnabled() const;
-    void setDemoModeEnabled(bool enabled);
 
 public slots:
     void exportTestReport();
@@ -395,12 +389,8 @@ private:
     ProtocolDecodeController *m_protocolController = nullptr;
     ProtocolErrorMonitor *m_errorMonitor = nullptr;
     DeviceStorageController *m_storageController = nullptr;
-    DemoSignalEngine *m_demoEngine = nullptr;
     ChannelQuickPopup *m_channelQuickPopup = nullptr;
     AddChannelQuickPopup *m_addChannelQuickPopup = nullptr;
-    QPointer<QPushButton> m_demoModeBtn;
-    QAction *m_demoModeAct = nullptr;
-    QAction *m_phosphorGradingAct = nullptr;
     QAction *m_maskEnableAct = nullptr;
     QAction *m_maskStopOnFailAct = nullptr;
 

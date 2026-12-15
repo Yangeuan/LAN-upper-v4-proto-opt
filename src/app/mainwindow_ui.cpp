@@ -16,7 +16,6 @@
 #include "scope_icons.h"
 #include "scope_quick_bar.h"
 #include "channel_quick_popup.h"
-#include "demo_signal_engine.h"
 #include "si_unit_input.h"
 #include "tdms_reader.h"
 #include "toast_notification.h"
@@ -2136,9 +2135,6 @@ void MainWindow::setupUi()
                 refreshQuickBarHorizontalUi();
             });
             connect(w, &WaveformWidget::t0ResetRequested, this, &MainWindow::resetT0ToCenter);
-            connect(w, &WaveformWidget::startDemoRequested, this, [this]() {
-                setDemoModeEnabled(true);
-            });
             connect(w, &WaveformWidget::channelBadgePopupRequested, this,
                     [this, model, live](int ch, const QRect &globalAnchorRect) {
                 if (ch == WaveformModel::kMathChannelIndex) {
@@ -2154,7 +2150,7 @@ void MainWindow::setupUi()
                     [this, w, model, live](const QRect &globalAnchorRect) {
                 if (!m_addChannelQuickPopup || !model) return;
                 const int maxCh = live
-                    ? (isDemoModeEnabled() ? 8 : qBound(1, m_deviceAnalogChannels, model->numChannels()))
+                    ? qBound(1, m_deviceAnalogChannels, model->numChannels())
                     : model->numChannels();
                 const bool canEnable = !(live && m_running && m_sessionArchive);
                 m_addChannelQuickPopup->openForModel(model, maxCh, w->channelMask(), canEnable, globalAnchorRect);
@@ -2285,12 +2281,6 @@ void MainWindow::setupMenus()
     m_singleAct = acqMenu->addAction(QStringLiteral("单次"), this, &MainWindow::singleShot);
     m_autoAct = acqMenu->addAction(QStringLiteral("自动设置"), this, &MainWindow::autoSet);
     acqMenu->addSeparator();
-    m_demoModeAct = acqMenu->addAction(QStringLiteral("内置混合信号演示源 (Demo)"));
-    m_demoModeAct->setCheckable(true);
-    connect(m_demoModeAct, &QAction::triggered, this, [this](bool checked) {
-        setDemoModeEnabled(checked);
-    });
-    acqMenu->addSeparator();
     acqMenu->addAction(QStringLiteral("保存当前参数为设备脱机默认"), this, &MainWindow::saveDeviceDefaultPreset);
     acqMenu->addSeparator();
     acqMenu->addAction(QStringLiteral("50% 触发电平"), this, &MainWindow::applyHalfTriggerLevel);
@@ -2336,21 +2326,6 @@ void MainWindow::setupMenus()
         QStringLiteral("波形连续性检测..."), this, &MainWindow::openContinuityCheckDialog);
     m_continuityCheckAct->setStatusTip(
         QStringLiteral("检测当前波形或存储记录是否存在跳变断点、斜率折点、平直卡死或采样率不足"));
-
-    m_phosphorGradingAct = m_viewMenu->addAction(QStringLiteral("DPO 数字荧光余辉灰度"));
-    m_phosphorGradingAct->setCheckable(true);
-    m_phosphorGradingAct->setChecked(true);
-    connect(m_phosphorGradingAct, &QAction::toggled, this, [this](bool enabled) {
-        for (PlotArea *area : {m_plotArea, m_replayPlotArea}) {
-            if (!area) continue;
-            for (WaveformWidget *w : area->widgets())
-                if (w) w->setPhosphorGradingEnabled(enabled);
-        }
-        ScopeToast::showToast(this,
-                              enabled ? QStringLiteral("已开启 DPO 数字荧光密度灰度渲染")
-                                      : QStringLiteral("已切换为传统单色实线波形渲染"),
-                              ScopeToast::Level::Info, 2200);
-    });
 
     QMenu *maskMenu = m_viewMenu->addMenu(QStringLiteral("模板越界测试 (Mask Pass/Fail)"));
     m_maskEnableAct = maskMenu->addAction(QStringLiteral("启用模板越界判定"));
@@ -2885,27 +2860,6 @@ void MainWindow::setupToolbar()
     updateConnectionUI(ScopeDeviceBackend::Disconnected);
     rightLayout->addWidget(connectionPod);
 
-    m_demoModeBtn = new QPushButton(QStringLiteral("◇ 演示源"), rightGroup);
-    m_demoModeBtn->setObjectName(QStringLiteral("demoSignalToggleBtn"));
-    m_demoModeBtn->setCheckable(true);
-    m_demoModeBtn->setFixedHeight(28);
-    m_demoModeBtn->setCursor(Qt::PointingHandCursor);
-    m_demoModeBtn->setToolTip(QStringLiteral(
-        "开启 / 关闭内置 8 通道混合信号实时仿真源（无需实板即可体验 DPO 荧光毛刺捕获、电源纹波与六大工业/航电协议解码）"));
-    m_demoModeBtn->setStyleSheet(QStringLiteral(
-        "QPushButton#demoSignalToggleBtn {"
-        "  background:#0D1724; color:#7DD3FC; border:1px solid #244763; border-radius:14px;"
-        "  padding:0px 10px; font-size:11px; font-weight:600; min-height:26px;"
-        "}"
-        "QPushButton#demoSignalToggleBtn:hover { background:#13283D; border-color:#38BDF8; color:#FFFFFF; }"
-        "QPushButton#demoSignalToggleBtn:checked {"
-        "  background:#0E3A2D; color:#6EE7B7; border:1px solid #10B981; font-weight:700;"
-        "}"));
-    connect(m_demoModeBtn, &QPushButton::clicked, this, [this](bool checked) {
-        setDemoModeEnabled(checked);
-    });
-    rightLayout->addWidget(m_demoModeBtn);
-
     m_paramsCollapseBtn = new QPushButton(rightGroup);
     m_paramsCollapseBtn->setObjectName(QStringLiteral("topParamsCollapseBtn"));
     m_paramsCollapseBtn->setFixedSize(28, 28);
@@ -3096,9 +3050,6 @@ void MainWindow::setupToolbar()
                 else if (isGenericBusKind(bus))
                     m_protocolDockWidget->setBusOversampleInfo(bus, sr);
             }
-        }
-        if (isDemoModeEnabled() && m_demoEngine) {
-            m_demoEngine->setSampleRateHz(qMax(200000.0, selectedSampleRateHz()));
         }
         statusBar()->showMessage(QStringLiteral("采样率设置为 %1，下一次启动采集时生效")
                                      .arg(m_sampleRateCombo->currentText()), 3000);

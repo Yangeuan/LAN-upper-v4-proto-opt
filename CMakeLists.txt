@@ -48,8 +48,6 @@ set(SCOPE_CORE_SOURCES
     # --- backend ---
     src/backend/scope_device_backend.h
     src/backend/scope_device_backend.cpp
-    src/backend/demo_signal_engine.h
-    src/backend/demo_signal_engine.cpp
 
     # --- local (Win / Linux dual-board PCIe + local v2 recorder) ---
     src/local/local_v2_recorder.h
