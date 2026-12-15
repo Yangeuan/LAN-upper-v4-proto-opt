@@ -26,6 +26,8 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QTemporaryDir>
 #include <array>
 #include <cstdio>
@@ -925,6 +927,27 @@ void testFlagshipUiMaskSiCalloutAndReport()
     auto *plot = win.livePlotArea() ? win.livePlotArea()->activeWidget() : nullptr;
     CHECK(model != nullptr && plot != nullptr);
     if (!model || !plot) return;
+
+    // Cold-boot persistence must always default to 0 ms (Off) with no leftover afterglow
+    CHECK(plot->persistenceMs() == 0);
+    {
+        // Legacy preset JSON with non-standard persistenceMs (e.g. 1200) must normalize cleanly to a valid UI preset
+        const QString legacyPresetPath = QDir(tmp.path()).filePath(QStringLiteral("legacy_persist_1200.json"));
+        QString pErr;
+        CHECK(win.savePresetToFile(legacyPresetPath, &pErr));
+        QFile pf(legacyPresetPath);
+        CHECK(pf.open(QIODevice::ReadOnly));
+        QJsonObject root = QJsonDocument::fromJson(pf.readAll()).object();
+        pf.close();
+        root.insert(QStringLiteral("persistenceMs"), 1200);
+        CHECK(pf.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        pf.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+        pf.close();
+        CHECK(win.loadPresetFromFile(legacyPresetPath, &pErr));
+        CHECK(plot->persistenceMs() == 500);
+        plot->setPersistenceMs(0);
+        CHECK(plot->persistenceMs() == 0);
+    }
 
     // 9.2 Feed clean 10 kHz sine wave @ 2 MSa/s into CH0 ring buffer
     {

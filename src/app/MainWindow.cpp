@@ -2702,6 +2702,24 @@ void MainWindow::applyStateFromJson(const QJsonObject &root)
     m_plotArea->applyTimeScale(tScale);
     syncTriggerReferenceToPlots(true);
     updateCaptureTiming();
+    const int rawPersistMs = root.value(QStringLiteral("persistenceMs")).toInt(0);
+    int normPersistMs = 0;
+    if (rawPersistMs < 0) {
+        normPersistMs = -1;
+    } else if (rawPersistMs > 0) {
+        static const int kPresets[] = {500, 2000, 5000};
+        normPersistMs = kPresets[0];
+        int bestDiff = std::abs(rawPersistMs - kPresets[0]);
+        for (int preset : kPresets) {
+            const int diff = std::abs(rawPersistMs - preset);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                normPersistMs = preset;
+            }
+        }
+    }
+    for (WaveformWidget *pw : m_plotArea->widgets())
+        pw->setPersistenceMs(normPersistMs);
     if (auto *w = m_plotArea->activeWidget()) {
         w->resetHorizontalPositionToReference();
         if (root.contains(QStringLiteral("activeChannelMask")))
@@ -2710,7 +2728,6 @@ void MainWindow::applyStateFromJson(const QJsonObject &root)
         w->setPerChannelVertical(root.value(QStringLiteral("perChannelVertical")).toBool(true));
         w->setTraceRenderMode(static_cast<TraceRenderMode>(
             qBound(0, root.value(QStringLiteral("traceRenderMode")).toInt(0), 2)));
-        w->setPersistenceMs(root.value(QStringLiteral("persistenceMs")).toInt(0));
         w->setXyMode(root.value(QStringLiteral("xyEnabled")).toBool(false),
                      root.value(QStringLiteral("xyChX")).toInt(0),
                      root.value(QStringLiteral("xyChY")).toInt(1));
@@ -2915,8 +2932,11 @@ void MainWindow::applyChannelLabelMode(WaveformWidget::ChannelLabelMode mode, bo
 void MainWindow::loadStateFromSettings()
 {
     QJsonObject obj;
-    if (WorkspacePresetIo::loadLayoutFromSettings(obj))
+    if (WorkspacePresetIo::loadLayoutFromSettings(obj)) {
+        // 冷启动始终默认关闭波形余晖（0 ms），避免历史会话或旧版残留余晖跨重启延续
+        obj.insert(QStringLiteral("persistenceMs"), 0);
         applyStateFromJson(obj);
+    }
 
     const QSettings settings;
     const int savedChLabel = qBound(0, settings.value(QStringLiteral("display/channelLabelMode"), 0).toInt(), 2);

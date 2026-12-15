@@ -1658,6 +1658,24 @@ void ParameterPanel::syncAcqDisplayUi(AcqProcessMode proc, int avgCount, TraceRe
     m_autoRollBtn->setChecked(autoRoll);
     m_renderModeBtns[qBound(0, static_cast<int>(render), 2)]->setChecked(true);
     int pIdx = m_persistCombo->findData(persistMs);
+    if (pIdx < 0) {
+        if (persistMs == 0) {
+            pIdx = m_persistCombo->findData(0);
+        } else if (persistMs < 0) {
+            pIdx = m_persistCombo->findData(-1);
+        } else {
+            int bestDiff = std::numeric_limits<int>::max();
+            for (int i = 0; i < m_persistCombo->count(); ++i) {
+                const int itemMs = m_persistCombo->itemData(i).toInt();
+                if (itemMs <= 0) continue;
+                const int diff = std::abs(itemMs - persistMs);
+                if (diff < bestDiff) {
+                    bestDiff = diff;
+                    pIdx = i;
+                }
+            }
+        }
+    }
     if (pIdx >= 0) m_persistCombo->setCurrentIndex(pIdx);
     m_clearPersistBtn->setVisible(persistMs != 0);
     m_coordModeBtns[xy ? 1 : 0]->setChecked(true);
