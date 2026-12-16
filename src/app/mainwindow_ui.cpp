@@ -2449,21 +2449,38 @@ void MainWindow::setupMenus()
     splitMenu->addAction(QStringLiteral("上下三屏"), this, [this](){ changeSplitMode(PlotArea::TripleVertical); });
     splitMenu->addAction(QStringLiteral("四宫格"),   this, [this](){ changeSplitMode(PlotArea::Quad); });
 
-    if (isLocalEdition()) {
+    if (isLocalEdition() && !supportsAccessModeSwitch()) {
         QMenu *devMenu = m_inlineMenuBar->addMenu(QStringLiteral("设备"));
         if (m_timeZoneMenu) devMenu->addMenu(m_timeZoneMenu);
         QAction *dirAction = devMenu->addAction(QStringLiteral("本地存储目录..."));
-        connect(dirAction, &QAction::triggered, this, &MainWindow::onNetworkSettingsClicked);
+        connect(dirAction, &QAction::triggered, this, &MainWindow::pickLocalStorageDirectory);
         devMenu->addAction(QStringLiteral("本地磁盘容量..."), this, &MainWindow::showDeviceStorageDialog);
         devMenu->addSeparator();
         devMenu->addAction(QStringLiteral("重新扫描本地板卡"), this, &MainWindow::onConnectBtnClicked);
     } else {
-        QMenu *netMenu = m_inlineMenuBar->addMenu(QStringLiteral("网络"));
-        netMenu->addAction(QStringLiteral("立即对时 (时间同步)"), this, &MainWindow::triggerTimeSyncNow);
+        QMenu *netMenu = m_inlineMenuBar->addMenu(supportsAccessModeSwitch()
+            ? QStringLiteral("设备") : QStringLiteral("网络"));
+        if (supportsAccessModeSwitch()) {
+            QMenu *modeSub = netMenu->addMenu(QStringLiteral("接入模式"));
+            auto *modeGrp = new QActionGroup(modeSub);
+            modeGrp->setExclusive(true);
+            m_modeNetworkAct = modeSub->addAction(QStringLiteral("远程下位机 (TCP/IP)"));
+            m_modeNetworkAct->setCheckable(true);
+            m_modeLocalAct = modeSub->addAction(QStringLiteral("本机 PCIe 采集卡直连 (WD7104/WD6522)"));
+            m_modeLocalAct->setCheckable(true);
+            modeGrp->addAction(m_modeNetworkAct);
+            modeGrp->addAction(m_modeLocalAct);
+            connect(m_modeNetworkAct, &QAction::triggered, this, [this]() { switchDeviceAccessMode(false); });
+            connect(m_modeLocalAct, &QAction::triggered, this, [this]() { switchDeviceAccessMode(true); });
+            netMenu->addSeparator();
+        }
+        m_timeSyncMenuAct = netMenu->addAction(QStringLiteral("立即对时 (时间同步)"), this, &MainWindow::triggerTimeSyncNow);
         if (m_timeZoneMenu) netMenu->addMenu(m_timeZoneMenu);
-        QAction *netSettingAction = netMenu->addAction(QStringLiteral("连接与共享设置..."));
-        connect(netSettingAction, &QAction::triggered, this, &MainWindow::onNetworkSettingsClicked);
-        netMenu->addAction(QStringLiteral("下位机状态与容量..."), this, &MainWindow::showDeviceStorageDialog);
+        m_netSettingMenuAct = netMenu->addAction(QStringLiteral("连接与共享设置..."));
+        connect(m_netSettingMenuAct, &QAction::triggered, this, &MainWindow::onNetworkSettingsClicked);
+        m_localDirMenuAct = netMenu->addAction(QStringLiteral("本地存储目录..."), this, &MainWindow::pickLocalStorageDirectory);
+        m_rescanLocalMenuAct = netMenu->addAction(QStringLiteral("重新扫描本地板卡"), this, &MainWindow::onConnectBtnClicked);
+        m_storageMenuAct = netMenu->addAction(QStringLiteral("下位机状态与容量..."), this, &MainWindow::showDeviceStorageDialog);
         netMenu->addSeparator();
         m_restartServiceAct = netMenu->addAction(QStringLiteral("重启下位机采集服务..."), this, [this]() {
             requestHostControl(FRAME_HOST_CONTROL_RESTART_SERVICE, false);
@@ -2474,8 +2491,10 @@ void MainWindow::setupMenus()
         });
         m_forceRebootAct->setEnabled(false);
         netMenu->addSeparator();
-        netMenu->addAction(QStringLiteral("继续读取设备记录"), m_acqController,
-                           &AcquisitionController::resumeShareReading);
+        m_resumeReadMenuAct = netMenu->addAction(QStringLiteral("继续读取设备记录"), m_acqController,
+                                                 &AcquisitionController::resumeShareReading);
+        if (supportsAccessModeSwitch())
+            syncAccessModeUi();
     }
 
     QMenu *helpMenu = m_inlineMenuBar->addMenu(QStringLiteral("帮助"));

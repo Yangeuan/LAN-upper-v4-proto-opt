@@ -562,6 +562,55 @@ void testWd7104EpcsCalibrationAndLegacyNegTrg()
     CHECK(probeRes.diagnostics.size() == 2);
 }
 
+void testUnifiedDualModeSwitchAndDragDropOpen()
+{
+    std::printf("--- 6. Unified Dual-Mode Backend Switch (Network <-> Local PCIe) & Drag/CLI File Open ---\n");
+    QTemporaryDir tmp;
+    CHECK(tmp.isValid());
+
+    QSettings().setValue(QStringLiteral("device/accessMode"), QStringLiteral("network"));
+    MainWindow w(nullptr, MainWindow::Edition::Network, nullptr);
+    CHECK(w.supportsAccessModeSwitch());
+    CHECK(!w.isLocalEdition());
+    CHECK(w.commManager() != nullptr);
+    CHECK(w.acceptDrops());
+
+    // 运行时无缝切换至本机 PCIe 直连模式
+    CHECK(w.switchDeviceAccessMode(true));
+    CHECK(w.isLocalEdition());
+    CHECK(w.commManager() == nullptr);
+    CHECK(w.windowTitle().contains(QStringLiteral("本机直连")));
+
+    // 再切回远程下位机 (TCP/IP) 模式
+    CHECK(w.switchDeviceAccessMode(false));
+    CHECK(!w.isLocalEdition());
+    CHECK(w.commManager() != nullptr);
+    CHECK(w.windowTitle() == QStringLiteral("加固型分布式存储示波器"));
+
+    // 验证拖拽 / CLI 路径打开 .tdms 与 .json 预设
+    auto *liveModel = w.model();
+    CHECK(liveModel != nullptr);
+    if (liveModel) {
+        auto &c0 = liveModel->channelWritable(0);
+        c0.enabled = c0.visible = true;
+        c0.sampleRate = 1000000.0;
+        c0.rangeVpp = 5.0;
+        c0.probe = 1.0;
+        c0.cardRange = 0;
+        c0.samples.resize(256);
+        for (int i = 0; i < 256; ++i) c0.samples[i] = qint16((i * 123) % 8000 - 4000);
+        c0.offlineData = true;
+
+        const QString tdmsPath = QDir(tmp.path()).filePath(QStringLiteral("drop_test.tdms"));
+        const QString jsonPath = QDir(tmp.path()).filePath(QStringLiteral("drop_preset.json"));
+        QString err;
+        CHECK(w.exportTdmsToFile(tdmsPath, &err));
+        CHECK(w.savePresetToFile(jsonPath, &err));
+        CHECK(w.openDroppedOrCliPath(tdmsPath, &err));
+        CHECK(w.openDroppedOrCliPath(jsonPath, &err));
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -579,6 +628,7 @@ int main(int argc, char **argv)
     testContinuousStreamingAndLocalV2Recording();
     testRepeatTriggerV2Rounds();
     testWd7104EpcsCalibrationAndLegacyNegTrg();
+    testUnifiedDualModeSwitchAndDragDropOpen();
 
     std::printf("\n========================================\n");
     std::printf("Local PCIe Backend Tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

@@ -51,12 +51,14 @@ SOURCES += \
     src/app/scope_thread_pools.cpp \
     src/app/test_report_exporter.cpp
 
-# --- backend: 采集后端抽象接口（网络版与本地直连版共用） ---
+# --- backend: 采集后端抽象接口（统一双模：远程网络与本地 PCIe 共用） ---
 HEADERS += \
-    src/backend/scope_device_backend.h
+    src/backend/scope_device_backend.h \
+    src/backend/unified_device_backend.h
 
 SOURCES += \
-    src/backend/scope_device_backend.cpp
+    src/backend/scope_device_backend.cpp \
+    src/backend/unified_device_backend.cpp
 
 # --- local: Windows / Linux 本机直连 PCIe 后端（高速 4 路 + 低速 32 路 + 本地 v2 录盘） ---
 HEADERS += \

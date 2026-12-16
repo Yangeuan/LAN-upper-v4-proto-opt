@@ -23,6 +23,7 @@
 #include "scope_quick_bar.h"
 #include "scope_theme.h"
 #include "scope_thread_pools.h"
+#include "unified_device_backend.h"
 #include "voltageconverter.h"
 #include "waveformwidget.h"
 #include "workspace_preset_io.h"
@@ -36,6 +37,8 @@
 #include <QDebug>
 #include <QDir>
 #include <QDockWidget>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QFileDialog>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -48,6 +51,8 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QMimeData>
+#include <QUrl>
 #include <QResizeEvent>
 #include <QScreen>
 #include <QSettings>
@@ -663,13 +668,17 @@ MainWindow::MainWindow(QWidget *parent, Edition edition, ScopeDeviceBackend *inj
     : QMainWindow(parent), m_edition(edition)
 {
     ensureScopeUiResourcesLoaded();
+    setAcceptDrops(true);
     if (injectedBackend && injectedBackend->isLocalBackend()) {
         m_edition = Edition::LocalPcie;
     }
-    setWindowTitle(isLocalEdition()
-        ? QStringLiteral("加固型存储示波器（本机直连版）")
-        : QStringLiteral("加固型分布式存储示波器"));
-    if (!isLocalEdition()) {
+    if (edition != Edition::LocalPcie && !injectedBackend) {
+        WorkspacePresetIo::migrateLegacyNetworkSettings();
+        const QSettings settings;
+        m_deviceAddress = settings.value(QStringLiteral("network/address"), m_deviceAddress).toString();
+        m_devicePort = static_cast<quint16>(settings.value(QStringLiteral("network/port"), m_devicePort).toUInt());
+        m_sharePath = settings.value(QStringLiteral("network/share"), m_sharePath).toString();
+    } else if (!isLocalEdition()) {
         WorkspacePresetIo::migrateLegacyNetworkSettings();
         const QSettings settings;
         m_deviceAddress = settings.value(QStringLiteral("network/address"), m_deviceAddress).toString();
@@ -683,11 +692,20 @@ MainWindow::MainWindow(QWidget *parent, Edition edition, ScopeDeviceBackend *inj
     if (injectedBackend) {
         m_comm = injectedBackend;
         if (!m_comm->parent()) m_comm->setParent(this);
-    } else if (isLocalEdition()) {
+    } else if (edition == Edition::LocalPcie) {
         m_comm = new LocalPcieBackend(m_model, this);
     } else {
-        m_comm = new TcpCommManager(m_model, this);
+        const QString savedMode = QSettings().value(QStringLiteral("device/accessMode"),
+                                                    QStringLiteral("network")).toString().trimmed().toLower();
+        const auto initMode = (savedMode == QLatin1String("local"))
+            ? UnifiedDeviceBackend::AccessMode::LocalPcie
+            : UnifiedDeviceBackend::AccessMode::Network;
+        m_unifiedBackend = new UnifiedDeviceBackend(m_model, initMode, this);
+        m_comm = m_unifiedBackend;
     }
+    setWindowTitle(isLocalEdition()
+        ? QStringLiteral("加固型存储示波器（本机直连版）")
+        : QStringLiteral("加固型分布式存储示波器"));
     connect(m_comm, &ScopeDeviceBackend::uploadArrived, this, &MainWindow::onUploadArrived);
     connect(m_comm, &ScopeDeviceBackend::previewDataArrived, this,
             [this](uint32_t, uint64_t firstPoint, uint64_t, uint16_t, uint16_t pointCount, uint8_t flags, uint8_t) {
@@ -1382,6 +1400,145 @@ MainWindow::~MainWindow()
     if (m_generalDock) m_generalDock->disconnect(this);
     if (m_generalDock && m_topConsoleBox) m_generalDock->disconnect(m_topConsoleBox);
     if (m_quickBar) m_quickBar->disconnect(this);
+}
+
+TcpCommManager *MainWindow::commManager() const
+{
+    if (m_unifiedBackend)
+        return m_unifiedBackend->isLocalBackend() ? nullptr : m_unifiedBackend->networkBackend();
+    return qobject_cast<TcpCommManager *>(m_comm);
+}
+
+bool MainWindow::switchDeviceAccessMode(bool localPcie)
+{
+    if (!m_unifiedBackend) return false;
+    const auto target = localPcie
+        ? UnifiedDeviceBackend::AccessMode::LocalPcie
+        : UnifiedDeviceBackend::AccessMode::Network;
+    if (m_unifiedBackend->accessMode() == target) {
+        syncAccessModeUi();
+        return true;
+    }
+    if (m_running) {
+        showStatusBarWarning(QStringLiteral("请先停止当前采集，再切换设备接入模式"), 3000);
+        syncAccessModeUi();
+        return false;
+    }
+
+    resetBoardCapsToDefault();
+    m_unifiedBackend->setAccessMode(target);
+    QSettings().setValue(QStringLiteral("device/accessMode"),
+                         localPcie ? QStringLiteral("local") : QStringLiteral("network"));
+    if (m_storageController) m_storageController->clearStorageInfo();
+    syncAccessModeUi();
+    updateConnectionUI(m_comm->connectionState());
+    updateAcquisitionControls();
+    tryAutoConnect();
+
+    const QString tip = localPcie
+        ? QStringLiteral("已切换至「本机 PCIe 采集卡直连」模式")
+        : QStringLiteral("已切换至「远程下位机 (TCP/IP)」模式");
+    statusBar()->showMessage(tip, 4000);
+    appendLog(tip);
+    ScopeToast::showToast(this, tip, ScopeToast::Level::Info, 2600);
+    return true;
+}
+
+void MainWindow::syncAccessModeUi()
+{
+    const bool local = isLocalEdition();
+    setWindowTitle(local
+        ? QStringLiteral("加固型存储示波器（本机直连模式）")
+        : QStringLiteral("加固型分布式存储示波器"));
+    if (m_modeNetworkAct) m_modeNetworkAct->setChecked(!local);
+    if (m_modeLocalAct) m_modeLocalAct->setChecked(local);
+    if (m_timeSyncMenuAct) m_timeSyncMenuAct->setVisible(!local);
+    if (m_netSettingMenuAct) m_netSettingMenuAct->setVisible(!local);
+    if (m_localDirMenuAct) m_localDirMenuAct->setVisible(local);
+    if (m_rescanLocalMenuAct) m_rescanLocalMenuAct->setVisible(local);
+    if (m_restartServiceAct) m_restartServiceAct->setVisible(!local);
+    if (m_forceRebootAct) m_forceRebootAct->setVisible(!local);
+    if (m_resumeReadMenuAct) m_resumeReadMenuAct->setVisible(!local);
+    if (m_storageMenuAct) {
+        m_storageMenuAct->setText(local
+            ? QStringLiteral("本地磁盘容量...")
+            : QStringLiteral("下位机状态与容量..."));
+    }
+    if (m_timeSyncLabel) {
+        m_timeSyncLabel->setText(local ? QStringLiteral("本机时钟") : QStringLiteral("未对时"));
+    }
+}
+
+bool MainWindow::openDroppedOrCliPath(const QString &filePath, QString *errOut)
+{
+    const QFileInfo fi(filePath.trimmed());
+    if (!fi.exists()) {
+        if (errOut) *errOut = QStringLiteral("文件或目录不存在：%1").arg(filePath);
+        return false;
+    }
+    const QString suffix = fi.suffix().toLower();
+    if (fi.isFile() &&
+        (suffix == QLatin1String("json") || suffix == QLatin1String("wdcfg")) &&
+        fi.fileName().compare(QStringLiteral("record.json"), Qt::CaseInsensitive) != 0) {
+        const bool ok = loadPresetFromFile(fi.absoluteFilePath(), errOut);
+        if (ok) {
+            ScopeToast::showToast(this,
+                QStringLiteral("已导入工作区预设：%1").arg(fi.fileName()),
+                ScopeToast::Level::Success, 2600);
+        }
+        return ok;
+    }
+    const bool ok = openReplayFile(fi.absoluteFilePath(), errOut);
+    if (ok) {
+        ScopeToast::showToast(this,
+            QStringLiteral("已打开回放：%1").arg(fi.fileName()),
+            ScopeToast::Level::Success, 2600);
+    }
+    return ok;
+}
+
+void MainWindow::dragEnterEvent(QDragEnterEvent *event)
+{
+    if (!event || !event->mimeData() || !event->mimeData()->hasUrls()) {
+        QMainWindow::dragEnterEvent(event);
+        return;
+    }
+    for (const QUrl &url : event->mimeData()->urls()) {
+        if (!url.isLocalFile()) continue;
+        const QFileInfo fi(url.toLocalFile());
+        if (!fi.exists()) continue;
+        const QString ext = fi.suffix().toLower();
+        if (fi.isDir() || ext == QLatin1String("tdms") || ext == QLatin1String("csv") ||
+            ext == QLatin1String("bin") || ext == QLatin1String("raw") ||
+            ext == QLatin1String("json") || ext == QLatin1String("wdcfg")) {
+            event->acceptProposedAction();
+            return;
+        }
+    }
+    QMainWindow::dragEnterEvent(event);
+}
+
+void MainWindow::dropEvent(QDropEvent *event)
+{
+    if (!event || !event->mimeData() || !event->mimeData()->hasUrls()) {
+        QMainWindow::dropEvent(event);
+        return;
+    }
+    for (const QUrl &url : event->mimeData()->urls()) {
+        if (!url.isLocalFile()) continue;
+        const QString localPath = url.toLocalFile();
+        QString err;
+        if (openDroppedOrCliPath(localPath, &err)) {
+            event->acceptProposedAction();
+            return;
+        }
+        if (!err.isEmpty()) {
+            ScopeToast::showToast(this, QStringLiteral("打开失败：%1").arg(err),
+                                  ScopeToast::Level::Error, 4000);
+            statusBar()->showMessage(err, 5000);
+            return;
+        }
+    }
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)
@@ -5339,24 +5496,40 @@ void MainWindow::applyConnectionAndShareSettings(const QString &address, quint16
     }
 }
 
+void MainWindow::pickLocalStorageDirectory()
+{
+    const QString currentDir = effectiveShareRoot();
+    const QString picked = QFileDialog::getExistingDirectory(
+        this, QStringLiteral("选择本地波形录盘与回放根目录"), currentDir);
+    if (picked.isEmpty()) return;
+    m_comm->setLocalStorageRoot(picked);
+    m_acqController->setSharePath(m_comm->localStorageRoot());
+    updateConnectionUI(m_comm->connectionState());
+    if (m_storageController) m_storageController->clearStorageInfo();
+    refreshDeviceStorageInfo(true);
+    if (m_stack->currentWidget() == m_replayPage &&
+        m_replayBrowser && m_replayBrowser->currentWidget() == m_recordPanel) {
+        openStoredRecordAt(effectiveShareRoot(), 0, false);
+    }
+    statusBar()->showMessage(
+        QStringLiteral("本地存储目录已切换为：%1").arg(QDir::toNativeSeparators(m_comm->localStorageRoot())), 4000);
+}
+
 void MainWindow::onNetworkSettingsClicked()
 {
     if (isLocalEdition()) {
-        const QString currentDir = effectiveShareRoot();
-        const QString picked = QFileDialog::getExistingDirectory(
-            this, QStringLiteral("选择本地波形录盘与回放根目录"), currentDir);
-        if (picked.isEmpty()) return;
-        m_comm->setLocalStorageRoot(picked);
-        m_acqController->setSharePath(m_comm->localStorageRoot());
-        updateConnectionUI(m_comm->connectionState());
-        if (m_storageController) m_storageController->clearStorageInfo();
-        refreshDeviceStorageInfo(true);
-        if (m_stack->currentWidget() == m_replayPage &&
-            m_replayBrowser && m_replayBrowser->currentWidget() == m_recordPanel) {
-            openStoredRecordAt(effectiveShareRoot(), 0, false);
+        if (supportsAccessModeSwitch() && m_connSettingsBtn && sender() == m_connSettingsBtn) {
+            QMenu menu(this);
+            menu.addAction(QStringLiteral("选择本地录盘与回放目录..."), this, &MainWindow::pickLocalStorageDirectory);
+            menu.addAction(QStringLiteral("重新扫描本地 PCIe 采集卡"), this, &MainWindow::onConnectBtnClicked);
+            menu.addSeparator();
+            menu.addAction(QStringLiteral("切换至「远程下位机 (TCP/IP)」模式"), this, [this]() {
+                switchDeviceAccessMode(false);
+            });
+            menu.exec(m_connSettingsBtn->mapToGlobal(QPoint(0, m_connSettingsBtn->height())));
+            return;
         }
-        statusBar()->showMessage(
-            QStringLiteral("本地存储目录已切换为：%1").arg(QDir::toNativeSeparators(m_comm->localStorageRoot())), 4000);
+        pickLocalStorageDirectory();
         return;
     }
     const QString scanHost = m_storageController ? m_storageController->shareScanHost() : QString();

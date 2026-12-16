@@ -32,6 +32,8 @@ class QActionGroup;
 class QApplication;
 class QCloseEvent;
 class QDockWidget;
+class QDragEnterEvent;
+class QDropEvent;
 class QFrame;
 class QMenu;
 class QStackedWidget;
@@ -57,6 +59,7 @@ class ProtocolPanel;
 class RecordReplayPanel;
 class ReplayTimelineBar;
 class ScopeQuickBar;
+class UnifiedDeviceBackend;
 class WaveformWidget;
 
 class MainWindow : public QMainWindow
@@ -93,9 +96,11 @@ public:
     // 公开检查与自动化验证接口
     Edition edition() const { return m_edition; }
     bool isLocalEdition() const { return m_edition == Edition::LocalPcie || (m_comm && m_comm->isLocalBackend()); }
+    bool supportsAccessModeSwitch() const { return m_unifiedBackend != nullptr; }
+    bool switchDeviceAccessMode(bool localPcie);
     WaveformModel *model() const { return m_model; }
     ScopeDeviceBackend *deviceBackend() const { return m_comm; }
-    TcpCommManager *commManager() const { return qobject_cast<TcpCommManager *>(m_comm); }
+    TcpCommManager *commManager() const;
     AcquisitionController *acquisitionController() const { return m_acqController; }
     PlotArea *livePlotArea() const { return m_plotArea; }
     ParameterPanel *liveParamPanel() const { return m_paramPanel; }
@@ -177,6 +182,7 @@ public:
     void resetDockLayout();
 
     bool openReplayFile(const QString &filePath, QString *errOut = nullptr);
+    bool openDroppedOrCliPath(const QString &filePath, QString *errOut = nullptr);
     bool openStoredRecordAt(const QString &root, quint32 round = 0, bool autoOpenSingle = false, QString *errOut = nullptr);
     bool exportTdmsToFile(const QString &filePath, QString *errOut = nullptr);
     bool exportCsvToFile(const QString &filePath, quint64 firstPoint = 0, quint64 endPoint = 0,
@@ -192,6 +198,8 @@ public slots:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
 
 private slots:
     void startStop();
@@ -345,6 +353,8 @@ private:
     void forceTrigger();
     void updateCaptureTiming();
     void onNetworkSettingsClicked();
+    void pickLocalStorageDirectory();
+    void syncAccessModeUi();
     void refreshRemoteShares(const QString &hostOverride = {});
     void applyConnectionAndShareSettings(const QString &address, quint16 port,
                                          const QString &sharePath, bool forceConnect);
@@ -385,6 +395,15 @@ private:
     bool m_replayFileTriggerValid = false;
     WaveFileTrigger m_replayFileTrigger{};
     ScopeDeviceBackend *m_comm = nullptr;
+    UnifiedDeviceBackend *m_unifiedBackend = nullptr;
+    QAction *m_modeNetworkAct = nullptr;
+    QAction *m_modeLocalAct = nullptr;
+    QAction *m_timeSyncMenuAct = nullptr;
+    QAction *m_netSettingMenuAct = nullptr;
+    QAction *m_localDirMenuAct = nullptr;
+    QAction *m_rescanLocalMenuAct = nullptr;
+    QAction *m_storageMenuAct = nullptr;
+    QAction *m_resumeReadMenuAct = nullptr;
     AcquisitionController *m_acqController = nullptr;
     ProtocolDecodeController *m_protocolController = nullptr;
     ProtocolErrorMonitor *m_errorMonitor = nullptr;

@@ -48,6 +48,8 @@ set(SCOPE_CORE_SOURCES
     # --- backend ---
     src/backend/scope_device_backend.h
     src/backend/scope_device_backend.cpp
+    src/backend/unified_device_backend.h
+    src/backend/unified_device_backend.cpp
 
     # --- local (Win / Linux dual-board PCIe + local v2 recorder) ---
     src/local/local_v2_recorder.h

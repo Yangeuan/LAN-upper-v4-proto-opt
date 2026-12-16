@@ -5,11 +5,14 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QIcon>
 #include <QLibraryInfo>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QSettings>
 #include <QStandardPaths>
+#include <QTimer>
 #include <QTranslator>
 #include <cstdio>
 #include <cstdlib>
@@ -98,11 +101,31 @@ int main(int argc, char *argv[])
     qInstallMessageHandler(writeApplicationLog);
     qInfo().noquote() << QStringLiteral("Log file: %1").arg(applicationLog.fileName());
 
+    // 解析命令行参数：支持 --local / --network 切换默认接入模式，以及直接传入 .tdms/.csv/.json/记录目录路径
+    QString startupOpenPath;
+    const QStringList cliArgs = QCoreApplication::arguments();
+    for (int i = 1; i < cliArgs.size(); ++i) {
+        const QString arg = cliArgs.at(i).trimmed();
+        if (arg.isEmpty()) continue;
+        if (arg == QLatin1String("--local") || arg == QLatin1String("-local")) {
+            QSettings().setValue(QStringLiteral("device/accessMode"), QStringLiteral("local"));
+        } else if (arg == QLatin1String("--network") || arg == QLatin1String("-network")) {
+            QSettings().setValue(QStringLiteral("device/accessMode"), QStringLiteral("network"));
+        } else if (!arg.startsWith(QLatin1Char('-')) && startupOpenPath.isEmpty() && QFileInfo::exists(arg)) {
+            startupOpenPath = arg;
+        }
+    }
+
     // 应用硬朗工业仪表深色主题。
     MainWindow::applyIndustrialTheme(app);
     MainWindow w(nullptr, edition);
     w.resize(1600, 900);
     w.show();
+    if (!startupOpenPath.isEmpty()) {
+        QTimer::singleShot(0, &w, [&w, startupOpenPath]() {
+            w.openDroppedOrCliPath(startupOpenPath);
+        });
+    }
 
     return app.exec();
 }

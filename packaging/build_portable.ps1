@@ -1,6 +1,6 @@
 ﻿param(
-    [ValidateSet("Network", "Local", "Both")]
-    [string]$Edition = "Network",
+    [ValidateSet("Unified", "Network", "Local", "Both")]
+    [string]$Edition = "Unified",
     [string]$QtBaseDir = "",
     [string]$CMakeExe = ""
 )
@@ -59,7 +59,7 @@ $srcJunc   = Join-Path $tmpRoot "src_junc"
 $bldApp    = Join-Path $tmpRoot "portable_cmake_bld"
 $stageBase = Join-Path $tmpRoot "portable_stage"
 
-$buildNetwork = ($Edition -eq "Network" -or $Edition -eq "Both")
+$buildNetwork = ($Edition -eq "Unified" -or $Edition -eq "Network" -or $Edition -eq "Both")
 $buildLocal   = ($Edition -eq "Local"   -or $Edition -eq "Both")
 
 function Remove-JunctionSafe([string]$path) {
@@ -355,13 +355,16 @@ try {
     if ($buildNetwork) {
         $netReadme = @"
 ====================================================================
-  加固型分布式存储示波器 - 绿色免安装版 (Windows 7 SP1 / 10 / 11 x64)
+  加固型分布式存储示波器 - 统一双模绿色免安装版 (Win7 SP1 / 10 / 11 x64)
 ====================================================================
 
-一、运行环境要求
+一、运行环境与统一双模说明
   - 操作系统：Windows 7 SP1 (64位) / Windows 10 (64位) / Windows 11 (64位)
   - 无需安装任何运行库，解压后直接双击「加固型分布式存储示波器.exe」即可启动。
-  - 若在老旧 Windows 7 机器上使用，请确认已安装 Windows 7 SP1（无须额外安装 VC++ 运行库）。
+  - 同一程序内置两种接入模式，可在顶部菜单「设备 -> 接入模式」随时一键切换（也支持 --local / --network 启动参数）：
+    1) 远程下位机 (TCP/IP)：通过网口（TCP/UDP 9000）连接 RK3588 下位机；
+    2) 本机 PCIe 采集卡直连：将 64 位驱动库（WDOSC.dll / WDDAQ2.dll）放入同级 drivers\ 目录即可零网络直采（详见 drivers\驱动部署说明.txt）。
+  - 支持直接将 .tdms / .csv / .json 预设或录盘目录拖入窗口打开。
 
 二、本版核心功能与优化
   1. 双板卡自动识别与 V3 通信协议：
@@ -375,11 +378,11 @@ try {
 "@
         $netExe = Join-Path $bldApp "ScopeNetwork.exe"
         Publish-PortableEdition `
-            -editionKey "Network" `
+            -editionKey $(if ($Edition -eq "Unified") { "Unified" } else { "Network" }) `
             -builtExe $netExe `
             -appName "加固型分布式存储示波器" `
             -readmeText $netReadme `
-            -includeDriversDir $false
+            -includeDriversDir $true
 
         $localRelDir = Join-Path $srcReal "release"
         if (-not (Test-Path $localRelDir)) { New-Item -ItemType Directory -Path $localRelDir -Force | Out-Null }
