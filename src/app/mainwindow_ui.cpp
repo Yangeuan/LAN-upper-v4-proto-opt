@@ -2429,12 +2429,20 @@ void MainWindow::setupMenus()
     m_layoutMenu->addAction(QStringLiteral("全景分析工作台"), this, [this]() {
         applyWorkspacePreset(WorkspacePreset::FullAnalysis);
     });
+    m_layoutMenu->addAction(QStringLiteral("双屏独立悬浮布局"), this, [this]() {
+        applyWorkspacePreset(WorkspacePreset::DualScreenFloat);
+    });
     m_layoutMenu->addSeparator();
+    m_layoutMenu->addAction(QStringLiteral("全部停靠回主窗"), this, &MainWindow::dockAllFloatingWindows);
     m_layoutMenu->addAction(QStringLiteral("专注全屏波形 (F11)"), this, &MainWindow::toggleZenMode);
     m_layoutMenu->addSeparator();
     m_layoutMenu->addAction(QStringLiteral("恢复默认布局"), this, &MainWindow::resetDockLayout);
 
     m_viewMenu->addMenu(m_layoutMenu);
+    m_viewMenu->addAction(QStringLiteral("双屏独立悬浮布局"), this, [this]() {
+        applyWorkspacePreset(WorkspacePreset::DualScreenFloat);
+    });
+    m_viewMenu->addAction(QStringLiteral("全部停靠回主窗"), this, &MainWindow::dockAllFloatingWindows);
     auto *zenAct = m_viewMenu->addAction(QStringLiteral("专注全屏波形"), this, &MainWindow::toggleZenMode, Qt::Key_F11);
     addAction(zenAct);
     addAction(m_generalDock->toggleViewAction());

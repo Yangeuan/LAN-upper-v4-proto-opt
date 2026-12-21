@@ -8,10 +8,14 @@
 #include <QAction>
 #include <QApplication>
 #include <QDir>
+#include <QDockWidget>
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QLabel>
+#include <QMenu>
 #include <QPushButton>
+#include <QScreen>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QThread>
@@ -611,6 +615,50 @@ void testUnifiedDualModeSwitchAndDragDropOpen()
     }
 }
 
+void testDualScreenFloatingWorkspaceLayout()
+{
+    std::printf("--- 7. Dual-Screen Floating Workspace Layout & Dock-All Recovery ---\n");
+    QTemporaryDir tmp;
+    CHECK(tmp.isValid());
+
+    auto *backend = new LocalPcieBackend(nullptr);
+    backend->setLocalStorageRoot(tmp.path());
+    backend->setCustomBoardProbe([]() { return LocalBoardProbeResult{}; });
+
+    MainWindow w(nullptr, MainWindow::Edition::LocalPcie, backend);
+    w.applyWorkspacePreset(MainWindow::WorkspacePreset::DualScreenFloat);
+
+    CHECK(w.protocolDock() != nullptr && w.protocolDock()->isFloating() && !w.protocolDock()->isHidden());
+    CHECK(w.fftDock() != nullptr && w.fftDock()->isFloating() && !w.fftDock()->isHidden());
+    CHECK(w.measureDock() != nullptr && w.measureDock()->isFloating() && !w.measureDock()->isHidden());
+    CHECK(w.model() != nullptr && w.model()->fftConfig().enabled);
+    CHECK(w.replayModel() != nullptr && w.replayModel()->fftConfig().enabled);
+    CHECK(w.isTopParamsCollapsed());
+
+    // 确认菜单栏中存在「双屏独立悬浮布局」与「全部停靠回主窗」入口
+    auto hasMenuAction = [](QMenu *menu, const QString &text) {
+        if (!menu) return false;
+        for (QAction *act : menu->actions()) {
+            if (act && act->text() == text) return true;
+        }
+        return false;
+    };
+    CHECK(hasMenuAction(w.layoutMenu(), QStringLiteral("双屏独立悬浮布局")));
+    CHECK(hasMenuAction(w.layoutMenu(), QStringLiteral("全部停靠回主窗")));
+    CHECK(hasMenuAction(w.viewMenu(), QStringLiteral("双屏独立悬浮布局")));
+    CHECK(hasMenuAction(w.viewMenu(), QStringLiteral("全部停靠回主窗")));
+
+    w.dockAllFloatingWindows();
+    CHECK(!w.protocolDock()->isFloating());
+    CHECK(!w.fftDock()->isFloating());
+    CHECK(!w.measureDock()->isFloating());
+    CHECK(!w.generalDock()->isFloating());
+    CHECK(!w.channelsDock()->isFloating());
+    CHECK(!w.acqDisplayDock()->isFloating());
+    CHECK(!w.mathDock()->isFloating());
+    CHECK(!w.cursorDock()->isFloating());
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -629,6 +677,7 @@ int main(int argc, char **argv)
     testRepeatTriggerV2Rounds();
     testWd7104EpcsCalibrationAndLegacyNegTrg();
     testUnifiedDualModeSwitchAndDragDropOpen();
+    testDualScreenFloatingWorkspaceLayout();
 
     std::printf("\n========================================\n");
     std::printf("Local PCIe Backend Tests: %d PASSED, %d FAILED\n", g_pass, g_fail);

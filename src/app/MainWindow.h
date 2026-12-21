@@ -80,7 +80,8 @@ public:
         PrecisionMeasure,
         TriggerCapture,
         FullAnalysis,
-        ZenFullPlot
+        ZenFullPlot,
+        DualScreenFloat
     };
 
     enum class Edition {
@@ -195,6 +196,7 @@ public:
 
 public slots:
     void exportTestReport();
+    void dockAllFloatingWindows();
 
 protected:
     void closeEvent(QCloseEvent *event) override;

@@ -41,6 +41,7 @@
 #include <QDropEvent>
 #include <QFileDialog>
 #include <QFrame>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHostAddress>
 #include <QJsonArray>
@@ -61,6 +62,7 @@
 #include <QStatusBar>
 #include <QToolButton>
 #include <QThread>
+#include <QWindow>
 #include <QtConcurrentRun>
 #include <QtEndian>
 #include <algorithm>
@@ -3386,6 +3388,106 @@ void MainWindow::applyWorkspacePreset(WorkspacePreset preset)
         statusBar()->showMessage(QStringLiteral("已切换至「全景分析工作台」布局"), 2500);
         break;
 
+    case WorkspacePreset::DualScreenFloat: {
+        setTopParamsCollapsed(true);
+        syncTopConsoleGeometry();
+        resizeDocks({m_channelsDock}, {280}, Qt::Horizontal);
+
+        auto toKind = [](DecodeBus b) -> ProtocolBusKind {
+            switch (b) {
+            case DecodeBus::Spi:      return ProtocolBusKind::Spi;
+            case DecodeBus::I2c:      return ProtocolBusKind::I2c;
+            case DecodeBus::Can:      return ProtocolBusKind::Can;
+            case DecodeBus::Arinc429: return ProtocolBusKind::Arinc429;
+            case DecodeBus::Mil1553:  return ProtocolBusKind::Mil1553;
+            case DecodeBus::Serial:
+            default:                  return ProtocolBusKind::Serial;
+            }
+        };
+        if (m_protocolDockWidget)
+            m_protocolDockWidget->setReservedBus(QString());
+        if (m_protocolController)
+            m_protocolController->setActiveBus(toKind(m_reservedDecodeBus), true);
+
+        const QList<QDockWidget *> floatDocks = {m_protocolDock, m_fftDock, m_measureDock};
+        for (QDockWidget *dock : floatDocks) {
+            if (!dock) continue;
+            if (DockTitleBar *tb = dockTitleBar(dock))
+                tb->setPinned(false);
+            dock->setFloating(true);
+            dock->show();
+            dock->raise();
+        }
+
+        QScreen *primaryScr = (windowHandle() && windowHandle()->screen())
+                                  ? windowHandle()->screen()
+                                  : QGuiApplication::primaryScreen();
+        QScreen *secondaryScr = nullptr;
+        for (QScreen *s : QGuiApplication::screens()) {
+            if (s && s != primaryScr) {
+                secondaryScr = s;
+                break;
+            }
+        }
+
+        auto placeFloating = [](QDockWidget *dock, const QRect &target, const QRect &avail) {
+            if (!dock) return;
+            const int fTop = qMax(0, dock->geometry().top() - dock->frameGeometry().top());
+            const int fBottom = qMax(0, dock->frameGeometry().bottom() - dock->geometry().bottom());
+            const int fLeft = qMax(0, dock->geometry().left() - dock->frameGeometry().left());
+            const int fRight = qMax(0, dock->frameGeometry().right() - dock->geometry().right());
+            const int safeTop = fTop > 0 ? fTop : 0;
+            const int safeLeft = fLeft > 0 ? fLeft : 0;
+            const int safeRight = fRight > 0 ? fRight : 0;
+            const int safeBottom = fBottom > 0 ? fBottom : 0;
+
+            const int w = qBound(200, target.width() - safeLeft - safeRight, qMax(200, avail.width() - safeLeft - safeRight));
+            const int h = qBound(140, target.height() - safeTop - safeBottom, qMax(140, avail.height() - safeTop - safeBottom));
+            const int minX = avail.left() + safeLeft;
+            const int maxX = qMax(minX, avail.right() + 1 - safeRight - w);
+            const int minY = avail.top() + safeTop;
+            const int maxY = qMax(minY, avail.bottom() + 1 - safeBottom - h);
+            const int x = qBound(minX, target.left() + safeLeft, maxX);
+            const int y = qBound(minY, target.top() + safeTop, maxY);
+            dock->setGeometry(x, y, w, h);
+        };
+
+        if (secondaryScr) {
+            const QRect avail = secondaryScr->availableGeometry();
+            const int leftW = qRound(avail.width() * 0.52);
+            const int rightW = avail.width() - leftW;
+            const int topH = qRound(avail.height() * 0.54);
+            const int botH = avail.height() - topH;
+
+            placeFloating(m_protocolDock, QRect(avail.left(), avail.top(), leftW, avail.height()), avail);
+            placeFloating(m_fftDock,      QRect(avail.left() + leftW, avail.top(), rightW, topH), avail);
+            placeFloating(m_measureDock,  QRect(avail.left() + leftW, avail.top() + topH, rightW, botH), avail);
+
+            const QString msg = QStringLiteral("已切换至「双屏独立悬浮布局」：协议 / FFT / 测量已平铺至副屏");
+            ScopeToast::showToast(this, msg, ScopeToast::Level::Success, 3000);
+            statusBar()->showMessage(msg, 3500);
+        } else {
+            const QRect avail = primaryScr ? primaryScr->availableGeometry() : QRect(0, 0, 1280, 720);
+            const int protoW = qMin(760, qMax(360, avail.width() - 60));
+            const int protoH = qMin(440, qMax(240, avail.height() - 100));
+            const int fftW   = qMin(640, qMax(320, avail.width() - 100));
+            const int fftH   = qMin(320, qMax(200, avail.height() - 120));
+            const int measW  = qMin(640, qMax(320, avail.width() - 140));
+            const int measH  = qMin(240, qMax(160, avail.height() - 140));
+
+            const int baseX = avail.left() + 40;
+            const int baseY = avail.top() + 56;
+            placeFloating(m_protocolDock, QRect(baseX, baseY, protoW, protoH), avail);
+            placeFloating(m_fftDock,      QRect(baseX + 48, baseY + 42, fftW, fftH), avail);
+            placeFloating(m_measureDock,  QRect(baseX + 96, baseY + 84, measW, measH), avail);
+
+            const QString msg = QStringLiteral("已切换至「双屏独立悬浮布局」（单屏模式：已安全级联悬浮摆放）");
+            ScopeToast::showToast(this, msg, ScopeToast::Level::Info, 3000);
+            statusBar()->showMessage(msg, 3500);
+        }
+        break;
+    }
+
     case WorkspacePreset::ZenFullPlot:
         break;
     }
@@ -3628,6 +3730,45 @@ void MainWindow::syncTopConsoleCornerUi()
             m_paramsCollapsed ? QColor(0x38, 0xBD, 0xF8) : QColor(0x9B, 0xB2, 0xC8), 13));
         m_paramsCollapseBtn->setToolTip(m_paramsCollapsed ? QStringLiteral("展开参数条") : QStringLiteral("收起参数条"));
     }
+}
+
+void MainWindow::dockAllFloatingWindows()
+{
+    const struct {
+        QDockWidget *dock;
+        Qt::DockWidgetArea defaultArea;
+    } entries[] = {
+        {m_generalDock,  Qt::TopDockWidgetArea},
+        {m_channelsDock, Qt::LeftDockWidgetArea},
+        {m_acqDispDock,  Qt::RightDockWidgetArea},
+        {m_mathDock,     Qt::RightDockWidgetArea},
+        {m_cursorDock,   Qt::RightDockWidgetArea},
+        {m_measureDock,  Qt::BottomDockWidgetArea},
+        {m_fftDock,      Qt::BottomDockWidgetArea},
+        {m_protocolDock, Qt::BottomDockWidgetArea},
+    };
+    int dockedCount = 0;
+    for (const auto &entry : entries) {
+        if (!entry.dock || !entry.dock->isFloating()) continue;
+        if (DockTitleBar *tb = dockTitleBar(entry.dock))
+            tb->setPinned(false);
+        const bool wasHidden = entry.dock->isHidden();
+        entry.dock->setFloating(false);
+        const Qt::DockWidgetArea area = dockWidgetArea(entry.dock);
+        if (area == Qt::NoDockWidgetArea ||
+            (entry.dock == m_generalDock && area != Qt::TopDockWidgetArea && area != Qt::BottomDockWidgetArea)) {
+            addDockWidget(entry.defaultArea, entry.dock);
+        }
+        if (!wasHidden) entry.dock->show();
+        ++dockedCount;
+    }
+    syncTopConsoleGeometry();
+    syncAnalysisDocks();
+    const QString msg = dockedCount > 0
+        ? QStringLiteral("已将 %1 个悬浮窗体全部停靠回主窗").arg(dockedCount)
+        : QStringLiteral("当前无独立悬浮窗体");
+    ScopeToast::showToast(this, msg, ScopeToast::Level::Info, 2400);
+    statusBar()->showMessage(msg, 2800);
 }
 
 void MainWindow::resetDockLayout()
