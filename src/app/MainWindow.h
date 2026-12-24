@@ -46,6 +46,7 @@ struct ContinuityCheckContext;
 class DeviceStorageController;
 class DockTitleBar;
 class FftPanel;
+class EyeDiagramDock;
 class AxisScaleFlyoutPopup;
 class AddChannelQuickPopup;
 class ChannelQuickPopup;
@@ -164,6 +165,7 @@ public:
     QDockWidget *channelsDock() const { return m_channelsDock; }
     QDockWidget *acqDisplayDock() const { return m_acqDispDock; }
     QDockWidget *mathDock() const { return m_mathDock; }
+    QDockWidget *eyeDock() const { return m_eyeDock; }
     QDockWidget *fftDock() const { return m_fftDock; }
     QDockWidget *cursorDock() const { return m_cursorDock; }
     QDockWidget *measureDock() const { return m_measureDock; }
@@ -216,6 +218,7 @@ private slots:
     void enterReplayBrowserMode();
     void openReplay();
     void openStoredRecord();
+    void openHttpRecord();
     void openLocalRecordDirectory();
     void onUploadArrived(uint32_t chMask, uint64_t firstPoint, uint64_t totalPoints, uint16_t pointCount);
     void onAcquisitionFinished(bool finite, bool complete, const QString &message);
@@ -453,6 +456,9 @@ private:
     QDockWidget *m_measureDock = nullptr;
     QDockWidget *m_acqDispDock = nullptr;
     QDockWidget *m_mathDock = nullptr;
+    EyeDiagramDock *m_eyePanel = nullptr;
+    QDockWidget *m_eyeDock = nullptr;
+    DockTitleBar *m_eyeDockTitle = nullptr;
     QDockWidget *m_fftDock = nullptr;
     QDockWidget *m_cursorDock = nullptr;
     QDockWidget *m_protocolDock = nullptr;

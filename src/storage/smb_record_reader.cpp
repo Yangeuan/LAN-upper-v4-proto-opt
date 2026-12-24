@@ -1,4 +1,5 @@
 #include "smb_record_reader.h"
+#include "http_range_record_client.h"
 
 #include "dataparser.h"
 #include "frame_def.h"
@@ -240,7 +241,121 @@ QString roundName(quint32 index)
     return QStringLiteral("round-%1").arg(index, 8, 10, QLatin1Char('0'));
 }
 
-QString readEnd(QFile &file, quint64 recordId, SmbReadResult &result)
+// Keep QFile/QDir semantics for local files and UNC shares. URL paths must
+// never be canonicalized by QDir (it collapses the double slash after http:).
+class RecordFile {
+public:
+    explicit RecordFile(const QString &path = {}) { setFileName(path); }
+    void setFileName(const QString &path) {
+        m_path = path;
+        m_http = HttpRangeRecordClient::isHttp(path);
+        if (!m_http) m_file.setFileName(path);
+    }
+    bool open(QIODevice::OpenMode mode) {
+        if (!m_http) return m_file.open(mode);
+        HttpRangeRecordClient client(m_path);
+        if (m_path.endsWith(".bin") || m_path.endsWith(".ovw")) {
+            m_cache = client.readRange({}, 0, 4096, &m_size, &m_error);
+        } else {
+            m_cache = client.readAll({}, &m_error);
+            m_size = m_error.isEmpty() ? m_cache.size() : -1;
+        }
+        return isOpen();
+    }
+    bool isOpen() const { return m_http ? m_size >= 0 : m_file.isOpen(); }
+    QString errorString() const { return m_http ? m_error : m_file.errorString(); }
+    qint64 pos() const { return m_http ? m_pos : m_file.pos(); }
+    qint64 size() const { return m_http ? m_size : m_file.size(); }
+    bool atEnd() const { return m_http ? m_pos >= m_size : m_file.atEnd(); }
+    bool seek(qint64 pos) {
+        if (!m_http) return m_file.seek(pos);
+        if (pos < 0 || pos > m_size) return false;
+        m_pos = pos;
+        return true;
+    }
+    qint64 read(char *dst, qint64 count) {
+        if (!m_http) return m_file.read(dst, count);
+        const auto n = qMin(count, m_size-m_pos);
+        qint64 copied = 0;
+        while (copied < n) {
+            if (m_pos < m_start || m_pos >= m_start+m_cache.size()) {
+                m_start = m_pos;
+                const auto length = qBound<qint64>(4096, n-copied, 4*1024*1024);
+                qint64 total = -1;
+                m_cache = HttpRangeRecordClient(m_path).readRange({}, m_pos, length, &total, &m_error);
+                if (m_cache.isEmpty() || total != m_size) return -1;
+            }
+            const qint64 take = qMin(n-copied, m_start+m_cache.size()-m_pos);
+            std::memcpy(dst+copied, m_cache.constData()+(m_pos-m_start), size_t(take));
+            m_pos += take;
+            copied += take;
+        }
+        return copied;
+    }
+    QByteArray read(qint64 count) {
+        if (!m_http) return m_file.read(count);
+        QByteArray bytes(int(qMin(count, m_size-m_pos)), Qt::Uninitialized);
+        return read(bytes.data(), bytes.size()) == bytes.size() ? bytes : QByteArray();
+    }
+    QByteArray readAll() { return m_http ? read(m_size-m_pos) : m_file.readAll(); }
+    QByteArray readLine() {
+        if (!m_http) return m_file.readLine();
+        // Text metadata has already been fetched in full.
+        const int end = m_cache.indexOf('\n', int(m_pos));
+        return read(end < 0 ? m_size-m_pos : end+1-m_pos);
+    }
+private:
+    QFile m_file;
+    QString m_path, m_error;
+    QByteArray m_cache;
+    bool m_http = false;
+    qint64 m_pos = 0, m_start = 0, m_size = -1;
+};
+
+qint64 recordFileSize(const QString &path)
+{
+    return HttpRangeRecordClient::isHttp(path) ? HttpRangeRecordClient(path).fileSize({})
+                                               : QFileInfo(path).size();
+}
+
+class RecordDir {
+public:
+    explicit RecordDir(const QString &root) { setPath(root); }
+    void setPath(const QString &root) {
+        m_http = HttpRangeRecordClient::isHttp(root);
+        m_path = m_http ? root : QDir(root).path();
+    }
+    QString path() const { return m_path; }
+    QString filePath(const QString &name) const {
+        return m_http ? HttpRangeRecordClient(m_path).fileUrl(name) : QDir(m_path).filePath(name);
+    }
+    bool exists(const QString &name) const {
+        return m_http ? HttpRangeRecordClient(m_path).exists(name + "/record.end")
+                      : QDir(m_path).exists(name);
+    }
+    QStringList entryList(const QStringList &patterns, QDir::Filters flags,
+                          QDir::SortFlags order = QDir::Name) const {
+        if (!m_http) return QDir(m_path).entryList(patterns, flags, order);
+        QStringList result;
+        for (const auto &name : HttpRangeRecordClient(m_path).listEntries(flags.testFlag(QDir::Dirs)))
+            if (QDir::match(patterns, name)) result.append(name);
+        return result;
+    }
+private:
+    QString m_path;
+    bool m_http = false;
+};
+
+QString recordDirectory(const QString &root, quint64 id)
+{
+    if (HttpRangeRecordClient::isHttp(root) && id) {
+        const HttpRangeRecordClient client(root);
+        if (QUrl(client.fileUrl()).path() == "/files/") return client.fileUrl(QString::number(id));
+    }
+    return root;
+}
+
+QString readEnd(RecordFile &file, quint64 recordId, SmbReadResult &result)
 {
     if (!file.open(QIODevice::ReadOnly)) return {};
     uchar p[kRecordEndBytes];
@@ -256,9 +371,9 @@ QString readEnd(QFile &file, quint64 recordId, SmbReadResult &result)
     return {};
 }
 
-QString readRoundCount(const QDir &dir, quint32 &count)
+QString readRoundCount(const RecordDir &dir, quint32 &count)
 {
-    QFile file(dir.filePath(QStringLiteral("rounds.done")));
+    RecordFile file(dir.filePath(QStringLiteral("rounds.done")));
     if (!file.open(QIODevice::ReadOnly)) return {};
     uchar p[4];
     if (file.read(reinterpret_cast<char *>(p), 4) != 4 || file.size() != 4)
@@ -298,7 +413,7 @@ QString parseSegmentHeaderBytes(const uchar *p, qint64 fileSize, SegmentHeader &
     return {};
 }
 
-QString readSegmentHeader(QFile &file, SegmentHeader &header)
+QString readSegmentHeader(RecordFile &file, SegmentHeader &header)
 {
     // 单一标准 64 字节分段头（"WD22" + version + header_len），返回时文件指针位于偏移 64。
     uchar p[kSegmentHeaderBytes];
@@ -311,6 +426,12 @@ bool readSegmentHeaderFast(const QString &filePath, SegmentHeader &header, bool 
 {
     hdrValid = false;
 #ifdef Q_OS_WIN
+    if (HttpRangeRecordClient::isHttp(filePath)) {
+        RecordFile file(filePath);
+        if (!file.open(QIODevice::ReadOnly)) return false;
+        hdrValid = readSegmentHeader(file, header).isEmpty();
+        return true;
+    }
     HANDLE hFile = CreateFileW(reinterpret_cast<const wchar_t *>(filePath.utf16()),
                                GENERIC_READ,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -327,14 +448,14 @@ bool readSegmentHeaderFast(const QString &filePath, SegmentHeader &header, bool 
     }
     return true;
 #else
-    QFile file(filePath);
+    RecordFile file(filePath);
     if (!file.open(QIODevice::ReadOnly)) return false;
     hdrValid = readSegmentHeader(file, header).isEmpty();
     return true;
 #endif
 }
 
-QString readSamples(QFile &file, const SegmentHeader &header, quint32 first, quint32 end,
+QString readSamples(RecordFile &file, const SegmentHeader &header, quint32 first, quint32 end,
                     quint32 wantedMask, QVector<QVector<qint16>> &channels,
                     bool validateTail = true,
                     const std::atomic_bool *cancel = nullptr,
@@ -436,7 +557,7 @@ QString readSamples(QFile &file, const SegmentHeader &header, quint32 first, qui
 // 索引化随机读取（带分段块偏移索引 + 48 MiB 原始块 LRU 缓存），用于无尾校验的交互视窗与测量
 std::shared_ptr<const SegmentBlockIndex> acquireSegmentBlockIndex(
     const SmbReplayRecording &record, const SmbReplaySegment &seg,
-    QFile &lazyFile, QString &problem)
+    RecordFile &lazyFile, QString &problem)
 {
     if (record.overviewCache) {
         QMutexLocker lock(&record.overviewCache->mutex);
@@ -502,7 +623,7 @@ QString readSamplesIndexed(const SmbReplayRecording &record, const SmbReplaySegm
                            QVector<QVector<qint16>> &channels,
                            const std::atomic_bool *cancel, bool *wasCancelled)
 {
-    QFile file;
+    RecordFile file;
     QString problem;
     const auto idx = acquireSegmentBlockIndex(record, seg, file, problem);
     if (!idx) return problem;
@@ -617,7 +738,7 @@ QString readMidZoomSpanIndexed(const SmbReplayRecording &record, const SmbReplay
                                quint32 bucketPts, SmbReplaySpan &outSpan,
                                const std::atomic_bool *cancel, bool *wasCancelled)
 {
-    QFile file;
+    RecordFile file;
     QString problem;
     const auto idx = acquireSegmentBlockIndex(record, seg, file, problem);
     if (!idx) return problem;
@@ -777,7 +898,7 @@ bool readOverviewFile(const QString &path, quint64 recordId, quint32 segIndex,
                       quint64 firstPoint, quint32 pointCount, quint32 channelMask,
                       SegmentOverview &out)
 {
-    QFile file(path);
+    RecordFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return false;
     const QByteArray header = file.read(kOverviewHeaderBytes);
     if (header.size() != kOverviewHeaderBytes || !header.startsWith("WDOV")) return false;
@@ -921,7 +1042,7 @@ bool buildSegmentOverviewFromBin(const SmbReplaySegment &seg, const SmbRecordInf
                                  const std::atomic_bool *cancel, bool *wasCancelled,
                                  SegmentOverview &out, QString &problem)
 {
-    QFile file(seg.filePath);
+    RecordFile file(seg.filePath);
     if (!file.open(QIODevice::ReadOnly)) {
         problem = file.errorString();
         return false;
@@ -1029,7 +1150,7 @@ bool buildSegmentOverviewFromBin(const SmbReplaySegment &seg, const SmbRecordInf
 bool probeSegmentCoarseOverview(const SmbReplaySegment &seg, const SmbRecordInfo &info,
                                 SegmentOverview &out, QString &problem)
 {
-    QFile file(seg.filePath);
+    RecordFile file(seg.filePath);
     if (!file.open(QIODevice::ReadOnly)) {
         problem = file.errorString();
         return false;
@@ -1145,7 +1266,7 @@ bool acquireSegmentOverview(const SmbReplayRecording &record, const SmbReplaySeg
             outPtr = std::move(built);
             return true;
         }
-        const qint64 segFileSize = QFileInfo(seg.filePath).size();
+        const qint64 segFileSize = recordFileSize(seg.filePath);
         diskCache = overviewDiskCachePath(seg, info, segFileSize);
         if (readOverviewFile(diskCache, info.recordId, seg.index,
                              seg.firstPoint, seg.pointCount, info.channelMask, *built)) {
@@ -1175,7 +1296,7 @@ bool acquireSegmentOverview(const SmbReplayRecording &record, const SmbReplaySeg
         return false;
     ++uncachedBuilt;
     if (diskCache.isEmpty()) {
-        const qint64 segFileSize = QFileInfo(seg.filePath).size();
+        const qint64 segFileSize = recordFileSize(seg.filePath);
         diskCache = overviewDiskCachePath(seg, info, segFileSize);
     }
     writeOverviewFile(diskCache, info.recordId, seg.index, *built);
@@ -1294,13 +1415,14 @@ quint8 parseTriggerEdge(const QJsonObject &trigger)
     return (legacy == 1 || legacy == 2 || legacy == 4 || legacy == 8) ? quint8(legacy) : quint8(0);
 }
 
-bool readRecordInfo(const QFileInfo &directory, SmbRecordInfo &info)
+bool readRecordInfo(const QString &path, SmbRecordInfo &info)
 {
     bool idOk = false;
-    info.recordId = directory.fileName().toULongLong(&idOk);
-    if (!idOk || !info.recordId || QString::number(info.recordId) != directory.fileName()) return false;
-    info.directory = directory.absoluteFilePath();
-    QFile file(QDir(info.directory).filePath(QStringLiteral("record.json")));
+    const auto name = path.section(QLatin1Char('/'), -1);
+    info.recordId = name.toULongLong(&idOk);
+    if (!idOk || !info.recordId || QString::number(info.recordId) != name) return false;
+    info.directory = path;
+    RecordFile file(RecordDir(info.directory).filePath(QStringLiteral("record.json")));
     if (!file.open(QIODevice::ReadOnly) || file.size() > 262144) return false;
     const QByteArray raw = file.readAll();
     const auto object = QJsonDocument::fromJson(raw).object();
@@ -1431,8 +1553,8 @@ bool readRecordInfo(const QFileInfo &directory, SmbRecordInfo &info)
 
 void readRecordSummary(SmbRecordInfo &info)
 {
-    const QDir dir(info.directory);
-    QFile marker(dir.filePath(QStringLiteral("record.end")));
+    const RecordDir dir(info.directory);
+    RecordFile marker(dir.filePath(QStringLiteral("record.end")));
     SmbReadResult end;
     const auto error = readEnd(marker, info.recordId, end);
     info.finalized = end.hasEnd;
@@ -1446,9 +1568,9 @@ void readRecordSummary(SmbRecordInfo &info)
 }
 }
 
-static quint8 readTriggerEvent(const QDir &directory)
+static quint8 readTriggerEvent(const RecordDir &directory)
 {
-    QFile file(directory.filePath(QStringLiteral("trigger.event")));
+    RecordFile file(directory.filePath(QStringLiteral("trigger.event")));
     if (!file.open(QIODevice::ReadOnly)) return 0;
     const auto data = file.read(2);
     if (data.size() != 1) return 0;
@@ -1459,9 +1581,9 @@ static quint8 readTriggerEvent(const QDir &directory)
 SmbReadResult readSmbRecord(const SmbReadRequest &request)
 {
     SmbReadResult result;
-    const QDir dir(request.directory);
+    const RecordDir dir(recordDirectory(request.directory, request.recordId));
     if (request.readEnd) {
-        QFile marker(dir.filePath(QStringLiteral("record.end")));
+        RecordFile marker(dir.filePath(QStringLiteral("record.end")));
         result.error = readEnd(marker, request.recordId, result);
         if (!result.error.isEmpty()) return result;
         if (result.hasEnd && !request.triggerRunPoints) result.triggerEvent = readTriggerEvent(dir);
@@ -1526,7 +1648,7 @@ SmbReadResult readSmbRecord(const SmbReadRequest &request)
     }
     if (result.hasEnd && request.segmentIndex >= result.segmentCount) return result;
     const QString name = segmentName(request.segmentIndex);
-    QFile file(dir.filePath(name));
+    RecordFile file(dir.filePath(name));
     if (!file.open(QIODevice::ReadOnly)) return result;
     SegmentHeader header{};
     QString problem = readSegmentHeader(file, header);
@@ -1554,7 +1676,7 @@ SmbStorageInfo readSmbStorageInfo(const QString &root)
         return info;
     }
     info.shareRoot = trimmed;
-    QFile file(QDir(trimmed).filePath(QStringLiteral("storage_info.json")));
+    RecordFile file(RecordDir(trimmed).filePath(QStringLiteral("storage_info.json")));
     if (!file.open(QIODevice::ReadOnly)) {
         const bool isUnc = trimmed.startsWith(QLatin1String("//")) || trimmed.startsWith(QLatin1String("\\\\"));
         if (!isUnc && QFileInfo(trimmed).isDir()) {
@@ -1715,16 +1837,25 @@ SmbShareListResult listRemoteSmbShares(const QString &host)
     return result;
 }
 
-QVector<SmbRecordInfo> listSmbRecords(const QString &root)
+QVector<SmbRecordInfo> listSmbRecords(const QString &root, QString *error)
 {
     QVector<SmbRecordInfo> records;
-    const QFileInfo rootInfo(root);
+    if (error) error->clear();
+    const bool http = HttpRangeRecordClient::isHttp(root);
+    const auto path = http ? HttpRangeRecordClient(root).fileUrl() : QFileInfo(root).absoluteFilePath();
     SmbRecordInfo single;
-    if (rootInfo.isDir() && readRecordInfo(rootInfo, single)) {
+    if ((http || QFileInfo(root).isDir()) && readRecordInfo(path, single)) {
         readRecordSummary(single);
         return {single};
     }
-    const QFileInfoList dirs = QDir(root).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+    QStringList dirs;
+    if (http) {
+        const HttpRangeRecordClient client(root);
+        for (const auto &id : client.listRecords(error)) dirs.append(client.fileUrl(id));
+    } else {
+        for (const auto &d : QDir(root).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
+            dirs.append(d.absoluteFilePath());
+    }
     if (dirs.size() >= 8) {
         const int n = dirs.size();
         const int workers = qBound(2, int(std::thread::hardware_concurrency()), 4);
@@ -1756,7 +1887,7 @@ QVector<SmbRecordInfo> listSmbRecords(const QString &root)
         }
     } else {
         records.reserve(dirs.size());
-        for (const QFileInfo &directory : dirs) {
+        for (const QString &directory : dirs) {
             SmbRecordInfo info;
             if (readRecordInfo(directory, info)) {
                 readRecordSummary(info);
@@ -1785,7 +1916,7 @@ QVector<quint32> listSmbTriggerRounds(const SmbRecordInfo &info)
     }
 
     // 快路径 2：已有记录无 rounds.csv 时，对大轮次记录通过首尾轮次目录校验跳过整目录枚举
-    const QDir dir(info.directory);
+    const RecordDir dir(info.directory);
     quint32 expected = info.completedRounds;
     if (expected == 0) {
         quint32 doneCount = 0;
@@ -2126,8 +2257,8 @@ SmbRoundMeta readSmbRoundMeta(const QString &recordDirectory, quint32 round)
 {
     SmbRoundMeta meta;
     meta.round = round;
-    const QDir roundDir(QDir(recordDirectory).filePath(roundName(round)));
-    QFile file(roundDir.filePath(QStringLiteral("round.json")));
+    const RecordDir roundDir(RecordDir(recordDirectory).filePath(roundName(round)));
+    RecordFile file(roundDir.filePath(QStringLiteral("round.json")));
     if (file.open(QIODevice::ReadOnly) && file.size() <= 65536) {
         const QByteArray raw = file.readAll();
         QJsonParseError err{};
@@ -2159,7 +2290,7 @@ bool parseSmbRoundsCsvFile(const QString &csvPath, const SmbRecordInfo &info,
                            const std::atomic_bool *cancel)
 {
     outRounds.clear();
-    QFile file(csvPath);
+    RecordFile file(csvPath);
     if (!file.open(QIODevice::ReadOnly)) return false;
     const qint64 sz = file.size();
     if (sz <= 0 || sz > 64LL * 1024 * 1024) return false;
@@ -2275,8 +2406,11 @@ QString localRoundIndexCacheFilePath(const SmbRecordInfo &info)
 {
     const QString cacheDir = smbLocalRoundIndexCacheDir();
     if (cacheDir.isEmpty() || info.directory.isEmpty()) return {};
-    const QFileInfo endFi(QDir(info.directory).filePath(QStringLiteral("record.end")));
-    const qint64 endMtime = endFi.exists() ? endFi.lastModified().toMSecsSinceEpoch() : 0;
+    qint64 endMtime = 0;
+    if (!HttpRangeRecordClient::isHttp(info.directory)) {
+        const QFileInfo endFi(QDir(info.directory).filePath(QStringLiteral("record.end")));
+        if (endFi.exists()) endMtime = endFi.lastModified().toMSecsSinceEpoch();
+    }
     const QString key = QStringLiteral("%1|%2|%3|%4")
         .arg(QDir::fromNativeSeparators(info.directory).toLower())
         .arg(info.recordId)
@@ -2342,7 +2476,7 @@ bool readSmbRoundsIndex(const SmbRecordInfo &info, QVector<SmbRoundMeta> &outRou
     outRounds.clear();
     if (!info.triggerRun || info.directory.isEmpty()) return false;
     // 1) 记录目录原生 rounds.csv（下位机实时写入或开机补建）
-    const QString nativeCsv = QDir(info.directory).filePath(QStringLiteral("rounds.csv"));
+    const QString nativeCsv = RecordDir(info.directory).filePath(QStringLiteral("rounds.csv"));
     if (parseSmbRoundsCsvFile(nativeCsv, info, outRounds, cancel))
         return true;
     // 2) 本地 %LOCALAPPDATA% 缓存索引（离线/只读老记录二次秒开）
@@ -2495,7 +2629,7 @@ namespace {
 QVector<SmbTimeAnchor> readTimeAnchors(const QString &recordDirectory)
 {
     QVector<SmbTimeAnchor> anchors;
-    QFile file(QDir(recordDirectory).filePath(QStringLiteral("time_anchors.csv")));
+    RecordFile file(RecordDir(recordDirectory).filePath(QStringLiteral("time_anchors.csv")));
     if (!file.open(QIODevice::ReadOnly) || file.size() > 64LL * 1024 * 1024) return anchors;
     bool header = true;
     while (!file.atEnd()) {
@@ -2642,19 +2776,20 @@ SmbReplayRecording openSmbReplay(const SmbRecordInfo &info, quint32 round,
 {
     SmbReplayRecording recording;
     recording.info = info;
+    recording.info.directory = recordDirectory(info.directory, info.recordId);
     loadSmbRecordChannelNames(recording.info);
     recording.overviewCache = std::make_shared<SmbOverviewCache>();
     if (cancel && cancel->load(std::memory_order_relaxed)) {
         recording.error = QStringLiteral("已取消");
         return recording;
     }
-    QDir dir(info.directory);
+    RecordDir dir(recording.info.directory);
     if (info.triggerRun) {
         if (!round) {
             if (info.completedRounds > 0u && dir.exists(roundName(1u))) {
                 round = 1u;
             } else {
-                recording.rounds = listSmbTriggerRounds(info);
+                recording.rounds = listSmbTriggerRounds(recording.info);
                 if (recording.rounds.isEmpty()) {
                     recording.error = QStringLiteral("这次运行没有已完成的触发轮次");
                     return recording;
@@ -2673,11 +2808,11 @@ SmbReplayRecording openSmbReplay(const SmbRecordInfo &info, quint32 round,
             recording.info.completedRounds = round;
         dir.setPath(dir.filePath(roundName(round)));
         recording.round = round;
-        recording.roundMeta = readSmbRoundMeta(info.directory, round);
+        recording.roundMeta = readSmbRoundMeta(recording.info.directory, round);
     } else {
-        recording.timeAnchors = readTimeAnchors(info.directory);
+        recording.timeAnchors = readTimeAnchors(recording.info.directory);
     }
-    QFile marker(dir.filePath(QStringLiteral("record.end")));
+    RecordFile marker(dir.filePath(QStringLiteral("record.end")));
     SmbReadResult end;
     const QString markerError = readEnd(marker, info.recordId, end);
     if (info.triggerRun && recording.roundMeta.valid && recording.roundMeta.triggerEvent > 0) {
@@ -2808,7 +2943,7 @@ SmbReplayRecording openSmbReplay(const SmbRecordInfo &info, quint32 round,
         }
     }
     if (!usedDirectSegs) {
-        const auto files = dir.entryInfoList({QStringLiteral("seg-*.bin")}, QDir::Files);
+        const auto files = dir.entryList({QStringLiteral("seg-*.bin")}, QDir::Files);
         if (files.size() >= 16) {
             const int n = files.size();
             const int workers = qBound(2, int(std::thread::hardware_concurrency()), 8);
@@ -2826,8 +2961,8 @@ SmbReplayRecording openSmbReplay(const SmbRecordInfo &info, quint32 round,
                         if (cancel && cancel->load(std::memory_order_relaxed)) return;
                         SmbReplaySegment seg;
                         bool segGap = false;
-                        const QFileInfo &entry = files.at(i);
-                        if (!validateSegmentHeader(entry.absoluteFilePath(), entry.fileName(), false, 0u, seg, segGap) || segGap) {
+                        const QString &entry = files.at(i);
+                        if (!validateSegmentHeader(dir.filePath(entry), entry, false, 0u, seg, segGap) || segGap) {
                             anyGap.store(true, std::memory_order_relaxed);
                         } else {
                             local.append(std::move(seg));
@@ -2850,14 +2985,14 @@ SmbReplayRecording openSmbReplay(const SmbRecordInfo &info, quint32 round,
             }
         } else {
             recording.segments.reserve(files.size());
-            for (const QFileInfo &entry : files) {
+            for (const QString &entry : files) {
                 if (cancel && cancel->load(std::memory_order_relaxed)) {
                     recording.error = QStringLiteral("已取消");
                     return recording;
                 }
                 SmbReplaySegment seg;
                 bool segGap = false;
-                if (!validateSegmentHeader(entry.absoluteFilePath(), entry.fileName(), false, 0u, seg, segGap)) {
+                if (!validateSegmentHeader(dir.filePath(entry), entry, false, 0u, seg, segGap)) {
                     gaps = true;
                 } else if (segGap) {
                     gaps = true;
@@ -2932,7 +3067,7 @@ static SmbReplayWindow readExactWindow(const SmbReplayRecording &record, quint64
                                          quint32(finish - it->firstPoint), visibleMask,
                                          span.channels, cancel, &cancelled);
         } else {
-            QFile file(it->filePath);
+            RecordFile file(it->filePath);
             SegmentHeader header{};
             if (!file.open(QIODevice::ReadOnly)) problem = file.errorString();
             else problem = readSegmentHeader(file, header);
@@ -3941,7 +4076,7 @@ QString exportSmbRangeTdms(const SmbReplayRecording &record, const QString &path
             return QStringLiteral("所选区间样点存在缺口，无法连续导出");
         }
 
-        QFile file(it->filePath);
+        RecordFile file(it->filePath);
         SegmentHeader header{};
         QString problem;
         if (!file.open(QIODevice::ReadOnly)) problem = file.errorString();
@@ -4296,7 +4431,7 @@ SmbDownloadResult downloadSmbRecords(
 StandaloneSegmentData readStandaloneSegmentFile(const QString &filePath)
 {
     StandaloneSegmentData result;
-    QFile file(filePath);
+    RecordFile file(filePath);
     if (!file.open(QIODevice::ReadOnly)) {
         result.error = QStringLiteral("无法打开分段文件：%1").arg(file.errorString());
         return result;
@@ -4342,7 +4477,7 @@ QString streamSmbRawSegments(
         if (cancel && cancel->load(std::memory_order_relaxed))
             return QStringLiteral("已取消");
         const SmbReplaySegment &seg = record.segments.at(i);
-        QFile file(seg.filePath);
+        RecordFile file(seg.filePath);
         if (!file.open(QIODevice::ReadOnly))
             return QStringLiteral("无法打开分段 %1：%2").arg(seg.index).arg(file.errorString());
         SegmentHeader header{};
@@ -4430,6 +4565,17 @@ bool readSegmentOverviewChannels(
     auto tryReadOvwFile = [&](const QString &ovwPath) -> bool {
         if (ovwPath.isEmpty()) return false;
 #ifdef Q_OS_WIN
+        if (HttpRangeRecordClient::isHttp(ovwPath)) {
+            SegmentOverview overview;
+            if (!readOverviewFile(ovwPath, record.info.recordId, seg.index, seg.firstPoint,
+                                  seg.pointCount, record.info.channelMask, overview)) return false;
+            outBucketPoints = overview.bucketPoints;
+            outBucketCount = overview.bucketCount;
+            outMinMaxPairs.resize(WD6522_CHANNEL_COUNT);
+            for (int ch = 0; ch < int(WD6522_CHANNEL_COUNT); ++ch)
+                if (mask & (1u << ch)) outMinMaxPairs[ch] = overview.channels.at(ch);
+            return true;
+        }
         const QString native = QDir::toNativeSeparators(ovwPath);
         HANDLE h = CreateFileW(
             reinterpret_cast<const wchar_t *>(native.utf16()),
@@ -4447,7 +4593,7 @@ bool readSegmentOverviewChannels(
             return false;
         const qint64 fileSize = qint64(liSize.QuadPart);
 #else
-        QFile file(ovwPath);
+        RecordFile file(ovwPath);
         if (!file.open(QIODevice::ReadOnly)) return false;
         uchar p[kOverviewHeaderBytes]{};
         if (file.read(reinterpret_cast<char *>(p), kOverviewHeaderBytes) != kOverviewHeaderBytes)
@@ -4517,9 +4663,9 @@ bool readSegmentOverviewChannels(
         return true;
 
     // 3. 回退查本机 ovw_cache
-    const QFileInfo binInfo(seg.filePath);
-    if (binInfo.exists()) {
-        if (tryReadOvwFile(overviewDiskCachePath(seg, record.info, binInfo.size())))
+    const qint64 binSize = recordFileSize(seg.filePath);
+    if (binSize > 0) {
+        if (tryReadOvwFile(overviewDiskCachePath(seg, record.info, binSize)))
             return true;
     }
     return false;
@@ -4590,7 +4736,7 @@ bool readSmbDirectoryChannelNames(const QString &directory, std::array<QString, 
 {
     outNames.fill(QString());
     if (directory.isEmpty()) return false;
-    QFile file(QDir(directory).filePath(QLatin1String(kChannelNamesFileName)));
+    RecordFile file(RecordDir(directory).filePath(QLatin1String(kChannelNamesFileName)));
     if (!file.open(QIODevice::ReadOnly)) return false;
     return parseChannelNamesJson(file.read(256 * 1024), outNames);
 }
@@ -4682,7 +4828,10 @@ bool saveSmbRecordChannelNames(const QString &recordDir, quint64 recordId,
     // 2. 写入记录目录 sidecar 文件（跨电脑回放、下载记录均可自动带走）
     bool savedToDir = false;
     QString dirErr;
-    if (!recordDir.isEmpty()) {
+    if (HttpRangeRecordClient::isHttp(recordDir)) {
+        savedToDir = HttpRangeRecordClient(recordDirectory(recordDir, recordId))
+            .putJson(QLatin1String(kChannelNamesFileName), prettyJson, &dirErr);
+    } else if (!recordDir.isEmpty()) {
         const QDir dir(recordDir);
         if (dir.exists()) {
             const QString filePath = dir.filePath(QLatin1String(kChannelNamesFileName));
@@ -4920,7 +5069,7 @@ ContinuityReport scanSmbRecordContinuity(
         }
         startedStream = true;
 
-        QFile file(it->filePath);
+        RecordFile file(it->filePath);
         SegmentHeader header{};
         QString problem;
         if (!file.open(QIODevice::ReadOnly)) problem = file.errorString();

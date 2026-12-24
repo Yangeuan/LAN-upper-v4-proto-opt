@@ -8,6 +8,7 @@
 #include "toast_notification.h"
 #include "dock_title_bar.h"
 #include "fft_panel.h"
+#include "eye_diagram_dock.h"
 #include "local_pcie_backend.h"
 #include "measure_panel.h"
 #include "parameterpanel.h"
@@ -1218,6 +1219,7 @@ MainWindow::MainWindow(QWidget *parent, Edition edition, ScopeDeviceBackend *inj
         refreshFocusVerticalUi();
     });
     connect(m_replayModel, &WaveformModel::dataChanged, this, [this]() {
+        if (currentModel() == m_replayModel) m_eyePanel->requestRefresh();
         if (m_fftDock && !m_fftDock->isHidden() && currentModel() == m_replayModel &&
             m_replayModel->fftConfig().enabled)
             m_replayFftPanel->refreshSpectrum();
@@ -3272,6 +3274,7 @@ DockTitleBar *MainWindow::dockTitleBar(QDockWidget *dock) const
     if (dock == m_measureDock) return m_measureDockTitle;
     if (dock == m_acqDispDock) return m_acqDispDockTitle;
     if (dock == m_mathDock) return m_mathDockTitle;
+    if (dock == m_eyeDock) return m_eyeDockTitle;
     if (dock == m_fftDock) return m_fftDockTitle;
     if (dock == m_cursorDock) return m_cursorDockTitle;
     if (dock == m_protocolDock) return m_protocolDockTitle;
@@ -3281,7 +3284,7 @@ DockTitleBar *MainWindow::dockTitleBar(QDockWidget *dock) const
 void MainWindow::arrangeWorkspaceDocks()
 {
     const QList<QDockWidget *> docks = {m_generalDock, m_channelsDock, m_measureDock,
-        m_acqDispDock, m_mathDock, m_fftDock, m_cursorDock, m_protocolDock};
+        m_acqDispDock, m_mathDock, m_fftDock, m_eyeDock, m_cursorDock, m_protocolDock};
     for (QDockWidget *dock : docks) {
         dock->hide();
         if (dock->isFloating()) dock->setFloating(false);
@@ -3294,6 +3297,7 @@ void MainWindow::arrangeWorkspaceDocks()
     addDockWidget(Qt::RightDockWidgetArea, m_cursorDock);
     addDockWidget(Qt::BottomDockWidgetArea, m_measureDock);
     addDockWidget(Qt::BottomDockWidgetArea, m_fftDock);
+    addDockWidget(Qt::BottomDockWidgetArea, m_eyeDock);
     addDockWidget(Qt::BottomDockWidgetArea, m_protocolDock);
 }
 
@@ -3302,7 +3306,7 @@ void MainWindow::applyWorkspacePreset(WorkspacePreset preset)
     if (preset == WorkspacePreset::ZenFullPlot) {
         m_preZenDockState = saveState(kDockStateVersion);
         for (QDockWidget *dock : {m_generalDock, m_channelsDock, m_measureDock, m_acqDispDock,
-                                  m_mathDock, m_fftDock, m_cursorDock, m_protocolDock})
+                                  m_mathDock, m_fftDock, m_eyeDock, m_cursorDock, m_protocolDock})
             dock->hide();
         syncTopConsoleCornerUi();
         syncAnalysisDocks();
@@ -3504,6 +3508,7 @@ void MainWindow::syncQuickCursorMode()
 
 void MainWindow::syncAnalysisDocks()
 {
+    if (!m_eyeDock->isHidden()) m_eyePanel->requestRefresh();
     // isHidden tracks explicitly closed docks, including when switching tabs.
     const bool mathOn = !m_mathDock->isHidden();
     for (PlotArea *area : {m_plotArea, m_replayPlotArea}) {
@@ -3745,6 +3750,7 @@ void MainWindow::dockAllFloatingWindows()
         {m_cursorDock,   Qt::RightDockWidgetArea},
         {m_measureDock,  Qt::BottomDockWidgetArea},
         {m_fftDock,      Qt::BottomDockWidgetArea},
+        {m_eyeDock,      Qt::BottomDockWidgetArea},
         {m_protocolDock, Qt::BottomDockWidgetArea},
     };
     int dockedCount = 0;
@@ -3775,7 +3781,7 @@ void MainWindow::resetDockLayout()
 {
     WorkspacePresetIo::clearSavedLayout();
     for (QDockWidget *dock : {m_generalDock, m_channelsDock, m_measureDock, m_acqDispDock,
-                              m_mathDock, m_fftDock, m_cursorDock, m_protocolDock})
+                              m_mathDock, m_fftDock, m_eyeDock, m_cursorDock, m_protocolDock})
         dockTitleBar(dock)->setPinned(false);
 
     applyWorkspacePreset(WorkspacePreset::DefaultScope);
@@ -3925,6 +3931,7 @@ void MainWindow::onAcquisitionFinished(bool finite, bool complete, const QString
 
 void MainWindow::onModelChanged()
 {
+    if (currentModel() == m_model) m_eyePanel->requestRefresh();
     if (m_running) {
         if (m_finiteAcquisition && m_sessionArchive && m_model->completedCapture().received) {
             for (WaveformWidget *plot : m_plotArea->widgets())
@@ -5337,6 +5344,7 @@ void MainWindow::updateAcquisitionControls()
     if (m_mathDockStack) m_mathDockStack->setCurrentIndex(live ? 0 : 1);
     if (m_fftDockStack && m_fftDockStack->currentIndex() != (live ? 0 : 1)) {
         m_fftDockStack->setCurrentIndex(live ? 0 : 1);
+        m_eyePanel->requestRefresh();
         if (!m_fftDock->isHidden() && currentModel()->fftConfig().enabled)
             currentFftPanel()->refreshSpectrum();
     }

@@ -4,6 +4,7 @@
 #include "device_storage_controller.h"
 #include "dock_title_bar.h"
 #include "fft_panel.h"
+#include "eye_diagram_dock.h"
 #include "measure_panel.h"
 #include "parameterpanel.h"
 #include "plotarea.h"
@@ -811,6 +812,10 @@ void MainWindow::setupUi()
     m_replayBrowser->addWidget(m_fileReplayPane);
     m_recordPanel = new RecordReplayPanel(m_replayBrowser);
     m_recordPanel->bindDevice(m_comm);
+    connect(m_recordPanel, &RecordReplayPanel::remoteSourceRequested, this, [this](bool http) {
+        if (http) openHttpRecord();
+        else openStoredRecord();
+    });
     m_recordPanel->bindArea(m_replayPlotArea);
     m_recordPanel->bindTimelineBar(m_replayTimelineBar);
     m_recordPanel->setLiveChannelNameProvider([this]() {
@@ -1023,6 +1028,19 @@ void MainWindow::setupUi()
                             Qt::RightDockWidgetArea, m_mathDockStack, m_mathDockTitle, false);
     m_fftDock = createDock(QStringLiteral("dockFft"), QStringLiteral("FFT 频谱"),
                            Qt::BottomDockWidgetArea, m_fftDockStack, m_fftDockTitle, false);
+    m_eyePanel = new EyeDiagramDock(this);
+    m_eyeDock = createDock(QStringLiteral("dockEye"), QStringLiteral("眼图分析"),
+                           Qt::BottomDockWidgetArea, m_eyePanel, m_eyeDockTitle, false);
+    connect(m_eyePanel, &EyeDiagramDock::samplesRequested, this, [this]() {
+        const bool stored = currentModel() == m_replayModel && m_replayBrowser->currentWidget() == m_recordPanel;
+        m_eyePanel->analyzeWindow(currentModel(), activePlot(),
+                                  stored ? m_recordPanel->activeReplayRecord() : nullptr);
+    });
+    for (auto *model : {m_model, m_replayModel})
+        connect(model, &WaveformModel::channelConfigChanged, m_eyePanel, &EyeDiagramDock::requestRefresh);
+    connect(m_recordPanel, &RecordReplayPanel::windowDataUpdated, m_eyePanel, &EyeDiagramDock::requestRefresh);
+    connect(m_recordPanel, &RecordReplayPanel::activePlotConfigured, m_eyePanel, &EyeDiagramDock::requestRefresh);
+    connect(m_replayBrowser, &QStackedWidget::currentChanged, m_eyePanel, &EyeDiagramDock::requestRefresh);
     m_cursorDock = createDock(QStringLiteral("dockCursor"), QStringLiteral("光标"),
                               Qt::RightDockWidgetArea, m_cursorDockStack, m_cursorDockTitle, false);
     m_protocolDock = createDock(QStringLiteral("dockProtocol"), QStringLiteral("协议解码"),
@@ -1037,7 +1055,7 @@ void MainWindow::setupUi()
     resizeDocks({m_acqDispDock}, {320}, Qt::Horizontal);
     resizeDocks({m_protocolDock}, {248}, Qt::Vertical);
 
-    for (QDockWidget *dock : {m_measureDock, m_mathDock, m_fftDock, m_cursorDock, m_protocolDock}) {
+    for (QDockWidget *dock : {m_measureDock, m_mathDock, m_fftDock, m_eyeDock, m_cursorDock, m_protocolDock}) {
         connect(dock, &QDockWidget::visibilityChanged, this, &MainWindow::syncAnalysisDocks);
     }
 
@@ -2255,7 +2273,9 @@ void MainWindow::setupMenus()
 
     QMenu *fileMenu = m_inlineMenuBar->addMenu(QStringLiteral("文件"));
     fileMenu->addAction(QStringLiteral("打开回放..."), this, &MainWindow::openReplay);
-    fileMenu->addAction(QStringLiteral("打开设备记录..."), this, &MainWindow::openStoredRecord);
+    QMenu *remoteMenu = fileMenu->addMenu(QStringLiteral("打开设备记录"));
+    remoteMenu->addAction(QStringLiteral("Samba 共享 (SMB 445)"), this, &MainWindow::openStoredRecord);
+    remoteMenu->addAction(QStringLiteral("HTTP Range (:9088 免共享直连)"), this, &MainWindow::openHttpRecord);
     fileMenu->addAction(QStringLiteral("打开本地记录目录..."), this, &MainWindow::openLocalRecordDirectory);
     fileMenu->addSeparator();
     fileMenu->addAction(QStringLiteral("导出波形 (NI TDMS .tdms)..."), this, &MainWindow::exportTdms);
@@ -2292,7 +2312,7 @@ void MainWindow::setupMenus()
     m_viewMenu = m_inlineMenuBar->addMenu(QStringLiteral("视图"));
     const QList<QDockWidget *> orderedDocks = {
         m_generalDock, m_channelsDock, m_acqDispDock, m_mathDock,
-        m_fftDock, m_measureDock
+        m_fftDock, m_eyeDock, m_measureDock
     };
     for (QDockWidget *dock : orderedDocks)
         m_viewMenu->addAction(dock->toggleViewAction());
@@ -2407,6 +2427,7 @@ void MainWindow::setupMenus()
     m_measureDock->toggleViewAction()->setShortcut(QKeySequence(Qt::CTRL + Qt::Key_5));
     m_protocolDock->toggleViewAction()->setShortcut(QKeySequence(Qt::CTRL + Qt::Key_6));
     m_fftDock->toggleViewAction()->setShortcut(QKeySequence(Qt::CTRL + Qt::Key_7));
+    m_eyeDock->toggleViewAction()->setShortcut(QKeySequence(Qt::CTRL + Qt::Key_9));
     m_cursorDock->toggleViewAction()->setShortcut(QKeySequence(Qt::CTRL + Qt::Key_8));
     m_viewMenu->addSeparator();
 

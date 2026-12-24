@@ -94,12 +94,14 @@ HEADERS += \
     src/core/ringbuffer.h \
     src/core/voltageconverter.h \
     src/core/scope_simd.h \
+    src/core/eye_diagram_engine.h \
     src/core/scope_dsp.h \
     src/core/scope_cursor.h
 
 SOURCES += \
     src/core/waveformmodel.cpp \
     src/core/wave_data_view.cpp \
+    src/core/eye_diagram_engine.cpp \
     src/core/scope_dsp.cpp \
     src/core/scope_cursor.cpp
 
@@ -107,6 +109,7 @@ SOURCES += \
 HEADERS += \
     src/storage/dataparser.h \
     src/storage/datasource.h \
+    src/storage/http_range_record_client.h \
     src/storage/smb_record_reader.h \
     src/storage/tdms_writer.h \
     src/storage/tdms_reader.h \
@@ -117,6 +120,7 @@ HEADERS += \
 SOURCES += \
     src/storage/dataparser.cpp \
     src/storage/datasource.cpp \
+    src/storage/http_range_record_client.cpp \
     src/storage/smb_record_reader.cpp \
     src/storage/tdms_writer.cpp \
     src/storage/tdms_reader.cpp \
@@ -155,6 +159,7 @@ HEADERS += \
     src/ui/channel_inspector.h \
     src/ui/connection_settings_dialog.h \
     src/ui/measure_panel.h \
+    src/ui/eye_diagram_dock.h \
     src/ui/fft_panel.h \
     src/ui/scope_quick_bar.h \
     src/ui/dock_title_bar.h \
@@ -174,6 +179,7 @@ SOURCES += \
     src/ui/channel_inspector.cpp \
     src/ui/connection_settings_dialog.cpp \
     src/ui/measure_panel.cpp \
+    src/ui/eye_diagram_dock.cpp \
     src/ui/fft_panel.cpp \
     src/ui/scope_quick_bar.cpp \
     src/ui/dock_title_bar.cpp \
@@ -191,3 +197,6 @@ DISTFILES += \
 
 RESOURCES += \
     ui_assets.qrc
+
+# Standalone CTest entry point, included in qmake distributions only.
+DISTFILES += tests/eye_diagram_test.cpp

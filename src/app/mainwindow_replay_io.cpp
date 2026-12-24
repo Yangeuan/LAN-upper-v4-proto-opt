@@ -13,6 +13,8 @@
 #include "scope_thread_pools.h"
 #include "si_unit_input.h"
 #include "smb_record_reader.h"
+#include "http_range_record_client.h"
+#include "eye_diagram_dock.h"
 #include "tdms_reader.h"
 #include "tdms_writer.h"
 #include "test_report_exporter.h"
@@ -36,6 +38,7 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QProgressDialog>
+#include <QUrl>
 #include <QSaveFile>
 #include <QSettings>
 #include <QSignalBlocker>
@@ -1087,6 +1090,18 @@ void MainWindow::openStoredRecord()
     openStoredRecordAt(share.isEmpty() ? QStringLiteral("//%1/WD6522_RECORDS").arg(address) : share, 0, false);
 }
 
+void MainWindow::openHttpRecord()
+{
+    QUrl root;
+    root.setScheme(QStringLiteral("http"));
+    const QString host = m_comm && m_comm->isConnected() && !m_comm->isLocalBackend()
+        ? m_comm->peerAddress().toString()
+        : QSettings().value(QStringLiteral("network/address"), m_deviceAddress).toString();
+    root.setHost(host);
+    root.setPort(9088);
+    openStoredRecordAt(root.toString());
+}
+
 void MainWindow::openLocalRecordDirectory()
 {
     const QSettings settings;
@@ -1105,7 +1120,12 @@ bool MainWindow::openStoredRecordAt(const QString &root, quint32 round, bool aut
         return false;
     }
     const bool isNetworkUnc = trimmed.startsWith(QLatin1String("//")) || trimmed.startsWith(QLatin1String("\\\\"));
-    if (!isNetworkUnc && !QFileInfo(trimmed).isDir()) {
+    const bool http = HttpRangeRecordClient::isHttp(trimmed);
+    if (http && HttpRangeRecordClient::parseHttpRootUrl(trimmed).isEmpty()) {
+        if (errOut) *errOut = QStringLiteral("HTTP 记录地址无效");
+        return false;
+    }
+    if (!http && !isNetworkUnc && !QFileInfo(trimmed).isDir()) {
         if (errOut) *errOut = QStringLiteral("记录目录不存在：%1").arg(trimmed);
         return false;
     }
@@ -1117,6 +1137,7 @@ bool MainWindow::openStoredRecordAt(const QString &root, quint32 round, bool aut
     m_stack->setCurrentWidget(m_replayPage);
     updateAcquisitionControls();
     m_recordPanel->openRoot(trimmed, autoOpenSingle, round);
+    m_eyePanel->requestRefresh();
     updateMeasurements();
     return true;
 }
@@ -1130,6 +1151,8 @@ void MainWindow::enterReplayMode(const QString &filePath)
 
 bool MainWindow::openReplayFile(const QString &filePath, QString *errOut)
 {
+    if (HttpRangeRecordClient::isHttp(filePath))
+        return openStoredRecordAt(filePath, 0, true, errOut);
     const QFileInfo fi(filePath);
     if (!fi.exists()) {
         if (errOut) *errOut = QStringLiteral("文件或目录不存在：%1").arg(filePath);

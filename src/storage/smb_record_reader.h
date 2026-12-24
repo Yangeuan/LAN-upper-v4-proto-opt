@@ -320,7 +320,7 @@ SmbStorageInfo readSmbStorageInfo(const QString &root);
 QString formatStorageBytes(quint64 bytes);
 SmbShareListResult listRemoteSmbShares(const QString &host);
 
-QVector<SmbRecordInfo> listSmbRecords(const QString &root);
+QVector<SmbRecordInfo> listSmbRecords(const QString &root, QString *error = nullptr);
 QVector<quint32> listSmbTriggerRounds(const SmbRecordInfo &info);
 SmbReplayRecording openSmbReplay(const SmbRecordInfo &info, quint32 round = 0,
                                  const std::atomic_bool *cancel = nullptr);

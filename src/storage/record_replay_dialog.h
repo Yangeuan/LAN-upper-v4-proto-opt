@@ -103,6 +103,7 @@ signals:
     void activePlotConfigured();
     void windowDataUpdated();
     void downloadFinished(const SmbDownloadResult &result);
+    void remoteSourceRequested(bool http);
     void shareRootSelected(const QString &uncPath);
     void requestScanShares();
     void continuityCheckRequested();
@@ -177,6 +178,8 @@ private:
 
     // 左侧面板：1. 统一来源条 + 磁盘进度条
     QLineEdit *m_root = nullptr; // 内部状态保持（隐藏）
+    QComboBox *m_sourceMode = nullptr;
+    QLineEdit *m_httpAddress = nullptr;
     QToolButton *m_sharePicker = nullptr;
     QMenu *m_shareMenu = nullptr;
     QVector<SmbShareEntry> m_availableShares;
@@ -283,7 +286,8 @@ private:
     QFutureWatcher<SmbDownloadResult> m_downloadReader;
     QVector<SmbRecordInfo> m_records;
     bool m_replayMode = false;
-    QFutureWatcher<QVector<SmbRecordInfo>> m_listReader;
+    struct RecordListResult { QVector<SmbRecordInfo> records; QString error; };
+    QFutureWatcher<RecordListResult> m_listReader;
     QFutureWatcher<SmbStorageInfo> m_storageReader;
     QFutureWatcher<SmbReplayRecording> m_recordReader;
     std::shared_ptr<std::atomic_bool> m_recordOpenCancel;

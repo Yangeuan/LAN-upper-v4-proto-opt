@@ -1,4 +1,5 @@
 #include "record_replay_dialog.h"
+#include "http_range_record_client.h"
 
 #include "dataparser.h"
 #include "plotarea.h"
@@ -55,7 +56,7 @@ constexpr int kPrefetchRadius = 8;
 bool isNetworkPath(const QString &path)
 {
     const QString trimmed = path.trimmed();
-    return trimmed.startsWith(QLatin1String("//")) || trimmed.startsWith(QLatin1String("\\\\"));
+    return HttpRangeRecordClient::isHttp(trimmed) || trimmed.startsWith(QLatin1String("//")) || trimmed.startsWith(QLatin1String("\\\\"));
 }
 
 QString recordType(const SmbRecordInfo &info)
@@ -184,6 +185,25 @@ RecordReplayPanel::RecordReplayPanel(QWidget *parent)
     m_refresh->setToolTip(QStringLiteral("重新扫描记录目录"));
     m_refresh->setCursor(Qt::PointingHandCursor);
 
+    m_sourceMode = new QComboBox(srcCard);
+    m_sourceMode->setObjectName(QStringLiteral("recordSourceMode"));
+    m_sourceMode->addItems({QStringLiteral("Samba 共享 (SMB 445)"),
+                            QStringLiteral("HTTP Range (:9088 免共享直连)"),
+                            QStringLiteral("本地记录目录")});
+    srcLay->addWidget(m_sourceMode);
+    connect(m_sourceMode, QOverload<int>::of(&QComboBox::activated), this, [this](int index) {
+        if (index == 2) {
+            m_browse->click();
+            updateSourceButtonLabel();
+        } else {
+            emit remoteSourceRequested(index == 1);
+        }
+    });
+    m_httpAddress = new QLineEdit(srcCard);
+    m_httpAddress->setObjectName(QStringLiteral("recordHttpAddress"));
+    m_httpAddress->setPlaceholderText(QStringLiteral("http://设备地址:9088"));
+    m_httpAddress->hide();
+    srcRow->addWidget(m_httpAddress, 1);
     srcRow->addWidget(m_sharePicker, 1);
     srcRow->addWidget(m_browse, 0);
     srcRow->addWidget(m_refresh, 0);
@@ -630,7 +650,21 @@ RecordReplayPanel::RecordReplayPanel(QWidget *parent)
         updateSourceButtonLabel();
         refreshRecords();
     });
-    connect(m_refresh, &QPushButton::clicked, this, &RecordReplayPanel::refreshRecords);
+    const auto refreshSource = [this]() {
+        if (m_sourceMode->currentIndex() != 1) {
+            refreshRecords();
+            return;
+        }
+        QString url = m_httpAddress->text().trimmed();
+        if (!url.contains("://")) url.prepend("http://");
+        if (HttpRangeRecordClient::parseHttpRootUrl(url).isEmpty()) {
+            emit exportStatus(QStringLiteral("HTTP 地址无效，请输入 http://设备地址:9088"));
+            return;
+        }
+        openRoot(url, true);
+    };
+    connect(m_refresh, &QPushButton::clicked, this, refreshSource);
+    connect(m_httpAddress, &QLineEdit::returnPressed, this, refreshSource);
     connect(m_open, &QPushButton::clicked, this, &RecordReplayPanel::openSelectedRecord);
     connect(m_download, &QPushButton::clicked, this, [this]() {
         if (m_downloadPending) cancelDownload();
@@ -638,13 +672,18 @@ RecordReplayPanel::RecordReplayPanel(QWidget *parent)
     });
     connect(m_delete, &QPushButton::clicked, this, &RecordReplayPanel::deleteSelectedRecords);
 
-    connect(&m_listReader, &QFutureWatcher<QVector<SmbRecordInfo>>::finished, this, [this]() {
+    connect(&m_listReader, &QFutureWatcher<RecordListResult>::finished, this, [this]() {
         if (m_listRoot != m_root->text().trimmed()) {
             refreshRecords();
             return;
         }
-        m_records = m_listReader.result();
+        const auto result = m_listReader.result();
+        m_records = result.records;
         populateRecords();
+        if (!result.error.isEmpty()) {
+            m_recordStatus->setText(result.error);
+            emit exportStatus(result.error);
+        }
     });
     connect(&m_storageReader, &QFutureWatcher<SmbStorageInfo>::finished, this, [this]() {
         if (m_storageRoot != m_root->text().trimmed()) {
@@ -1118,7 +1157,7 @@ void RecordReplayPanel::applyLiveChannelNamesToRecord(const SmbRecordInfo &info)
 void RecordReplayPanel::editChannelNamesForRecord(const SmbRecordInfo &info)
 {
     SmbRecordInfo latest = info;
-    loadSmbRecordChannelNames(latest);
+    if (!HttpRangeRecordClient::isHttp(info.directory)) loadSmbRecordChannelNames(latest);
 
     QDialog dlg(this);
     dlg.setObjectName(QStringLiteral("editRecordChannelNamesDialog"));
@@ -1238,7 +1277,23 @@ void RecordReplayPanel::applyChannelNamesToRecord(const SmbRecordInfo &info,
 
     QString dirErr;
     bool savedToDir = false;
-    saveSmbRecordChannelNames(info.directory, info.recordId, clean, &dirErr, &savedToDir);
+    const bool http = HttpRangeRecordClient::isHttp(info.directory);
+    if (http) {
+        auto *save = new QFutureWatcher<QString>(this);
+        connect(save, &QFutureWatcher<QString>::finished, this, [this, save]() {
+            emit exportStatus(save->result());
+            save->deleteLater();
+        });
+        save->setFuture(QtConcurrent::run(ScopeThreadPools::backgroundIoPool(), [info, clean]() {
+            QString error;
+            bool written = false;
+            saveSmbRecordChannelNames(info.directory, info.recordId, clean, &error, &written);
+            return written ? QStringLiteral("记录 #%1 通道名称已写入设备").arg(info.recordId)
+                           : QStringLiteral("通道名称已缓存，HTTP 写入失败（%1）").arg(error);
+        }));
+    } else {
+        saveSmbRecordChannelNames(info.directory, info.recordId, clean, &dirErr, &savedToDir);
+    }
 
     // 清空该目录的轮次预取缓存，确保后续切轮次读到最新名称
     m_roundPrefetchCache.invalidateDirectory(info.directory);
@@ -1272,6 +1327,7 @@ void RecordReplayPanel::applyChannelNamesToRecord(const SmbRecordInfo &info,
     emit activePlotConfigured();
     emit measurementChanged();
 
+    if (http) return;
     if (savedToDir) {
         emit exportStatus(QStringLiteral("已保存记录 #%1 的通道名称（已写入 channel_names.json）")
                               .arg(info.recordId));
@@ -1346,6 +1402,15 @@ void RecordReplayPanel::updateSourceButtonLabel()
 {
     if (!m_sharePicker || !m_root) return;
     const QString cur = m_root->text().trimmed();
+    const bool http = HttpRangeRecordClient::isHttp(cur);
+    m_sourceMode->setCurrentIndex(http ? 1 : (isNetworkPath(cur) || cur.isEmpty() ? 0 : 2));
+    m_httpAddress->setVisible(http);
+    m_sharePicker->setVisible(!http);
+    if (http) {
+        m_httpAddress->setText(cur);
+        m_httpAddress->setToolTip(cur);
+        return;
+    }
     if (cur.isEmpty()) {
         m_sharePicker->setText(QStringLiteral("选择记录来源"));
         m_sharePicker->setToolTip(QStringLiteral("选择设备共享目录或本地记录文件夹"));
@@ -1467,6 +1532,7 @@ QVector<const SmbRecordInfo *> RecordReplayPanel::selectedDeletableRecords() con
 QVector<SmbRecordInfo> RecordReplayPanel::selectedDownloadableRecords() const
 {
     QVector<SmbRecordInfo> result;
+    if (HttpRangeRecordClient::isHttp(m_listRoot)) return result;
     if (m_listReader.isRunning() || m_deletePending || m_listRoot != m_root->text().trimmed() ||
         !m_recordView || !m_recordModel)
         return result;
@@ -1515,6 +1581,7 @@ void RecordReplayPanel::updateRecordActions()
     if (m_actApplyLiveChannelNames) m_actApplyLiveChannelNames->setEnabled(hasAnyTarget && bool(m_liveChannelNameProvider));
     if (m_actContinuity) m_actContinuity->setEnabled(hasOpenRec);
 
+    m_sourceMode->setEnabled(!m_deletePending && !m_downloadPending);
     m_refresh->setEnabled(idle);
     m_browse->setEnabled(idle);
     if (m_sharePicker) m_sharePicker->setEnabled(idle);
@@ -1776,7 +1843,7 @@ void RecordReplayPanel::openRoot(const QString &root, bool autoOpenSingle, quint
     m_autoOpenRound = autoRound;
     if (m_actOpenDownloaded) m_actOpenDownloaded->setVisible(false);
     bindPlot(m_area->activeWidget());
-    m_root->setText(QDir::toNativeSeparators(root));
+    m_root->setText(HttpRangeRecordClient::isHttp(root) ? root : QDir::toNativeSeparators(root));
     if (!isNetworkPath(root)) addRecentDirectory(root);
     updateSourceButtonLabel();
     refreshRecords();
@@ -1833,7 +1900,11 @@ void RecordReplayPanel::refreshRecords()
     m_listRoot = root;
     m_recordStatus->setText(QStringLiteral("正在读取记录列表…"));
     m_listReader.setFuture(QtConcurrent::run(ScopeThreadPools::replayIoPool(),
-                                             [root]() { return listSmbRecords(root); }));
+                                             [root]() {
+        RecordListResult result;
+        result.records = listSmbRecords(root, &result.error);
+        return result;
+    }));
     refreshStorageInfo();
     updateRecordActions();
 }
@@ -2089,7 +2160,8 @@ void RecordReplayPanel::showRecordContextMenu(const QPoint &pos)
 
     QMenu menu(this);
     menu.addAction(QStringLiteral("在当前屏打开"), this, &RecordReplayPanel::openSelectedRecord);
-    menu.addAction(QStringLiteral("下载到本地…"), this, &RecordReplayPanel::downloadSelectedRecords);
+    if (!HttpRangeRecordClient::isHttp(info->directory))
+        menu.addAction(QStringLiteral("下载到本地…"), this, &RecordReplayPanel::downloadSelectedRecords);
     menu.addSeparator();
     const SmbRecordInfo targetInfo = *info;
     menu.addAction(QStringLiteral("编辑通道名称…"), this, [this, targetInfo]() {
@@ -2101,7 +2173,8 @@ void RecordReplayPanel::showRecordContextMenu(const QPoint &pos)
         });
     }
     menu.addSeparator();
-    const QString dirPath = QDir::toNativeSeparators(info->directory);
+    const QString dirPath = HttpRangeRecordClient::isHttp(info->directory) ? info->directory
+                                                                         : QDir::toNativeSeparators(info->directory);
     menu.addAction(QStringLiteral("复制记录目录路径"), this, [dirPath, this]() {
         if (QClipboard *cb = QApplication::clipboard()) cb->setText(dirPath);
         emit exportStatus(QStringLiteral("已复制路径：%1").arg(dirPath));

@@ -80,7 +80,9 @@ set(SCOPE_CORE_SOURCES
     src/core/ringbuffer.h
     src/core/voltageconverter.h
     src/core/scope_simd.h
+    src/core/eye_diagram_engine.h
     src/core/scope_dsp.h
+    src/core/eye_diagram_engine.cpp
     src/core/scope_dsp.cpp
     src/core/scope_cursor.h
     src/core/scope_cursor.cpp
@@ -90,7 +92,9 @@ set(SCOPE_CORE_SOURCES
     src/storage/dataparser.cpp
     src/storage/datasource.h
     src/storage/datasource.cpp
+    src/storage/http_range_record_client.h
     src/storage/smb_record_reader.h
+    src/storage/http_range_record_client.cpp
     src/storage/smb_record_reader.cpp
     src/storage/tdms_writer.h
     src/storage/tdms_writer.cpp
@@ -136,7 +140,9 @@ set(SCOPE_CORE_SOURCES
     src/ui/connection_settings_dialog.cpp
     src/ui/measure_panel.h
     src/ui/measure_panel.cpp
+    src/ui/eye_diagram_dock.h
     src/ui/fft_panel.h
+    src/ui/eye_diagram_dock.cpp
     src/ui/fft_panel.cpp
     src/ui/scope_quick_bar.h
     src/ui/scope_quick_bar.cpp
@@ -238,6 +244,10 @@ endif()
 # ============================================================================
 if(SCOPE_BUILD_TESTS)
     enable_testing()
+
+    add_executable(eye_diagram_test tests/eye_diagram_test.cpp)
+    target_link_libraries(eye_diagram_test PRIVATE scope_core)
+    add_test(NAME eye_diagram_test COMMAND eye_diagram_test "${SCOPE_TEST_DATA_DIR}/v2_wd7104_sample")
 
     add_executable(local_pcie_backend_test tests/local_pcie_backend_test.cpp)
     target_link_libraries(local_pcie_backend_test PRIVATE scope_core)
