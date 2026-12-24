@@ -201,6 +201,33 @@ QByteArray TestReportExporter::buildHtmlUtf8(const TestReportInput &input)
                  QString::number(passRate, 'f', 2));
     }
 
+    // Optional Eye Diagram section
+    if (input.eye.active) {
+        const QString maskCell = input.eye.maskEnabled
+            ? QStringLiteral("<span class=\"%1\">%2</span>")
+                  .arg(input.eye.maskPass ? QStringLiteral("badge-ok") : QStringLiteral("badge-fail"),
+                       input.eye.maskPass ? QStringLiteral("PASS 合格")
+                                          : QStringLiteral("FAIL (%1)").arg(input.eye.maskViolations))
+            : QStringLiteral("未启用");
+        html += QStringLiteral(
+            "<div class=\"section\">\n"
+            "  <h2>眼图分析摘要 (%1)</h2>\n"
+            "  <table><thead><tr><th>眼高</th><th>眼宽</th><th>抖动 Pk-Pk / RMS</th><th>交叉点</th>"
+            "<th>Q 因子</th><th>SNR</th><th>恢复速率</th><th>叠加迹数</th><th>六边形模板</th></tr></thead><tbody>\n"
+            "  <tr><td>%2</td><td>%3</td><td>%4</td><td>%5</td><td>%6</td><td>%7</td><td>%8</td><td>%9</td><td>%10</td></tr>\n"
+            "  </tbody></table>\n</div>\n")
+            .arg(htmlEsc(input.eye.sourceLabel),
+                 htmlEsc(input.eye.eyeHeightText),
+                 htmlEsc(input.eye.eyeWidthText),
+                 htmlEsc(input.eye.jitterText),
+                 htmlEsc(input.eye.crossingText),
+                 htmlEsc(input.eye.qFactorText),
+                 htmlEsc(input.eye.snrText),
+                 htmlEsc(input.eye.bitRateText),
+                 QString::number(input.eye.totalTraces),
+                 maskCell);
+    }
+
     // Optional Protocol Decode section
     if (input.protocol.active) {
         html += QStringLiteral(

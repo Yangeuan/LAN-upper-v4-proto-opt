@@ -265,6 +265,52 @@ FftConfig fftConfigFromJson(const QJsonObject &fftObj)
     return fc;
 }
 
+QJsonObject eyeDiagramConfigToJson(const EyeDiagramConfig &cfg)
+{
+    QJsonObject obj;
+    obj.insert(QStringLiteral("sourceChannel"), cfg.sourceChannel);
+    obj.insert(QStringLiteral("differential"), cfg.differential);
+    obj.insert(QStringLiteral("diffNegChannel"), cfg.diffNegChannel);
+    obj.insert(QStringLiteral("clockMode"), int(cfg.clockMode));
+    obj.insert(QStringLiteral("extClockChannel"), cfg.extClockChannel);
+    obj.insert(QStringLiteral("extClockEdge"), int(cfg.extClockEdge));
+    obj.insert(QStringLiteral("extClockThresholdV"), cfg.extClockThresholdV);
+    obj.insert(QStringLiteral("autoBitRate"), cfg.autoBitRate);
+    obj.insert(QStringLiteral("nominalBitRateHz"), cfg.nominalBitRateHz);
+    obj.insert(QStringLiteral("pllBandwidthRatio"), cfg.pllBandwidthRatio);
+    obj.insert(QStringLiteral("uiSpan"), cfg.uiSpan);
+    obj.insert(QStringLiteral("maxTraces"), cfg.maxTraces);
+    obj.insert(QStringLiteral("maskEnabled"), cfg.maskEnabled);
+    obj.insert(QStringLiteral("maskHalfWidthUi"), cfg.maskHalfWidthUi);
+    obj.insert(QStringLiteral("maskHalfHeightV"), cfg.maskHalfHeightV);
+    return obj;
+}
+
+EyeDiagramConfig eyeDiagramConfigFromJson(const QJsonObject &obj)
+{
+    EyeDiagramConfig cfg;
+    cfg.autoBitRate = true;
+    if (obj.isEmpty()) return cfg;
+    cfg.sourceChannel = qBound(0, obj.value(QStringLiteral("sourceChannel")).toInt(0), 31);
+    cfg.differential = obj.value(QStringLiteral("differential")).toBool(false);
+    cfg.diffNegChannel = qBound(0, obj.value(QStringLiteral("diffNegChannel")).toInt(1), 31);
+    cfg.clockMode = static_cast<EyeDiagramConfig::ClockMode>(
+        qBound(0, obj.value(QStringLiteral("clockMode")).toInt(0), 1));
+    cfg.extClockChannel = qBound(0, obj.value(QStringLiteral("extClockChannel")).toInt(2), 31);
+    cfg.extClockEdge = static_cast<EyeDiagramConfig::Edge>(
+        qBound(0, obj.value(QStringLiteral("extClockEdge")).toInt(0), 2));
+    cfg.extClockThresholdV = qBound(-1000.0, obj.value(QStringLiteral("extClockThresholdV")).toDouble(0.0), 1000.0);
+    cfg.autoBitRate = obj.value(QStringLiteral("autoBitRate")).toBool(true);
+    cfg.nominalBitRateHz = qBound(1.0, obj.value(QStringLiteral("nominalBitRateHz")).toDouble(10e6), 1e9);
+    cfg.pllBandwidthRatio = qBound(0.0001, obj.value(QStringLiteral("pllBandwidthRatio")).toDouble(0.02), 1.0);
+    cfg.uiSpan = qBound(1.0, obj.value(QStringLiteral("uiSpan")).toDouble(2.0), 10.0);
+    cfg.maxTraces = qBound(1, obj.value(QStringLiteral("maxTraces")).toInt(2000), 20000);
+    cfg.maskEnabled = obj.value(QStringLiteral("maskEnabled")).toBool(false);
+    cfg.maskHalfWidthUi = qBound(0.01, obj.value(QStringLiteral("maskHalfWidthUi")).toDouble(0.20), 0.5);
+    cfg.maskHalfHeightV = qBound(0.000001, obj.value(QStringLiteral("maskHalfHeightV")).toDouble(0.35), 1000.0);
+    return cfg;
+}
+
 QJsonObject channelToJson(const ChannelData &cd)
 {
     QJsonObject obj;

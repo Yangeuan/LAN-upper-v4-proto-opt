@@ -1,6 +1,7 @@
 #ifndef WORKSPACE_PRESET_IO_H
 #define WORKSPACE_PRESET_IO_H
 
+#include "eye_diagram_engine.h"
 #include "scope_cursor.h"
 #include "scope_dsp.h"
 #include "serial_decoder.h"
@@ -33,6 +34,9 @@ MathConfig mathConfigFromJson(const QJsonObject &mathObj, const MathConfig &fall
 
 QJsonObject fftConfigToJson(const FftConfig &fc);
 FftConfig fftConfigFromJson(const QJsonObject &fftObj);
+
+QJsonObject eyeDiagramConfigToJson(const EyeDiagramConfig &cfg);
+EyeDiagramConfig eyeDiagramConfigFromJson(const QJsonObject &obj);
 
 QJsonObject channelToJson(const ChannelData &cd);
 void applyChannelFromJson(const QJsonObject &obj, ChannelData &cd, int chIndex, bool allowRangeUpdate);

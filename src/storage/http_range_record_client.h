@@ -26,6 +26,7 @@ private:
         qint64 total = -1;
         QByteArray body;
         QString error;
+        bool networkError = false;
     };
     Reply request(const QByteArray &method, const QString &relative, qint64 offset = -1,
                   qint64 length = 0, const QByteArray &data = {}) const;

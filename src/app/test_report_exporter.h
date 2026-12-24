@@ -42,6 +42,22 @@ struct TestReportProtocolSummary {
     QStringList sampleFrameLines;
 };
 
+struct TestReportEyeSummary {
+    bool active = false;
+    QString sourceLabel;
+    QString eyeHeightText;
+    QString eyeWidthText;
+    QString jitterText;
+    QString crossingText;
+    QString qFactorText;
+    QString snrText;
+    QString bitRateText;
+    int totalTraces = 0;
+    bool maskEnabled = false;
+    bool maskPass = true;
+    quint64 maskViolations = 0;
+};
+
 struct TestReportInput {
     QString reportTitle = QStringLiteral("加固型分布式存储示波器 · 测量分析测试报告");
     QString editionName;
@@ -53,6 +69,7 @@ struct TestReportInput {
     QVector<TestReportChannelRow> channels;
     QVector<TestReportMeasureRow> measurements;
     TestReportMaskSummary mask;
+    TestReportEyeSummary eye;
     TestReportProtocolSummary protocol;
 };
 

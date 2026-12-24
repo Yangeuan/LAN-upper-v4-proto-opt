@@ -16,6 +16,7 @@ struct EyeDiagramConfig {
     int extClockChannel = 2;
     Edge extClockEdge = Rising;
     double extClockThresholdV = 0.0;
+    bool autoBitRate = false;
     double nominalBitRateHz = 10e6;
     double pllBandwidthRatio = 0.02;
     double uiSpan = 2.0;

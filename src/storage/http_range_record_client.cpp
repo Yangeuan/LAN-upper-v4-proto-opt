@@ -5,11 +5,13 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTcpSocket>
+#include <QThreadStorage>
 #include <algorithm>
 #include <limits>
 
 namespace {
-constexpr int deadlineMs = 10000;
+constexpr int connectTimeoutMs = 2500;
+constexpr int transferDeadlineMs = 10000;
 constexpr qint64 maxResponse = 64LL * 1024 * 1024;
 
 struct Connection {
@@ -17,6 +19,12 @@ struct Connection {
     QByteArray authority;
     Connection() { socket.setReadBufferSize(512 * 1024); }
 };
+
+QThreadStorage<Connection *> &connectionStorage()
+{
+    static QThreadStorage<Connection *> storage;
+    return storage;
+}
 
 bool safePath(const QString &path)
 {
@@ -44,7 +52,7 @@ QUrl HttpRangeRecordClient::parseHttpRootUrl(const QString &root)
 }
 
 HttpRangeRecordClient::HttpRangeRecordClient(const QString &root)
-    : m_origin(parseHttpRootUrl(root)), m_base(QUrl(root).path())
+    : m_origin(parseHttpRootUrl(root)), m_base(QUrl(root.trimmed()).path())
 {
     if (m_base.startsWith('/')) m_base.remove(0, 1);
     if (m_base == "files") m_base.clear();
@@ -65,13 +73,20 @@ HttpRangeRecordClient::Reply HttpRangeRecordClient::request(
     const QByteArray &method, const QString &relative, qint64 offset, qint64 length, const QByteArray &data) const
 {
     if (m_origin.isEmpty() || !safePath(relative))
-        return {0, -1, {}, QStringLiteral("HTTP 记录地址无效")};
+        return {0, -1, {}, QStringLiteral("HTTP 记录地址无效"), false};
     const bool listing = method == "LIST";
     const QString requested = relative.isEmpty() ? m_base :
                               m_base.isEmpty() ? relative : m_base + QLatin1Char('/') + relative;
+    QByteArray encodedPath = "/files/";
+    if (!requested.isEmpty()) {
+        const QStringList segs = requested.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+        for (int i = 0; i < segs.size(); ++i) {
+            if (i > 0) encodedPath += '/';
+            encodedPath += QUrl::toPercentEncoding(segs.at(i));
+        }
+    }
     const QByteArray target = listing ? "/api/ls?path=" + QUrl::toPercentEncoding(m_base)
-        : QUrl(QStringLiteral("http://localhost/files/") + requested,
-               QUrl::StrictMode).path(QUrl::FullyEncoded).toLatin1();
+                                      : encodedPath;
     const QByteArray host = m_origin.authority(QUrl::FullyEncoded).toLatin1();
     QByteArray req = (listing ? QByteArray("GET") : method) + " " + target + " HTTP/1.1\r\nHost: " +
                      host + "\r\nConnection: keep-alive\r\nAccept-Encoding: identity\r\n";
@@ -82,15 +97,18 @@ HttpRangeRecordClient::Reply HttpRangeRecordClient::request(
     req += "\r\n";
     req += data;
 
-    // No nested QEventLoop, no QObject passed between the UI and a pool thread.
-    static thread_local Connection connection;
+    // QThreadStorage destroys each thread's socket cleanly before QThread / QCoreApplication teardown.
+    auto &storage = connectionStorage();
+    if (!storage.hasLocalData())
+        storage.setLocalData(new Connection());
+    Connection &connection = *storage.localData();
     auto &socket = connection.socket;
     QElapsedTimer timer;
     timer.start();
-    const auto remaining = [&] { return qMax(0, deadlineMs-int(timer.elapsed())); };
-    const auto fail = [&](const QString &message) {
+    const auto remaining = [&] { return qMax(0, transferDeadlineMs - int(timer.elapsed())); };
+    const auto fail = [&](const QString &message, bool netErr = true, int httpStatus = 0) {
         socket.abort();
-        return Reply{0, -1, {}, message};
+        return Reply{httpStatus, -1, {}, message, netErr};
     };
     if (connection.authority != host) {
         socket.abort();
@@ -102,26 +120,27 @@ HttpRangeRecordClient::Reply HttpRangeRecordClient::request(
         if (!reuse) {
             socket.abort();
             socket.connectToHost(m_origin.host(), quint16(m_origin.port()));
-            if (!socket.waitForConnected(remaining())) return fail(socket.errorString());
+            if (!socket.waitForConnected(qMin(connectTimeoutMs, remaining())))
+                return fail(socket.errorString(), true);
         }
         if (socket.write(req) == req.size() && (socket.bytesAvailable() || socket.waitForReadyRead(remaining())))
             break;
-        if (!reuse || attempt || !remaining()) return fail(socket.errorString());
+        if (!reuse || attempt || !remaining()) return fail(socket.errorString(), true);
         socket.abort();
     }
 
     QByteArray header;
     while (!header.endsWith("\r\n\r\n")) {
-        if (header.size() >= 32768 || !remaining()) return fail(QStringLiteral("HTTP 响应头过长或超时"));
-        if (!socket.bytesAvailable() && !socket.waitForReadyRead(remaining())) return fail(socket.errorString());
+        if (header.size() >= 32768 || !remaining()) return fail(QStringLiteral("HTTP 响应头过长或超时"), true);
+        if (!socket.bytesAvailable() && !socket.waitForReadyRead(remaining())) return fail(socket.errorString(), true);
         const auto line = socket.readLine(32768);
-        if (line.isEmpty()) return fail(QStringLiteral("HTTP 响应头不完整"));
+        if (line.isEmpty()) return fail(QStringLiteral("HTTP 响应头不完整"), true);
         header += line;
     }
     const auto lines = header.split('\n');
     const int status = lines.first().split(' ').value(1).toInt();
     if (status < 200 || status >= 300)
-        return fail(QStringLiteral("HTTP %1 · %2").arg(status).arg(QString::fromUtf8(target)));
+        return fail(QStringLiteral("HTTP %1 · %2").arg(status).arg(QString::fromUtf8(target)), false, status);
     qint64 bytes = status == 204 ? 0 : -1;
     bool close = false;
     QByteArray range;
@@ -132,13 +151,13 @@ HttpRangeRecordClient::Reply HttpRangeRecordClient::request(
         if (key == "content-length") {
             bool ok = false;
             bytes = val.toLongLong(&ok);
-            if (!ok || bytes < 0) return fail(QStringLiteral("Content-Length 无效"));
+            if (!ok || bytes < 0) return fail(QStringLiteral("Content-Length 无效"), false, status);
         } else if (key == "content-range") range = val;
         else if (key == "connection") close = val.toLower() == "close";
-        else if (key == "transfer-encoding") return fail(QStringLiteral("记录服务需要固定长度响应"));
+        else if (key == "transfer-encoding") return fail(QStringLiteral("记录服务需要固定长度响应"), false, status);
     }
-    if (bytes < 0) return fail(QStringLiteral("HTTP 响应缺少 Content-Length"));
-    Reply result{status, bytes, {}, {}};
+    if (bytes < 0) return fail(QStringLiteral("HTTP 响应缺少 Content-Length"), false, status);
+    Reply result{status, bytes, {}, {}, false};
     if (method == "HEAD") {
         if (close) socket.abort();
         return result;
@@ -206,8 +225,14 @@ bool HttpRangeRecordClient::exists(const QString &path) const { return fileSize(
 qint64 HttpRangeRecordClient::fileSize(const QString &path) const
 {
     auto r = request("HEAD", path);
-    if (r.total < 0) r = request("GET", path, 0, 1);
-    return r.total;
+    if (r.total >= 0) return r.total;
+    if (r.networkError || r.status == 404 || r.status == 403 || r.status == 0)
+        return -1;
+    if (r.status == 405 || r.status == 501 || r.status == 200) {
+        r = request("GET", path, 0, 1);
+        return r.total;
+    }
+    return -1;
 }
 
 QByteArray HttpRangeRecordClient::readAll(const QString &path, QString *error) const

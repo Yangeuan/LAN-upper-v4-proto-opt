@@ -1391,6 +1391,7 @@ MainWindow::~MainWindow()
     m_trigWaitHoldoffTimer.stop();
     if (m_refreshTimer) m_refreshTimer->stop();
     if (m_errorMonitor) m_errorMonitor->stop();
+    if (m_eyePanel) m_eyePanel->shutdown();
     if (m_protocolController) m_protocolController->shutdown();
     if (m_storageController) m_storageController->shutdown();
     if (m_measurementWorker.isRunning()) m_measurementWorker.waitForFinished();
@@ -2781,6 +2782,8 @@ QJsonObject MainWindow::exportStateToJson() const
     root.insert(QStringLiteral("averageCount"), m_model->averageCount());
     root.insert(QStringLiteral("math"), WorkspacePresetIo::mathConfigToJson(m_model->mathConfig()));
     root.insert(QStringLiteral("fft"), WorkspacePresetIo::fftConfigToJson(m_model->fftConfig()));
+    if (m_eyePanel)
+        root.insert(QStringLiteral("eyeDiagram"), WorkspacePresetIo::eyeDiagramConfigToJson(m_eyePanel->config()));
     root.insert(QStringLiteral("serialDecode"),
                 WorkspacePresetIo::serialConfigToJson(serialConfig(), m_protocolVisible));
     root.insert(QStringLiteral("spiDecode"),
@@ -2936,6 +2939,9 @@ void MainWindow::applyStateFromJson(const QJsonObject &root)
         m_fftPanel->setConfig(fc);
         m_fftDock->setVisible(fc.enabled);
     }
+    const QJsonObject eyeObj = root.value(QStringLiteral("eyeDiagram")).toObject();
+    if (!eyeObj.isEmpty() && m_eyePanel)
+        m_eyePanel->setConfig(WorkspacePresetIo::eyeDiagramConfigFromJson(eyeObj));
     if (root.contains(QStringLiteral("cursorPanelVisible")))
         m_cursorDock->setVisible(root.value(QStringLiteral("cursorPanelVisible")).toBool());
 
@@ -3381,9 +3387,10 @@ void MainWindow::applyWorkspacePreset(WorkspacePreset preset)
         tabifyDockWidget(m_acqDispDock, m_mathDock);
         tabifyDockWidget(m_mathDock, m_cursorDock);
         tabifyDockWidget(m_measureDock, m_fftDock);
-        tabifyDockWidget(m_fftDock, m_protocolDock);
+        tabifyDockWidget(m_fftDock, m_eyeDock);
+        tabifyDockWidget(m_eyeDock, m_protocolDock);
         for (QDockWidget *dock : {m_acqDispDock, m_mathDock, m_cursorDock,
-                                  m_measureDock, m_fftDock, m_protocolDock})
+                                  m_measureDock, m_fftDock, m_eyeDock, m_protocolDock})
             dock->show();
         m_acqDispDock->raise();
         m_measureDock->raise();
@@ -3413,7 +3420,7 @@ void MainWindow::applyWorkspacePreset(WorkspacePreset preset)
         if (m_protocolController)
             m_protocolController->setActiveBus(toKind(m_reservedDecodeBus), true);
 
-        const QList<QDockWidget *> floatDocks = {m_protocolDock, m_fftDock, m_measureDock};
+        const QList<QDockWidget *> floatDocks = {m_protocolDock, m_fftDock, m_eyeDock, m_measureDock};
         for (QDockWidget *dock : floatDocks) {
             if (!dock) continue;
             if (DockTitleBar *tb = dockTitleBar(dock))
@@ -3421,6 +3428,10 @@ void MainWindow::applyWorkspacePreset(WorkspacePreset preset)
             dock->setFloating(true);
             dock->show();
             dock->raise();
+        }
+        if (m_fftDock && m_eyeDock) {
+            tabifyDockWidget(m_fftDock, m_eyeDock);
+            m_fftDock->raise();
         }
 
         QScreen *primaryScr = (windowHandle() && windowHandle()->screen())
@@ -3465,9 +3476,11 @@ void MainWindow::applyWorkspacePreset(WorkspacePreset preset)
 
             placeFloating(m_protocolDock, QRect(avail.left(), avail.top(), leftW, avail.height()), avail);
             placeFloating(m_fftDock,      QRect(avail.left() + leftW, avail.top(), rightW, topH), avail);
+            placeFloating(m_eyeDock,      QRect(avail.left() + leftW, avail.top(), rightW, topH), avail);
             placeFloating(m_measureDock,  QRect(avail.left() + leftW, avail.top() + topH, rightW, botH), avail);
+            if (m_fftDock) m_fftDock->raise();
 
-            const QString msg = QStringLiteral("已切换至「双屏独立悬浮布局」：协议 / FFT / 测量已平铺至副屏");
+            const QString msg = QStringLiteral("已切换至「双屏独立悬浮布局」：协议 / FFT·眼图 / 测量已平铺至副屏");
             ScopeToast::showToast(this, msg, ScopeToast::Level::Success, 3000);
             statusBar()->showMessage(msg, 3500);
         } else {
@@ -3483,7 +3496,9 @@ void MainWindow::applyWorkspacePreset(WorkspacePreset preset)
             const int baseY = avail.top() + 56;
             placeFloating(m_protocolDock, QRect(baseX, baseY, protoW, protoH), avail);
             placeFloating(m_fftDock,      QRect(baseX + 48, baseY + 42, fftW, fftH), avail);
+            placeFloating(m_eyeDock,      QRect(baseX + 48, baseY + 42, fftW, fftH), avail);
             placeFloating(m_measureDock,  QRect(baseX + 96, baseY + 84, measW, measH), avail);
+            if (m_fftDock) m_fftDock->raise();
 
             const QString msg = QStringLiteral("已切换至「双屏独立悬浮布局」（单屏模式：已安全级联悬浮摆放）");
             ScopeToast::showToast(this, msg, ScopeToast::Level::Info, 3000);

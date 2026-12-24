@@ -244,6 +244,7 @@ endif()
 # ============================================================================
 if(SCOPE_BUILD_TESTS)
     enable_testing()
+    set(SCOPE_TEST_DATA_DIR "" CACHE PATH "Optional fixture dir containing v2_wd7104_sample for eye/wd7104 tests")
 
     add_executable(eye_diagram_test tests/eye_diagram_test.cpp)
     target_link_libraries(eye_diagram_test PRIVATE scope_core)
@@ -255,7 +256,6 @@ if(SCOPE_BUILD_TESTS)
 
     add_executable(wd7104_dual_board_test tests/wd7104_dual_board_test.cpp)
     target_link_libraries(wd7104_dual_board_test PRIVATE scope_core)
-    set(SCOPE_TEST_DATA_DIR "" CACHE PATH "Optional fixture dir containing v2_wd7104_sample for wd7104_dual_board_test")
     if(SCOPE_TEST_DATA_DIR AND EXISTS "${SCOPE_TEST_DATA_DIR}/v2_wd7104_sample")
         add_test(NAME wd7104_dual_board_test
             COMMAND wd7104_dual_board_test "${SCOPE_TEST_DATA_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/wd7104_test_out")

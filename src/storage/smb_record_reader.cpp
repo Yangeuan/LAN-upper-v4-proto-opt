@@ -4,6 +4,7 @@
 #include "dataparser.h"
 #include "frame_def.h"
 #include "scope_simd.h"
+#include "scope_thread_pools.h"
 #include "tdms_writer.h"
 #include "voltageconverter.h"
 #include "waveformmodel.h"
@@ -20,12 +21,15 @@
 #include <QMutex>
 #include <QMutexLocker>
 #include <QRegularExpression>
+#include <QRunnable>
 #include <QSaveFile>
+#include <QSemaphore>
 #include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QStorageInfo>
 #include <QTextStream>
+#include <QThreadPool>
 #include <QtEndian>
 #include <algorithm>
 #include <atomic>
@@ -330,8 +334,11 @@ public:
         return m_http ? HttpRangeRecordClient(m_path).fileUrl(name) : QDir(m_path).filePath(name);
     }
     bool exists(const QString &name) const {
-        return m_http ? HttpRangeRecordClient(m_path).exists(name + "/record.end")
-                      : QDir(m_path).exists(name);
+        if (!m_http) return QDir(m_path).exists(name);
+        const HttpRangeRecordClient client(m_path);
+        return client.exists(name)
+            || client.exists(name + QStringLiteral("/record.json"))
+            || client.exists(name + QStringLiteral("/record.end"));
     }
     QStringList entryList(const QStringList &patterns, QDir::Filters flags,
                           QDir::SortFlags order = QDir::Name) const {
@@ -1844,7 +1851,19 @@ QVector<SmbRecordInfo> listSmbRecords(const QString &root, QString *error)
     const bool http = HttpRangeRecordClient::isHttp(root);
     const auto path = http ? HttpRangeRecordClient(root).fileUrl() : QFileInfo(root).absoluteFilePath();
     SmbRecordInfo single;
-    if ((http || QFileInfo(root).isDir()) && readRecordInfo(path, single)) {
+    if (http) {
+        const QString lastSeg = QUrl(path).path().section(QLatin1Char('/'), -1);
+        bool segOk = false;
+        const quint64 segId = lastSeg.toULongLong(&segOk);
+        if (segOk && segId > 0 && QString::number(segId) == lastSeg) {
+            if (readRecordInfo(path, single)) {
+                readRecordSummary(single);
+                return {single};
+            }
+            if (error) *error = QStringLiteral("无法读取 HTTP 记录：%1").arg(path);
+            return {};
+        }
+    } else if (QFileInfo(root).isDir() && readRecordInfo(path, single)) {
         readRecordSummary(single);
         return {single};
     }
@@ -1858,27 +1877,44 @@ QVector<SmbRecordInfo> listSmbRecords(const QString &root, QString *error)
     }
     if (dirs.size() >= 8) {
         const int n = dirs.size();
-        const int workers = qBound(2, int(std::thread::hardware_concurrency()), 4);
+        QThreadPool *pool = ScopeThreadPools::replayIoPool();
+        const int workers = qBound(2, pool ? pool->maxThreadCount() : 4, 4);
         std::vector<QVector<SmbRecordInfo>> partial(static_cast<size_t>(workers));
-        std::vector<std::thread> threads;
-        threads.reserve(size_t(workers));
-        for (int t = 0; t < workers; ++t) {
-            const int begin = (n * t) / workers;
-            const int end = (n * (t + 1)) / workers;
-            threads.emplace_back([&dirs, &partial, t, begin, end]() {
+        QSemaphore done;
+        struct ListTask final : public QRunnable {
+            const QStringList *dirs = nullptr;
+            std::vector<QVector<SmbRecordInfo>> *partial = nullptr;
+            QSemaphore *done = nullptr;
+            int idx = 0, begin = 0, end = 0;
+            void run() override {
                 QVector<SmbRecordInfo> local;
                 local.reserve(end - begin);
                 for (int i = begin; i < end; ++i) {
                     SmbRecordInfo info;
-                    if (readRecordInfo(dirs.at(i), info)) {
+                    if (readRecordInfo(dirs->at(i), info)) {
                         readRecordSummary(info);
                         local.append(std::move(info));
                     }
                 }
-                partial[size_t(t)] = std::move(local);
-            });
+                (*partial)[size_t(idx)] = std::move(local);
+                done->release();
+            }
+        };
+        for (int t = 0; t < workers; ++t) {
+            auto *task = new ListTask();
+            task->setAutoDelete(true);
+            task->dirs = &dirs;
+            task->partial = &partial;
+            task->done = &done;
+            task->idx = t;
+            task->begin = (n * t) / workers;
+            task->end = (n * (t + 1)) / workers;
+            if (!pool || !pool->tryStart(task)) {
+                task->run();
+                delete task;
+            }
         }
-        for (auto &th : threads) th.join();
+        done.acquire(workers);
         int total = 0;
         for (const auto &v : partial) total += v.size();
         records.reserve(total);

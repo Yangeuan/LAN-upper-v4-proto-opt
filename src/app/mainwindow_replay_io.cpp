@@ -1092,14 +1092,33 @@ void MainWindow::openStoredRecord()
 
 void MainWindow::openHttpRecord()
 {
+    QString host = m_comm && m_comm->isConnected() && !m_comm->isLocalBackend()
+        ? m_comm->peerAddress().toString().trimmed()
+        : QSettings().value(QStringLiteral("network/address"), m_deviceAddress).toString().trimmed();
+    // Strip optional :port if user stored ip:port (or [ipv6]:port) in network/address.
+    if (host.startsWith(QLatin1Char('['))) {
+        const int closeBracket = host.indexOf(QLatin1Char(']'));
+        if (closeBracket > 1)
+            host = host.mid(1, closeBracket - 1).trimmed();
+    } else if (host.count(QLatin1Char(':')) == 1) {
+        host = host.left(host.indexOf(QLatin1Char(':'))).trimmed();
+    }
+    if (host.isEmpty()) {
+        const QString msg = QStringLiteral("HTTP 记录地址为空，请先在连接设置中填写设备 IP");
+        statusBar()->showMessage(msg, 4000);
+        ScopeToast::showToast(this, msg, ScopeToast::Level::Warning, 3500);
+        return;
+    }
     QUrl root;
     root.setScheme(QStringLiteral("http"));
-    const QString host = m_comm && m_comm->isConnected() && !m_comm->isLocalBackend()
-        ? m_comm->peerAddress().toString()
-        : QSettings().value(QStringLiteral("network/address"), m_deviceAddress).toString();
     root.setHost(host);
     root.setPort(9088);
-    openStoredRecordAt(root.toString());
+    QString err;
+    if (!openStoredRecordAt(root.toString(), 0, false, &err)) {
+        const QString msg = err.isEmpty() ? QStringLiteral("打开 HTTP 记录服务失败：%1").arg(root.toString()) : err;
+        statusBar()->showMessage(msg, 5000);
+        ScopeToast::showToast(this, msg, ScopeToast::Level::Warning, 4000);
+    }
 }
 
 void MainWindow::openLocalRecordDirectory()
@@ -1957,6 +1976,30 @@ bool MainWindow::exportHtmlReportToFile(const QString &filePath, QString *errOut
     rep.mask.testedFrames = ms.testedFrames;
     rep.mask.failedFrames = ms.failedFrames;
     rep.mask.failedPoints = ms.failedPoints;
+
+    if (m_eyeDock && !m_eyeDock->isHidden() && m_eyePanel && m_eyePanel->hasValidResult()) {
+        const EyeDiagramConfig ec = m_eyePanel->config();
+        const EyeDiagramResult &er = m_eyePanel->lastResult();
+        rep.eye.active = true;
+        rep.eye.sourceLabel = ec.differential
+            ? QStringLiteral("CH%1 − CH%2").arg(ec.sourceChannel).arg(ec.diffNegChannel)
+            : QStringLiteral("CH%1").arg(ec.sourceChannel);
+        rep.eye.eyeHeightText = SiUnitParser::formatSiAuto(er.eyeHeightV, 1.0, QStringLiteral("V"), QString(), 4);
+        rep.eye.eyeWidthText = QStringLiteral("%1 UI (%2)")
+            .arg(er.eyeWidthUi, 0, 'f', 3)
+            .arg(SiUnitParser::formatSiAuto(er.eyeWidthSec, 1.0, QStringLiteral("s"), QString(), 4));
+        rep.eye.jitterText = QStringLiteral("%1 / %2")
+            .arg(SiUnitParser::formatSiAuto(er.jitterPkPkSec, 1.0, QStringLiteral("s"), QString(), 4),
+                 SiUnitParser::formatSiAuto(er.jitterRmsSec, 1.0, QStringLiteral("s"), QString(), 4));
+        rep.eye.crossingText = QStringLiteral("%1%").arg(er.crossingPct, 0, 'f', 1);
+        rep.eye.qFactorText = QString::number(er.qFactor, 'g', 4);
+        rep.eye.snrText = QStringLiteral("%1 dB").arg(er.snrDb, 0, 'f', 1);
+        rep.eye.bitRateText = SiUnitParser::formatSiAuto(er.recoveredBitRateHz, 1.0, QStringLiteral("Hz"), QString(), 4);
+        rep.eye.totalTraces = er.totalTraces;
+        rep.eye.maskEnabled = er.maskEnabled;
+        rep.eye.maskPass = er.maskPass;
+        rep.eye.maskViolations = er.maskViolations;
+    }
 
     if (m_protocolDock && !m_protocolDock->isHidden() && m_protocolController) {
         ProtocolPanel *pp = currentProtocolPanel();
